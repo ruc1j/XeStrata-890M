@@ -209,8 +209,10 @@ class TrainingBases(unittest.TestCase):
 
             with mock.patch.object(setup, "remove_old_image_engine"), mock.patch.object(setup, "download", fetch), \
                     mock.patch.object(setup, "verify_sha256"), mock.patch.object(setup, "ask_sam3_license"), \
-                    mock.patch.object(setup, "free_gb", return_value=1000):
+                    mock.patch.object(setup, "free_gb", return_value=1000), \
+                    mock.patch.object(setup, "fetch_image_tools") as tools:   # (else --yes fetches 25 GB of weights)
                 default, more = setup.setup_images(a, {}, root / "inference", eng)
+                self.assertEqual(tools.call_count, 1)
                 self.assertEqual(len(more), 3)
                 self.assertFalse(QI.local_path(root / "inference", "base-F16").exists())
                 a.image_lora_training = True
