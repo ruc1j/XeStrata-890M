@@ -10,9 +10,9 @@ This document records how XeStrata's engine runs on Intel GPUs and how that was 
 How to use it is in the [README](../README.md) and the [details](DETAILS.md); how to build it, what setup does and the packages it needs, in [BUILD](BUILD.md).
 The Japanese version ([XE.ja.md](XE.ja.md)) is the original; this is its translation.
 
-XeStrata xe0.2.22-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
-It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.22 (engine 0.1.69, `b28ca95`)
-(the sections from [Integration through Strata 0.1.69](#integration-through-strata-0169) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
+XeStrata xe0.2.23-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
+It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.23 (engine 0.1.70, `4560d03`)
+(the sections from [Integration through Strata 0.1.70](#integration-through-strata-0170) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
 The same SYCL code is compiled with intel/llvm for NVIDIA GPUs as well (the contrib-llvm build, [Build and run](BUILD.md#build-and-run)).
 Upstream's CUDA build is retired and its sources are removed.
 Upstream Strata (`3ce2523`) keeps them, and each Xe source names the CUDA file it ports in a comment.
@@ -283,6 +283,27 @@ Three interleaved rounds (24,576 slots, cooled between runs): the MTP 31.6 / 31.
 The tokens accepted a round are about the MTP's (about 2.5), but the drafter itself takes 7.8 ms a round (mostly the time the 890M's bandwidth needs to read the 5 layers' 0.5 GB of Q4_0 weights), longer than the MTP's about 4 ms, so decode is 6 to 7% slower. Where upstream measured DFlash2 4 to 12% faster than the MTP on AMD HIP, the cards (Strix Halo, the R9700) have 2.5 to 6 times the bandwidth. Issue #23's estimate (2026-10-24: the drafter's weight reads exceed the MTP's 4 ms, +2 to 3% at best) held. The drafter changes only the drafts; the verify decides the answers.
 
 The attention kernel upstream took from Strata-rdna3 (d31256b79) is here as well, opt-in (`STRATA_DF2_ATTN=3`). It stages Q, K and the transposed V as FP16 in local memory and computes S = Q K^T and O += P V on RDNA's matrix instructions (WMMA). Against a float64 reference it differs by 0.2 to 0.4% of the output's RMS (`dflash2_attention_parity`). Three interleaved rounds on the 890M (six chats, greedy, 400 tokens): the drafter went from 7.89 / 7.72 / 7.72 ms to 7.61 / 7.57 / 7.56 ms a round, and decode was 36.23 / 36.96 / 36.92 against 36.75 / 37.01 / 37.01 tok/s. The MTP in the same rounds: 40.81 / 42.27 / 42.02 tok/s. The answers were the MTP's in all three rounds. Most of the drafter's time is reading its weights, so a faster attention does not close the gap to the MTP. The default stays the FP32 kernel.
+
+## Integration through Strata 0.1.70
+
+Strata 0.2.22 to 0.2.23 (engine version 0.1.70, 2026-11-27) is 236 commits without the merges. Each was looked at; the list is `.upstream-0170.md` (the repository root, outside git).
+About 200 of them are Inkling-2-Mini's, and most of the rest are for NVIDIA, Windows, Control and the app, and upstream's packages: the path Qwen3.8-Flash-Next runs on the 890M did not change.
+
+What went in is one change:
+
+- serve: the note written when the engine ended abnormally names a lack of RAM only where something points at it (c282ce6c4): a `bad_alloc` or out-of-memory line in the engine's log, the kernel's kill (signal 9), or, on Linux, an exit status nobody can read. With such a line in the log the note is the RAM one even when a signal ended the engine. A Windows crash status (0xC0000005, an access violation, and the like) is reported as a crash of the engine, not as "exited (code N)" or as a lack of RAM.
+
+What did not go in:
+
+- Inkling-2-Mini's changes (the kernels and tables for the RTX 50 cards, the DFlash 2 drafter, the tail skip of `--turbo`, the GSQ-RCO GGUFs, the 16 KiB-aligned `.strata` layout, serve keeping a long conversation's slot under `--parallel 2`, and others). Inkling-2-Mini's changes are not taken (2026-11-25).
+- The fix for the GGUF stage pool being cleared when the start-up's unbuffered reads end (34cf13848). XeStrata does not have that start-up read.
+- The CPU's 4-row dot kernels becoming the default from two tokens in a call (5bafbe3bc). XeStrata's CPU experts do not have those kernels.
+- Custom builds, a person's own `.gguf` or `.strata` files under a name of their own (e28d9222f and eight more). XeStrata's setup has taken a person's own files with `--gguf` and `--name` before.
+- Ornith-1.5-35B-A3B in the lists of Control and the app (d21329299 and others). XeStrata has run that model before.
+- The fix for upstream's Terminal launch screen freezing while the hardware is read again (82623cd60). Its cause is starting PowerShell several times on Windows, and XeStrata's setup does not call PowerShell.
+- The Turing kernel series of NVIDIA on by default (017b6b865), the debug switch of upstream's CUDA and HIP prefill (fd5fc4aa7, c159570f6), Metal, the app, upstream's packaging and CI.
+
+The 10 commits on main after the tag (up to 8db8753d5 of 2026-11-28) were looked at as well: they are Inkling-2-Mini's CUDA path, its settings register and the version of Inkling-2-Mini's engine (0.1.71).
 
 ## Integration through Strata 0.1.69
 

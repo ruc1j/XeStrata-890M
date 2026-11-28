@@ -43,7 +43,7 @@ XeStrata's as they are.
 
 The build is the free build only, of free software only (ROCm is free software). oneMKL and CUDA are not used.
 The fork carries in the original XeStrata's changes up to its main of 2026-11-25 (after xe0.2.20-1) and the engine,
-serve and setup changes of upstream Strata 0.2.22 (engine 0.1.69) ([docs/XE.md](docs/XE.md)).
+serve and setup changes of upstream Strata 0.2.23 (engine 0.1.70) ([docs/XE.md](docs/XE.md)).
 What came with the original XeStrata is here too: image generation, video upscaling, translation, LoRA training
 and other text models (Inkling-2-Mini (QSA) among them). The fork tunes the speed on the 890M for
 Qwen3.8-Flash-Next alone.

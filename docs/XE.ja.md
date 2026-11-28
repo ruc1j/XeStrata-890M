@@ -10,9 +10,9 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 エンジンが GPU に求めること、移植した計算と検証の一覧をまとめます。
 使い方は [README](../README.ja.md) と [詳しい説明](DETAILS.ja.md)、ビルドの方法、setup の振る舞い、要るパッケージは [BUILD](BUILD.ja.md) にあります。
 
-XeStrata xe0.2.22-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
-移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.22（エンジンの版は 0.1.69、`b28ca95`）までの変更のうち、
-この fork に当たるものを取り込んでいます（[Strata 0.1.69 の取り込み](#strata-0169-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
+XeStrata xe0.2.23-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
+移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.23（エンジンの版は 0.1.70、`4560d03`）までの変更のうち、
+この fork に当たるものを取り込んでいます（[Strata 0.1.70 の取り込み](#strata-0170-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
 同じ SYCL のコードを intel/llvm で NVIDIA の GPU 向けにもコンパイルします（contrib-llvm のビルド、[ビルド](BUILD.ja.md#ビルド)）。
 upstream の CUDA のビルドは廃止してソースも消しました。
 CUDA のソースは upstream の Strata（`3ce2523`）に残っていて、Xe の各ソースは移植元の CUDA のファイル名をコメントに書いています。
@@ -284,6 +284,27 @@ upstream の Strata 0.2.10 の既定の drafter、DFlash2（incoai/Qwen3.8-Flash
 1 round に受け入れるトークンの数は MTP と同じほど（約 2.5）ですが、drafter 自身が 1 round に 7.8 ms かかり（5 層の Q4_0 の重み 0.5 GB を 890M の帯域で読む時間が大半）、MTP の約 4 ms より長いので、decode は 6〜7% 遅くなります。upstream が AMD の HIP で MTP より 4〜12% 速かったのは、帯域が 2.5〜6 倍のカード（Strix Halo、R9700）です。Issue #23（2026-10-24）の見積もり（drafter の重みの読みが MTP の 4 ms を超え、+2〜3% が上限）のとおりでした。drafter は下書きを変えるだけで、答えは verify が決めます。
 
 upstream が Strata-rdna3 から取り込んだ attention のカーネル（d31256b79）も、opt-in で移してあります（`STRATA_DF2_ATTN=3`）。Q と K と転置した V を FP16 でローカルメモリーに置き、S = Q K^T と O += P V を RDNA の行列命令（WMMA）で計算します。float64 の参照との差は出力の RMS の 0.2〜0.4% です（`dflash2_attention_parity`）。890M の交互 3 周（6 チャット、greedy、400 トークン）で、drafter は 7.89 / 7.72 / 7.72 ms から 7.61 / 7.57 / 7.56 ms/round になり、decode は 36.23 / 36.96 / 36.92 対 36.75 / 37.01 / 37.01 tok/s でした。同じ周の MTP は 40.81 / 42.27 / 42.02 tok/s です。答えは 3 周とも MTP と同じでした。drafter の時間の大半は重みを読む時間なので、attention を速くしても MTP との差は埋まりません。既定は FP32 のカーネルのままです。
+
+## Strata 0.1.70 の取り込み
+
+upstream の Strata 0.2.22 から 0.2.23（エンジンの版は 0.1.70、2026-11-27）までの 236 コミット（merge を除きます）を 1 件ずつ見ました。一覧は `.upstream-0170.md`（リポジトリの根、git の外）です。
+およそ 200 件は Inkling-2-Mini の変更で、残りも NVIDIA、Windows、Control と app、upstream のパッケージ向けが大半です。Qwen3.8-Flash-Next を 890M で動かす経路は変わっていません。
+
+移したものは次の 1 件です。
+
+- serve: エンジンが異常終了したときの案内で、RAM の不足を原因に挙げるのは、それを示すものがあるときだけにしました（c282ce6c4）。示すものとは、エンジンのログの `bad_alloc` や out of memory の行、カーネルによる強制終了（シグナル 9）、Linux で終了の状態が読めないことです。ログにこれらの行があるときは、エンジンがシグナルで終わっていても RAM の案内を出します。Windows の異常終了の状態（0xC0000005 のアクセス違反など）は、「exited (code N)」や RAM の不足ではなく、エンジンの異常終了として伝えます。
+
+入れていないものは次のとおりです。
+
+- Inkling-2-Mini の変更（RTX 50 向けのカーネルと表、DFlash 2 の drafter、tail skip の `--turbo`、GSQ-RCO の GGUF、`.strata` の 16 KiB 境界の配置、`--parallel 2` で長い会話の slot を残す serve の変更など）。Inkling-2-Mini の変更は取り込まないことにしています（2026-11-25）。
+- 起動時の unbuffered な読みが終わるときに、GGUF の stage pool を消していた不具合の修正（34cf13848）。XeStrata には、この起動時の読み方がありません。
+- CPU の 4 行の dot カーネルを、1 回の呼び出しが 2 トークン以上のときの既定にする変更（5bafbe3bc）。XeStrata の CPU のエキスパートに、このカーネルはありません。
+- 自分の `.gguf` や `.strata` を別の名前で使う custom builds（e28d9222f など 9 件）。XeStrata の setup は、前から `--gguf` と `--name` で自分のファイルを入れられます。
+- Ornith-1.5-35B-A3B を Control と app の一覧に足す変更（d21329299 など）。XeStrata は前からこのモデルを扱っています。
+- upstream の Terminal の起動画面が、ハードウェアの読み直しで固まる不具合の修正（82623cd60）。Windows で PowerShell を何度も起動することが原因で、XeStrata の setup は PowerShell を呼びません。
+- NVIDIA の Turing 向けカーネルを既定にする変更（017b6b865）、upstream の CUDA と HIP の prefill のデバッグ用スイッチ（fd5fc4aa7、c159570f6）、Metal、app、upstream のパッケージと CI。
+
+タグのあとの main の 10 件（2026-11-28 の 8db8753d5 まで）も見ました。Inkling-2-Mini の CUDA の経路と、その設定の一覧、Inkling-2-Mini のエンジンの版上げ（0.1.71）だけです。
 
 ## Strata 0.1.69 の取り込み
 
