@@ -5795,6 +5795,74 @@ class SilentEngine(unittest.TestCase):
             self.assertNotIn("RLIMIT_RTTIME", engine.death_note())
             self.assertIn("crashed", engine.death_note())
 
+    def on_windows(self, engine):
+        import sys
+        with mock.patch.object(sys, "platform", "win32"):
+            return engine.death_note()
+
+    def test_a_crash_the_system_reports_is_not_blamed_on_ram(self):
+        # upstream #7245: a Windows crash status (0xC0000005, an access violation) got "The engine exited (code
+        # 3221225477)" or the RAM hint.  A crash status and a signal that is a crash are a fault in the engine.
+        import tempfile
+        engine = self.bare(0.3)
+        with tempfile.TemporaryDirectory() as d:
+            engine.log_path = os.path.join(d, "e.log")
+            with open(engine.log_path, "w", encoding="utf-8") as f:
+                f.write("xestrata prefill: layer-major (layers 0..48): 6440 tokens in 1 super-chunk(s)\n")
+            for rc, words in ((0xC0000005, "access violation"), (0xC0000409, "stack buffer overrun"),
+                              (0xC000001D, "illegal instruction"), (-11, "SIGSEGV"), (-4, "SIGILL")):
+                engine.proc.poll.return_value = rc
+                note = engine.death_note()
+                with self.subTest(rc=rc):
+                    self.assertIn("The engine crashed", note)
+                    self.assertIn(words, note)
+                    self.assertNotIn("The engine exited", note)
+                    self.assertNotIn("running out of RAM", note)
+                    self.assertNotIn("dmesg", note)
+            engine.proc.poll.return_value = 0xC0000005
+            note = engine.death_note()
+            self.assertIn("not a lack of memory", note)
+            self.assertIn("github.com/ruc1j/XeStrata-890M/issues", note)
+            self.assertNotIn("Event Viewer", note)
+            self.assertIn("Event Viewer", self.on_windows(engine))   # where Windows keeps the proof
+            engine.proc.poll.return_value = 3                         # an exit of its own keeps its last log line
+            self.assertIn("The engine exited (code 3). Its last log line: xestrata prefill", engine.death_note())
+
+    def test_an_exit_nobody_can_read_is_not_called_ram_on_windows(self):
+        import tempfile
+        engine = self.bare(0.3)
+        with tempfile.TemporaryDirectory() as d:
+            engine.log_path = os.path.join(d, "e.log")
+            open(engine.log_path, "w").close()
+            engine.proc.poll.return_value = None
+            engine.proc.wait.return_value = None                 # the exit status was never read
+            engine._last_exit_code = None
+            win = self.on_windows(engine)
+            self.assertIn("not known to be a memory problem", win)
+            self.assertNotIn("running out of RAM", win)
+            self.assertIn("Event Viewer", win)
+            self.assertIn("running out of RAM", engine.death_note())   # Linux keeps its hint
+
+    def test_ram_is_still_named_when_the_log_or_the_kill_says_so(self):
+        import tempfile
+        engine = self.bare(0.3)
+        with tempfile.TemporaryDirectory() as d:
+            engine.log_path = os.path.join(d, "e.log")
+            with open(engine.log_path, "w", encoding="utf-8") as f:
+                f.write("terminate called after throwing an instance of 'std::bad_alloc'\n")
+            for rc in (0xC0000005, -11, -6, None):
+                engine.proc.poll.return_value = rc
+                engine.proc.wait.return_value = None
+                engine._last_exit_code = None
+                with self.subTest(rc=rc):
+                    self.assertIn("running out of RAM", engine.death_note())   # the engine's own log says bad_alloc
+                    self.assertIn("running out of RAM", self.on_windows(engine))
+            open(engine.log_path, "w").close()
+            engine.proc.poll.return_value = -6                   # the same signal without a word about memory: a crash
+            self.assertIn("The engine crashed (killed by SIGABRT)", engine.death_note())
+            engine.proc.poll.return_value = -9                   # the kernel's kill (the OOM killer) stays RAM
+            self.assertIn("running out of RAM", engine.death_note())
+
     def test_death_note_finds_the_watchdog_line_under_a_long_trace(self):
         # #1705: XESTRATA_VERIFY_TRACE dumps (~30 KB) after the watchdog's line must not hide it
         import tempfile

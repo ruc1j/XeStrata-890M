@@ -1623,16 +1623,21 @@ class StrataEngine:
                     + "), so the engine ended. The next request starts it again. If this repeats, please report it at "
                     "github.com/ruc1j/XeStrata-890M/issues with the log.")
         rc = self.exit_code()                   # the status kept while a restart has not started the next one yet
-        if rc is not None and rc >= 0 and self.last_err:  # its own last words on stdout: they say why
+        crashed = engine_crashed(rc)            # a signal that is a crash, or a Windows crash status (0xC0000005 ...)
+        if rc is not None and rc >= 0 and not crashed and self.last_err:  # its own last words on stdout: they say why
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
                     "github.com/MistVVK/XeStrata/issues with the log.")
         last = next((x.strip() for x in reversed(tail.splitlines())
                      if x.strip().startswith(("xestrata", "ERR", "Xe runtime"))), "")
-        if rc is not None and rc < 0 and -rc != signal.SIGKILL:   # issue #12: a crash, not the OS ending it for RAM
+        # upstream #7245: RAM is named only where something points at it - the engine's own log (bad_alloc ...), the
+        # kernel's kill (signal 9) or, on Linux, an exit nobody can read.  A crash the system reports is a fault in
+        # the engine, and on Windows memory never ends a process by itself (it slows down).
+        ram_in_log = re.search(r"bad_alloc|cannot allocate memory|not enough memory|out of memory", tail, re.I)
+        if rc is not None and rc < 0 and -rc != signal.SIGKILL and not ram_in_log:   # issue #12: a crash, not RAM
             return (f"The engine crashed ({exit_text(rc)}). " + (f"It reported: {self.last_err}" if self.last_err
                     else f"Its last log line: {last}" if last else "It wrote nothing about it") +
                     " - please report it with the log.")
-        if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
+        if rc is not None and rc >= 0 and not crashed and last:   # it ended by itself: its last words say why (#215)
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
                     "report it at github.com/MistVVK/XeStrata/issues with the log.")
         rt_note = rttime_limit_note() if rc == -9 else ""
@@ -1641,6 +1646,19 @@ class StrataEngine:
                     "process|out of memory') shows an out-of-memory kill instead, close other programs or use a "
                     "smaller "
                     "model (Q2_0 / IQ2_XS).")
+        windows = sys.platform == "win32"
+        if rc != -9 and not ram_in_log and crashed:       # a Windows crash status (a signal was answered above)
+            return ("The engine crashed (" + engine_exit_words(rc) + "). That is a fault in the engine itself, not a "
+                    "lack of memory: closing other programs or choosing a smaller model will not help. Please report "
+                    "it at github.com/ruc1j/XeStrata-890M/issues with the engine log"
+                    + (" and the Application error entry of Windows Event Viewer (Windows Logs, Application: the "
+                       "faulting module and offset)." if windows else "."))
+        if windows and rc is None and not ram_in_log:
+            return ("The engine ended and Windows gave no exit status, so the cause is not known. It is not known to "
+                    "be a memory problem: Windows slows down when it runs short of memory, it does not end programs. "
+                    "If it repeats, please report it at github.com/ruc1j/XeStrata-890M/issues with the engine log and "
+                    "the Application error entry of Windows Event Viewer (Windows Logs, Application: the faulting "
+                    "module and offset).")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'). Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
