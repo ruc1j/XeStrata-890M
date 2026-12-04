@@ -874,6 +874,11 @@ class _CpuRamFallback:
 class Telemetry:
     # a card's readings kept as a history of their own (history["gpus"]), for the Monitor's tab of that card
     CARD_SERIES = ("util", "mem_used", "temp", "power", "pcie_rx_mb")
+    # upstream b7357be0d: a sample a second while someone reads them (GET /metrics, the monitor, the stall check), one
+    # every 10 s once nobody has for 15 s; a read wakes the sampler at once
+    ACTIVE_INTERVAL_S = 1.0
+    IDLE_AFTER_S = 15.0
+    IDLE_INTERVAL_S = 10.0
 
     def __init__(self, extra=None, gpus=None):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpus`: the cards to read,
@@ -909,6 +914,9 @@ class Telemetry:
         }
         self._disk_prev = None
         self._stop = threading.Event()
+        self._wake = threading.Condition()
+        self._last_read = time.monotonic()
+        self._idle_wait = False
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
@@ -972,9 +980,23 @@ class Telemetry:
         """Ends the sampler thread (a server that stops, a test's service): it used to run for the life of the
         process."""
         self._stop.set()
+        with self._wake:
+            self._wake.notify_all()
+
+    def _wait_next(self) -> None:
+        with self._wake:
+            if self._stop.is_set():
+                return
+            idle = time.monotonic() - self._last_read > self.IDLE_AFTER_S
+            self._idle_wait = idle
+            try:
+                self._wake.wait(self.IDLE_INTERVAL_S if idle else self.ACTIVE_INTERVAL_S)
+            finally:
+                self._idle_wait = False
 
     def _loop(self):
-        """One sample a second, for as long as the server lives.  A failing sample (a machine whose GPU or psutil
+        """One sample a second while someone reads them, one every 10 s when nobody has for 15 s (_wait_next), for as
+        long as the server lives.  A failing sample (a machine whose GPU or psutil
         source is not readable) must not end the thread, or `GET /metrics` silently stops updating: it says so once
         and keeps trying (upstream b3db5a1c8, #3590)."""
         complained = False
@@ -985,7 +1007,7 @@ class Telemetry:
                 if not complained:                    # once, not once a second
                     print(f"[xestrata] metrics: a sample failed ({e}); the sampler keeps trying", flush=True)
                     complained = True
-                self._stop.wait(1.0)
+                self._wait_next()
                 continue
             with self.lock:
                 self.now = s
@@ -997,9 +1019,14 @@ class Telemetry:
                     for k in self.CARD_SERIES:
                         v = card.get(k)
                         h[k].append(round(v, 2) if isinstance(v, float) else v)
-            self._stop.wait(1.0)
+            self._wait_next()
 
     def snapshot(self):
+        self._last_read = time.monotonic()
+        if self._idle_wait:                           # a reader again: the next sample now, then one a second
+            with self._wake:
+                if self._idle_wait:
+                    self._wake.notify_all()
         with self.lock:
             history: dict = {k: list(v) for k, v in self.hist.items()}
             if self.now.get("gpus"):

@@ -172,9 +172,11 @@ class Tokenizer:
             parts = m.split(" ")
             if len(parts) != 2:
                 raise ValueError("merge %d is not a pair: %r" % (i, m))
-            if parts[0] not in self.ids or parts[1] not in self.ids:
+            i0, i1 = self.ids.get(parts[0]), self.ids.get(parts[1])
+            if i0 is None or i1 is None:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
-            self.ranks[(parts[0], parts[1])] = i
+            # the vocabulary's own strings as the keys, not two more copies a merge (upstream b7357be0d: RAM)
+            self.ranks[(self.tokens[i0], self.tokens[i1])] = i
         if pre not in PRE_TYPES:
             raise ValueError("pre-tokenizer %r is not supported (%s)" % (pre, ", ".join(sorted(PRE_TYPES))))
         pattern, self.ignore_merges, _ = PRE_TYPES[pre]
@@ -412,6 +414,11 @@ class Tokenizer:
         return [s for s, g in zip(parts, gone) if not g]
 
     PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
+    PIECE_CACHE_MAX_LEN = 256    # longer pieces (base64, minified code) are not kept (upstream b7357be0d)
+
+    def clear_caches(self) -> None:
+        """The remembered pieces' ids, dropped when the server unloads the model (upstream b7357be0d)."""
+        self._piece_ids.clear()
 
     def _encode_plain(self, text: str) -> list[int]:
         out: list[int] = []
@@ -432,7 +439,7 @@ class Tokenizer:
                         if i is None:
                             raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                         got.append(i)
-                if len(cache) < self.PIECE_CACHE_MAX:
+                if len(piece) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
         return out

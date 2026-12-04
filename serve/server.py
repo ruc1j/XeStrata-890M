@@ -6081,6 +6081,17 @@ class Service:
                 return r
             time.sleep(0.25)
 
+    def _clear_prompt_caches(self) -> None:
+        """upstream b7357be0d: an unloaded model keeps no prompt texts and no tokenizer pieces in RAM (the next request
+        encodes its prompt whole; the engine's own conversation cache is not touched)."""
+        prompts = getattr(self, "prompts", None)
+        if prompts is not None and getattr(prompts, "entries", None) is not None:
+            with prompts.lock:
+                prompts.entries.clear()
+        clear = getattr(getattr(self, "tok", None), "clear_caches", None)
+        if callable(clear):
+            clear()
+
     def unload(self, idle_for: float | None = None) -> str:
         """Stop the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, or
         with idle_for: one ran more recently than that) or "unsupported"."""
@@ -6092,6 +6103,7 @@ class Service:
             if not self.loaded():
                 # POST /unload gives the card back even when the engine already died (#4352)
                 self._release_orphan_encoder()
+                self._clear_prompt_caches()
                 return "not loaded"
             with self.status_lock:
                 if self.status.get("busy") or self.status.get("queued"):
@@ -6102,6 +6114,7 @@ class Service:
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
             self.vision_held = False
+            self._clear_prompt_caches()
             print(f"[xestrata] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}; "
                   "the next request loads it again", flush=True)
             return "unloaded"
@@ -6247,16 +6260,30 @@ class Service:
         the requests already running end as the engine closes, as before."""
         self.draining = True
 
+    @staticmethod
+    def _bounded_pretty_json(obj, limit: int = 262144) -> tuple[str, bool]:
+        """upstream b7357be0d: the monitor's indented JSON of `obj`, cut at `limit` characters, and whether it was cut;
+        the encoder stops there instead of writing a long request whole first."""
+        parts: list[str] = []
+        total = 0
+        for chunk in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(obj):
+            parts.append(chunk[:limit + 1 - total])
+            total += len(parts[-1])
+            if total > limit:
+                break
+        raw = "".join(parts)
+        return raw[:limit], total > limit
+
     def begin_request(self, path, req):
         """#332: a monitor record for this request, or None when the monitor is off (nothing is kept then)."""
         if not self.api_monitor:
             return None
-        raw = json.dumps(req, ensure_ascii=False, indent=2)
+        inp, inp_cut = self._bounded_pretty_json(req)
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.model,
                   "started_at": time.time(), "state": "queued", "stream": bool(req.get("stream")),
                   "response_format": (req.get("response_format") or {}).get("type")
                   if isinstance(req.get("response_format"), dict) else None,
-                  "input": raw[:262144], "input_truncated": len(raw) > 262144,
+                  "input": inp, "input_truncated": inp_cut,
                   "output": "", "reasoning": "", "output_truncated": False, "reasoning_truncated": False,
                   "queue_s": 0.0, "load_s": 0.0, "first_token_s": None,
                   "_clock": time.perf_counter()}
@@ -9737,10 +9764,10 @@ def make_handler(svc: Service):
             if code >= 400 and path.startswith("/v1/messages"):
                 headers = {**(headers or {}), "request-id": request_id}
             if self.record is not None:
+                resp, resp_cut = svc._bounded_pretty_json(obj)   # outside the lock (upstream b7357be0d)
                 with svc.status_lock:
                     self.record["http_status"] = code
-                    raw = json.dumps(obj, ensure_ascii=False, indent=2)
-                    self.record.update(response=raw[:262144], response_truncated=len(raw) > 262144)
+                    self.record.update(response=resp, response_truncated=resp_cut)
                     for key in ("error", "usage", "timings"):
                         if key in obj:
                             self.record[key] = obj[key]
@@ -11830,10 +11857,12 @@ def make_handler(svc: Service):
                         if self.record is not None:
                             with svc.status_lock:
                                 for name, value in (("output", content), ("reasoning", reasoning)):
-                                    if value:
-                                        combined = self.record[name] + value
-                                        self.record[name] = combined[:262144]
-                                        self.record[name + "_truncated"] |= len(combined) > 262144
+                                    if value:   # upstream b7357be0d: a full record is not copied again per piece
+                                        room = 262144 - len(self.record[name])
+                                        if room > 0:
+                                            self.record[name] += value[:room]
+                                        if len(value) > room:
+                                            self.record[name + "_truncated"] = True
                                 if usage:
                                     self.record["usage"] = usage
                                 if timings:
