@@ -4675,6 +4675,10 @@ int main(int argc, char** argv) {
     }
     strata::core::ModelGeometry g = strata::core::kCompiledGeometry;   // the compiled shape; the model file may lower the expert count below
     int64_t K = strata::core::kCompiledGeometry.n_expert_used;
+    // the PLE n-gram hash constants: the model file's when it carries them (Qwen4-35B-A3B's heads hash into 10M rows each,
+    // Flash-Next's into 20M), else the Flash-Next artifact's (upstream Strata's ple_consts_run)
+    strata::kernels::PleConsts ple_consts_run = strata::kernels::ple_artifact_consts();
+    bool ple_consts_from_file = false;
     // the model file's rope keys (llama.cpp's names; the artifact ships none today)
     std::string gguf_rope_type;
     double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
@@ -4690,6 +4694,28 @@ int main(int argc, char** argv) {
                 return 1;
             }
             K = spec.n_expert_used;
+            {
+                const std::string p = spec.arch_name + ".";
+                auto arr = [&](const char* k, std::vector<uint64_t>& out) {
+                    const strata::MetaValue* v = model_gguf.get(p + k);
+                    if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
+                    for (const strata::MetaValue& e : v->items) out.push_back(e.u);
+                    return true;
+                };
+                std::vector<uint64_t> pm, pv, po;
+                const bool a1 = arr("ple.layer_multipliers", pm), a2 = arr("ple.head_vocab_sizes", pv),
+                           a3 = arr("ple.head_offsets", po);
+                if (a1 || a2 || a3) {
+                    std::string perr;
+                    if (!(a1 && a2 && a3) ||
+                        !strata::kernels::ple_consts_from_arrays(pm, pv, po, 0, ple_consts_run, perr)) {
+                        std::fprintf(stderr, "xestrata generate: %s: the PLE hash constants in the model file are not usable: %s\n",
+                                     o.native_preset.c_str(), (a1 && a2 && a3) ? perr.c_str() : "one of the three arrays is missing");
+                        return 1;
+                    }
+                    ple_consts_from_file = true;
+                }
+            }
             gguf_rope_base = spec.rope_base;
             gguf_rope_type = spec.rope_scaling_type;
             gguf_rope_factor = spec.rope_scaling_factor;
@@ -5194,7 +5220,13 @@ int main(int argc, char** argv) {
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        ss.ple.consts = ple_consts_run;
+        if (ple_consts_from_file)
+            std::fprintf(stderr, "xestrata generate: PLE hash constants from the model file (head 0: %llu rows at %llu, "
+                                 "head 15: %llu rows at %llu)\n", (unsigned long long) ple_consts_run.vocab[0],
+                         (unsigned long long) ple_consts_run.offset[0],
+                         (unsigned long long) ple_consts_run.vocab[strata::kernels::PLE_N_HEADS - 1],
+                         (unsigned long long) ple_consts_run.offset[strata::kernels::PLE_N_HEADS - 1]);
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
