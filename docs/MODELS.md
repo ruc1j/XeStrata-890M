@@ -84,6 +84,31 @@ How far the same model is compressed. Sizes and RAM are in GB; Sync's are in GiB
 All of the model's experts ([how it works](../README.md#how-it-works)) are kept in RAM.
 More detail on each version is in [DETAILS](DETAILS.md#which-model).
 
+## Qwen4-35B-A3B
+
+A model of `qwen4exp`'s q4_lite shape (35B, 3B active, 256 experts).  setup does not offer it yet; run it by these
+steps.
+
+1. Build the engine at the q4_lite shape (`-DSTRATA_GEOMETRY=q4_lite`, for example the target `xestrata-engine`
+   in `build/free-q4lite`).  The shape is fixed when the engine is compiled, so this engine cannot run
+   Qwen3.8-Flash-Next.
+1. Pick a quantization from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and download
+   its two shards.  UD-IQ4_XS is 20.5 GB and 11.5 GB.
+1. The published files are in llama.cpp's layout (the 40 trunk layers and the in-file MTP block, merged tensors).
+   `python3 tools/qwen4_split_gguf.py --gguf <shard 1> --out <trunk file>` writes the trunk-only file the engine reads
+   (19.9 GB for UD-IQ4_XS).  After that, shard 1 is no longer needed.  The PLE table stays in shard 2, which the engine
+   reads with `--ple-gguf`.
+1. Make the pack and the expert profile:
+   `python3 tools/iq_pack.py --gguf <trunk file> --out <pack> --compat-bf16` and
+   `python3 tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out <pack>/expert-profile.bin`.
+1. Give the engine `--pack <pack> --native <trunk file> --native-dense-gguf <trunk file> --ple-gguf <shard 2>
+   --expert-profile <pack>/expert-profile.bin --expert-cache 10240 --spec 2 --prefill auto --kv int8`.
+   A native pack needs `--spec` 2 or more.  Without `--native-dense-gguf`, the `--ple-gguf` file is read as dense
+   tensors as well, and the tensors it then holds twice are refused.
+
+On the Radeon 890M (UD-IQ4_XS, all 10,240 expert slots in RAM), decode was 30.1 tok/s (6 chats, greedy, 200 tokens) and
+prefill 581 tok/s at 6,794 tokens and 559 tok/s at 27,264 tokens.  The in-file MTP block (the drafter) is not used.
+
 ## Inkling-2-Mini
 
 A 1.8B-active language model from Thinking Machines, with 128 experts, a 3-pass loop and hybrid attention.

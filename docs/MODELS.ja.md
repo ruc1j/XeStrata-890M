@@ -84,6 +84,27 @@ RAM が足りないときの[省 RAM モード](DETAILS.ja.md#ram-がモデル�
 モデルのエキスパート（[しくみ](../README.ja.md#しくみ)）はすべて RAM に置きます。
 版ごとの詳しい説明は [DETAILS](DETAILS.ja.md#モデルの選び方) にあります。
 
+## Qwen4-35B-A3B
+
+`qwen4exp` の q4_lite の形のモデルです（35B、稼働 3B、エキスパート 256）。setup ではまだ選べないので、次の手順で動かします。
+
+1. エンジンを q4_lite の形でビルドします（`-DSTRATA_GEOMETRY=q4_lite`、たとえば `build/free-q4lite` にターゲット `xestrata-engine`）。
+   形はコンパイルのときに決まるので、このエンジンでは Qwen3.8-Flash-Next を動かせません。
+1. [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) から量子化を 1 つ選び、2 つのシャードを取ります。
+   UD-IQ4_XS は 20.5 GB と 11.5 GB です。
+1. 公開されたファイルは llama.cpp の配置です（幹の 40 層とファイルの中の MTP ブロック、まとめたテンソル）。
+   `python3 tools/qwen4_split_gguf.py --gguf <シャード 1> --out <幹のファイル>` で、エンジンが読む幹だけのファイルを書きます（UD-IQ4_XS で 19.9 GB）。
+   書いたあと、シャード 1 は要りません。PLE の表はシャード 2 に残り、エンジンは `--ple-gguf` で読みます。
+1. pack とエキスパートのプロファイルを作ります。
+   `python3 tools/iq_pack.py --gguf <幹のファイル> --out <pack> --compat-bf16` と、
+   `python3 tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out <pack>/expert-profile.bin` です。
+1. エンジンには `--pack <pack> --native <幹のファイル> --native-dense-gguf <幹のファイル> --ple-gguf <シャード 2>
+   --expert-profile <pack>/expert-profile.bin --expert-cache 10240 --spec 2 --prefill auto --kv int8` を渡します。
+   native の pack には `--spec` が 2 以上要ります。`--native-dense-gguf` を省くと、`--ple-gguf` のファイルも密なテンソルとして読まれ、同じテンソルが 2 つあると断られます。
+
+Radeon 890M（UD-IQ4_XS、エキスパートの 10,240 枠すべてを RAM に置く）では、decode が 30.1 tok/s（6 つの会話、greedy、200 トークン）、
+prefill が 6,794 トークンで 581 tok/s、27,264 トークンで 559 tok/s でした。ファイルの中の MTP ブロック（下書き）は使っていません。
+
 ## Inkling-2-Mini
 
 Thinking Machines の 1.8B 稼働の言語モデルです。128 のエキスパート、3 周のループ、混合注意を使います。
