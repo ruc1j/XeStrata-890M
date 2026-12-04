@@ -7905,8 +7905,14 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
 
 
 def markup_names(text: str) -> list[str]:
-    """The names written in the `<function=NAME>` openers of a piece of text."""
-    return [m.group(1).strip() for m in re.finditer(r"<function=([^<>\n]+?)>", text)]
+    """The names written in the `<function=NAME>` openers of a piece of text, and in the `"name"` of a JSON body right
+    after a `<tool_call>` (upstream a0fb0aa89: an undeclared name there is rejected with the nearest declared one)."""
+    out = [m.group(1).strip() for m in re.finditer(r"<function=([^<>\n]+?)>", text)]
+    for m in re.finditer(r'<tool_call>\s*\{[^{}]*?"name"\s*:\s*"([^"\\\n]+)"', text):
+        name = m.group(1).strip()
+        if name and name not in out:
+            out.append(name)
+    return out
 
 
 def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None) -> str:

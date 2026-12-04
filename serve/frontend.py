@@ -2367,6 +2367,7 @@ class OutputParser:
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
+        self._json_lead = ""   # the newlines before a JSON call's <tool_call>, given back if it is no call
         self.schemas = {t.get("name"): t for t in tools or []}
         # #4663: the request defers tools (Anthropic's tool search, see anthropic_tools): the client holds back more
         # tools than it declares, so a call for an undeclared name is a call too - Claude Code runs it, where text
@@ -3411,8 +3412,13 @@ class OutputParser:
                         and not after.startswith(FUNC_START)):
                     self.unread += 1
                 if kind in ("param", "json", "missing"):
-                    if i and self.buf[:i].strip():
-                        out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                    before = self.buf[:i]
+                    kept = before.rstrip("\n") if before.strip() else ""
+                    # upstream a0fb0aa89: a JSON body that turns out to be no call goes out as the text it was, the
+                    # newlines before its opener included
+                    self._json_lead = before[len(kept):] if kind == "json" else ""
+                    if kept:
+                        out.append(Event("content", self._track(kept)))
                     rest = self.buf[i + len(CALL_START):]
                     if kind == "param":                  # <parameter=NAME> as the opener: the call's <function=NAME>
                         at = len(rest) - len(after)
@@ -3484,8 +3490,10 @@ class OutputParser:
                 if i < 0:
                     return out
                 call = json_tool_call(self.buf[:i].strip(), self.schemas)
+                newlines, self._json_lead = self._json_lead, ""
                 if call is None:
-                    out.append(Event("content", self._track(CALL_START + self.buf[:i + len(CALL_END)])))
+                    self.unread += 1                     # tool-call markup that is no call (upstream a0fb0aa89)
+                    out.append(Event("content", self._track(newlines + CALL_START + self.buf[:i + len(CALL_END)])))
                 else:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[i + len(CALL_END):]

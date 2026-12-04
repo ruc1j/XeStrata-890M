@@ -312,5 +312,25 @@ class ServerRetry(unittest.TestCase):
         self.assertEqual(r.get("strata_unread_tool_markup"), want)
 
 
+class JsonMarkup(unittest.TestCase):
+    """upstream a0fb0aa89: a JSON call's name is read for the retry's hint, and a JSON body that is no call goes out as
+    the text it was (the newlines before its opener included) and counts as unread markup."""
+
+    def test_json_markup_names(self):
+        raw = 'Checking.\n<tool_call>\n{"name": "psh", "arguments": {"command": "ls"}}\n</tool_call>'
+        self.assertEqual(markup_names(raw), ["psh"])
+        self.assertEqual(closest_declared("psh", DECLARED), "pwsh")
+        self.assertEqual(markup_names(call("read", file_path="a") + "\n" + raw), ["read", "psh"])
+
+    def test_json_body_that_is_no_call(self):
+        raw = 'Checking.\n\n<tool_call>\n{"name": "nope", "arguments": {"command": "ls"}}\n</tool_call>'
+        p = OutputParser(thinking=False, tools=TOOLS, stream_tools=True, recover=True, declared_only=True)
+        evs = p.feed(raw) + p.finish("stop")
+        text = "".join(e.text for e in evs if e.kind == "content")
+        self.assertEqual(text, raw)
+        self.assertFalse([e for e in evs if e.kind == "tool_call"])
+        self.assertEqual(p.unread, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
