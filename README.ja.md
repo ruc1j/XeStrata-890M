@@ -114,7 +114,7 @@ AMD の GPU では intel/llvm の DPC++ の HIP のターゲットでその SYCL
      verify は提案の行の種類（mu の提案、点の提案、NULL の末尾、ただの追加）ごとに規則を変え、提案になかったトークンを下書きに受け取ったときは誤りのトークンを返して窓をそこで切ります。
      下書きの方針は、採られた行の数と提案が通らなかった回数を見て、次の窓の大きさを決めます。
      推測の確率を使うときは、CPU のエキスパートの行を窓の大きさに依らない計算で求めます（canonical の行はもともとそうなので、`STRATA_CANON=0` のときだけ変わります）。
-   - `XESTRATA_DRAFT_PENALTY=1`（opt-in）で、要求のペナルティ（repeat、frequency、presence）を、head の 1 ビットの写しが選んだ下書きの候補にも掛けます。
+   - 要求のペナルティ（repeat、frequency、presence）を、head の 1 ビットの写しが選んだ下書きの候補にも掛けます（`XESTRATA_DRAFT_PENALTY=0` で外せます）。
      greedy の下書きはペナルティを掛けたあとの最大を選び、標本抽出の q はペナルティを掛けた候補から作ります。下書きは提案だけなので、答えと出力の分布は変わりません。
      Radeon 890M の presence_penalty 1.5 で、greedy は 39.75 から 40.93 tok/s（+3.0%）になり、temperature 0.7 は +0.2% で揺れの中でした。
    - `STRATA_VERIFY_MARGIN=a,pmin`（opt-in、答えが変わります）: greedy の要求で、下書きが本体の argmax でなくても、本体の確率が argmax の a 倍以上かつ

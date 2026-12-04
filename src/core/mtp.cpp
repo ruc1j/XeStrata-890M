@@ -620,17 +620,17 @@ bool MtpDrafter::setup_coupled(std::string& err) {
 }
 
 namespace {
-// XeStrata-890M, XESTRATA_DRAFT_PENALTY=1 (off by default): the drafts of a request with penalties take them over the
-// sketch's candidates, in the target's arithmetic and over the same window (core/coupled_draft.hpp).  Sampled drafts: q
-// is the chain over the penalised candidates (any q keeps the target's distribution).  Argmax drafts (greedy requests,
-// and sampled ones below spec_prob_min_temp): the penalised candidates' best, which is what the target picks.  The
-// candidates are chosen without the penalties, as before.  Off by default because it was measured on the Radeon 890M
-// alone, faster only for greedy requests (presence_penalty 1.5: 39.75 -> 40.93 tok/s, +3.0%; at temperature 0.7 +0.2%,
-// within the run-to-run spread).
+// XeStrata-890M, XESTRATA_DRAFT_PENALTY (on by default, =0 turns it off): the drafts of a request with penalties take
+// them over the sketch's candidates, in the target's arithmetic and over the same window (core/coupled_draft.hpp).
+// Sampled drafts: q is the chain over the penalised candidates (any q keeps the target's distribution).  Argmax
+// drafts (greedy requests, and sampled ones below spec_prob_min_temp): the penalised candidates' best, which is what
+// the target picks.  The candidates are chosen without the penalties, as before.  Neither the answers nor the output's
+// distribution change.  Measured on the Radeon 890M alone (presence_penalty 1.5): greedy 39.75 -> 40.93 tok/s (+3.0%),
+// temperature 0.7 +0.2% (within the run-to-run spread).
 bool draft_penalty_on() {
     static const bool on = [] {
         const char* v = strata::env_get("DRAFT_PENALTY");
-        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     return on;
 }
@@ -703,10 +703,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if ((coupled_draft_env() || spec_prob_on()) && cparams_ == nullptr && !setup_coupled(err)) return false;
     if (!make_hc_q8(err)) return false;
     if (shared == nullptr && !make_sketch(err)) return false;
-    if (shared == nullptr && draft_penalty_on())
-        std::fprintf(stderr, "xestrata mtp: XESTRATA_DRAFT_PENALTY: %s\n",
-                     coupled_ok_ && sk_bits_ != nullptr ? "a request's drafts take its penalties over the sketch's candidates"
-                                                        : "nothing to do (it needs the head sketch and the sampled drafts' buffers)");
+    if (shared == nullptr && draft_penalty_on() && coupled_ok_ && sk_bits_ != nullptr)
+        std::fprintf(stderr, "xestrata mtp: a request's drafts take its penalties over the sketch's candidates "
+                             "(XESTRATA_DRAFT_PENALTY=0 turns this off)\n");
     // upstream XeStrata's draft head at 2 bits (setup_int2): only where the one-bit sketch above is off
     // (STRATA_MTP_SKETCH=0); the sketch already reads a quarter of the head, and both re-pick the head's rows
     if (shared != nullptr) int2_ = shared->int2_;

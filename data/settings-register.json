@@ -746,7 +746,7 @@
   },
   "HEAD_MIX_MULTI": {
    "reads": [
-    "src/core/mtp.cpp:1095",
+    "src/core/mtp.cpp:1094",
     "src/core/verify.cpp:377"
    ]
   },
@@ -1288,7 +1288,7 @@
   },
   "MTP_PREFILL_SYNC": {
    "reads": [
-    "src/core/mtp.cpp:1334"
+    "src/core/mtp.cpp:1333"
    ]
   },
   "MTP_REVISION": {
@@ -1298,7 +1298,7 @@
   },
   "MTP_SHARED_BRANCH": {
    "reads": [
-    "src/core/mtp.cpp:1049"
+    "src/core/mtp.cpp:1048"
    ]
   },
   "MTP_TOP2": {
@@ -2144,7 +2144,7 @@
   },
   "SPEC_COST": {
    "reads": [
-    "src/core/mtp.cpp:1487",
+    "src/core/mtp.cpp:1486",
     "src/spec/draft_policy.cpp:269",
     "src/spec/draft_policy.cpp:298"
    ]
@@ -2176,7 +2176,7 @@
   },
   "SPEC_SOURCE_COST": {
    "reads": [
-    "src/core/mtp.cpp:1501"
+    "src/core/mtp.cpp:1500"
    ]
   },
   "SPEC_WATCH": {

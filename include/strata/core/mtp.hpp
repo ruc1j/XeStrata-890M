@@ -168,8 +168,8 @@ public:
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
     /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
     /// the target's Philox draw for the verifying row, and `probs` is the draft's probability under that chain; a
-    /// greedy one keeps the argmax drafts and their graphs (XESTRATA_DRAFT_PENALTY=1: a request with penalties drafts
-    /// over its penalised candidates).  A no-op when the switch is off.
+    /// greedy one keeps the argmax drafts and their graphs (XESTRATA_DRAFT_PENALTY, on by default: a request with
+    /// penalties drafts over its penalised candidates).  A no-op when neither applies.
     void set_draft_sampling(const strata::kernels::SamplerParams& sp);
     /// Coupled mode with penalties (or wants_history()): the history the next draft() chain starts from - what the session holds after the
     /// window's commit (`tail`) and the window's pick at its last accepted row (`next`, the next window's row 0).
@@ -177,7 +177,7 @@ public:
     std::function<bool(int, float)> chain_rule_;
     std::function<int()> chain_kept_;
     bool coupled() const { return coupled_active_; }
-    /// XeStrata-890M (XESTRATA_DRAFT_PENALTY=1): whether the next draft() reads the penalty history (set_draft_history):
+    /// XeStrata-890M (XESTRATA_DRAFT_PENALTY): whether the next draft() reads the penalty history (set_draft_history):
     /// a coupled request, or one whose argmax drafts take its penalties.
     bool wants_history() const { return coupled_active_ || pen_active_; }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): this request's drafts are SAMPLED from
@@ -241,7 +241,7 @@ private:
     bool setup_coupled(std::string& err);
     strata::gpu::Graph* round_exec_c_[9] = {};
     strata::gpu::Graph* step_exec_c_[9] = {};
-    // XeStrata-890M (XESTRATA_DRAFT_PENALTY=1): the graphs of a request with penalties over the sketch's candidates,
+    // XeStrata-890M (XESTRATA_DRAFT_PENALTY): the graphs of a request with penalties over the sketch's candidates,
     // [0] the argmax drafts', [1] the coupled ones'; a request without penalties keeps the graphs above
     strata::gpu::Graph* round_exec_p_[2][9] = {};
     strata::gpu::Graph* step_exec_p_[2][9] = {};
