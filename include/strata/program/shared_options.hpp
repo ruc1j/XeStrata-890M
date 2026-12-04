@@ -10,6 +10,7 @@
 #include "strata/core/window_rows.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -29,6 +30,65 @@ namespace strata::program {
 /// are auto; the tier is filled from this run's routing unless a profile is given as a head start.
 inline int64_t expert_cache_request(const std::string& value) {
     return value == "auto" || value.empty() ? -1 : (int64_t) std::strtoll(value.c_str(), nullptr, 10);
+}
+
+// --deterministic / XESTRATA_DETERMINISTIC=1 (upstream afb43ae35; opt-in, off by default): the same prompt and settings
+// give the same answer on every run.  Three things depend on timing: which missed experts the CPU computes (the
+// adaptive tier's copies, the prompt's CPU share; the CPU and GPU rows differ in the last bits for some expert types),
+// and the size of each verify window, which the draft policy picks from live round times (another size is another
+// batch for the verifier).  The mode computes every missed expert on the GPU (--pcie-frac 1 unless one is given), keeps
+// the prompt's CPU share off (XESTRATA_PREFILL_CPU_SHARE=0 unless it is set) and takes the draft policy's fixed cost
+// table (XESTRATA_SPEC_FIXED=1 unless it is set); a value the person set is kept and said.  upstream (RTX A6000, IQ3_S
+// pack, MTP spec 4): 6 of 6 runs gave the same tokens, decode about 3% slower.  Both engines: main() calls
+// deterministic_start before it hands the run to the plain engine, and each engine calls deterministic_pcie after its
+// options.
+inline bool& deterministic_mode() {
+    static bool on = false;
+    return on;
+}
+
+inline void deterministic_start(int argc, char** argv) {
+    bool on = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--deterministic") on = true;
+    if (const char* v = strata::env_get("DETERMINISTIC"); v != nullptr && v[0] != '\0' && v[0] != '0') on = true;
+    if (!on) return;
+    deterministic_mode() = true;
+    auto set = [](const char* name, const char* value) {
+#if defined(_WIN32)
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 0);
+#endif
+    };
+    std::string said;
+    if (const char* share = strata::env_get("PREFILL_CPU_SHARE"); share == nullptr) {
+        set("XESTRATA_PREFILL_CPU_SHARE", "0");
+        said = "the prompt does not use CPU experts (XESTRATA_PREFILL_CPU_SHARE=0)";
+    } else {
+        said = std::string("XESTRATA_PREFILL_CPU_SHARE=") + share + " is kept, so the prompt may not repeat exactly";
+    }
+    if (const char* fixed = strata::env_get("SPEC_FIXED"); fixed == nullptr) {
+        set("XESTRATA_SPEC_FIXED", "1");
+        said += ", and the verify windows' sizes follow a fixed cost table, not the round times (XESTRATA_SPEC_FIXED=1)";
+    } else if (fixed[0] != '1') {
+        said += std::string(", and XESTRATA_SPEC_FIXED=") + fixed +
+                " is kept, so the verify windows' sizes follow the round times and the answers may not repeat exactly";
+    }
+    std::fprintf(stderr,
+                 "xestrata: deterministic mode on (--deterministic / XESTRATA_DETERMINISTIC=1): every missed expert is "
+                 "computed on the GPU (--pcie-frac 1 unless one is given), %s; the same prompt and settings give the same "
+                 "answer on every run\n",
+                 said.c_str());
+}
+
+/// --deterministic: every missed expert on the GPU, as an explicit --pcie-frac 1 (a share given is kept and said).
+inline void deterministic_pcie(double& pcie_frac, const char* who) {
+    if (!deterministic_mode()) return;
+    if (pcie_frac < 0.0) pcie_frac = 1.0;
+    else if (pcie_frac < 1.0)
+        std::fprintf(stderr, "%s: deterministic mode: --pcie-frac %.2f is kept, so a missed expert may still run on the "
+                             "CPU and the answers may not repeat exactly\n", who, pcie_frac);
 }
 
 struct SharedOptionFields {
@@ -274,6 +334,7 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     if (a == "--prompt-cache-tail" && f.prompt_cache_tail) { *f.prompt_cache_tail = true; return 1; }
     if (a == "--prompt-cache-spread" && f.prompt_cache_spread) { *f.prompt_cache_spread = true; return 1; }
     if (a == "--conversation-save-compress" && f.conversation_save_compress) { *f.conversation_save_compress = true; return 1; }
+    if (a == "--deterministic") return 1;   // read in main() before either engine starts (deterministic_start)
     if (a == "--no-host-worker") {
         if (f.no_host_worker) { *f.no_host_worker = true; return 1; }
         if (f.pool_host_works) { *f.pool_host_works = false; return 1; }

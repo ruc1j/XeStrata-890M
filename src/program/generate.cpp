@@ -846,6 +846,11 @@ void usage() {
                  "                       its final residual rows and its argmaxes, then each row's position:token:hash\n"
                  "                       (runs with different windows compare row by row): two builds that do the\n"
                  "                       same arithmetic write the same file (use with --spec-follow, --adapt-every 0)\n"
+                 "  --deterministic      (or XESTRATA_DETERMINISTIC=1; off by default) the same prompt and settings give\n"
+                 "                       the same answer on every run: every missed expert is computed on the GPU\n"
+                 "                       (--pcie-frac 1 unless given), the prompt uses no CPU experts\n"
+                 "                       (XESTRATA_PREFILL_CPU_SHARE=0) and the verify windows' sizes follow a fixed\n"
+                 "                       cost table (XESTRATA_SPEC_FIXED=1)\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -2780,6 +2785,9 @@ int main(int argc, char** argv) {
     }
     for (int i = 1; i + 1 < argc; ++i)   // setup's --gguf: whether the model runs here, no GPU opened
         if (std::strcmp(argv[i], "--check-model") == 0) return check_model(argv[i + 1]);
+    // --deterministic / XESTRATA_DETERMINISTIC=1 (upstream afb43ae35): its settings go into the environment before
+    // either engine reads it (shared_options.hpp)
+    strata::program::deterministic_start(argc, argv);
     // Inkling-2-Mini's .strata v1.1 file: its own engine (src/inkling2) on the engine's runtime
     if (const int r = strata::inkling2::inkling_main(argc, argv); r >= 0) return r;
     // a model with one residual stream (Ornith-1.5): plain_generate.cpp runs it
@@ -3115,6 +3123,7 @@ int main(int argc, char** argv) {
                                  "(--conversation-cache-mib); not saving conversations\n");
         o.conversation_save.clear();
     }
+    strata::program::deterministic_pcie(o.pcie_frac, "xestrata generate");   // before pcie_given: as an explicit --pcie-frac 1
     const bool pcie_given = o.pcie_frac >= 0.0;
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;

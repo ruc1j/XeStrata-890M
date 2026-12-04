@@ -2620,6 +2620,9 @@ static void plain_usage(const std::string& arch) {
                  "  --window-hashes PATH per verify window, a line with its index, position, size, a 64-bit hash of\n"
                  "                       its final normed rows and its argmaxes: two builds that do the same\n"
                  "                       arithmetic write the same file (use with --spec-follow, --adapt-every 0)\n"
+                 "  --deterministic      (or XESTRATA_DETERMINISTIC=1; off by default) the same prompt and settings give\n"
+                 "                       the same answer on every run: --pcie-frac 1 unless given, the prompt uses no\n"
+                 "                       CPU experts and the verify windows' sizes follow a fixed cost table\n"
                  "  --draft-costs FILE   --serve: the window costs a table built on this machine from its requests,\n"
                  "                       then fixed (the same request, the same windows on every start); off: live\n"
                  "  --draft-costs-key TEXT  more of what the table is valid for (the server's)\n"
@@ -3032,6 +3035,7 @@ int plain_main(int argc, char** argv) {
             return 2;
         }
     }
+    strata::program::deterministic_pcie(opt.pcie_frac, "xestrata plain");   // --deterministic (shared_options.hpp)
     if (!follow.empty()) n_new = std::min<int64_t>(n_new, (int64_t) follow.size());   // the run ends with it
     // the parked conversations leave the RAM reserve free, as the experts' RAM copy does (plain_model.cpp)
     cache.min_free = std::max<int64_t>(cache.min_free, (int64_t) strata::core::detail::ram_reserve_bytes());
