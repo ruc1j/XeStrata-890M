@@ -867,17 +867,40 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     launch(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j, out_prob);
 }
 
+// XeStrata-890M (XESTRATA_DRAFT_PENALTY): a few hundred to a few thousand candidates against a window of 64 tokens
+// (serve's default; 4096 at most), so each work-item counts its own token and nothing is zeroed or scattered
+void draft_cand_penalties(float* logits, int nv, const int32_t* sub_to_id, const int32_t* cand,
+                          const SamplerParams* params, const int32_t* ring, int cap, int j, void* stream) {
+    auto& q = core::Runtime::get().stream(stream);
+    q.parallel_for(sycl::range<1>((size_t) nv), [=](sycl::id<1> i) {
+        const int h = core::coupled_hist_len(params->penalty_last_n, cap);
+        const int row = cand[i[0]];
+        const int count = history_count(ring + core::coupled_hist_start(cap, j, h), h, sub_to_id ? sub_to_id[row] : row);
+        if (count > 0) logits[i[0]] = apply_penalties(logits[i[0]], count, *params);
+    });
+}
+
+void draft_history_put(const int32_t* id, int32_t* ring, int cap, int j, void* stream) {
+    auto& q = core::Runtime::get().stream(stream);
+    int32_t* slot = ring + cap + j;
+    q.single_task([=] {
+        *slot = *id;
+    });
+}
+
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                        void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, void* stream,
-                       const int32_t* cand) {
+                       const int32_t* cand, bool cand_penalties) {
     auto& q = core::Runtime::get().stream(stream);
     const int nb = (nv + SPLIT_BL - 1) / SPLIT_BL;
     const int k = sycl::min(nv, KMAX);
     auto* lv = static_cast<float*>(scratch);
     auto* li = reinterpret_cast<int32_t*>(lv + (size_t) nb * KMAX);
     auto* counts = li + (size_t) nb * KMAX;
-    if (cand == nullptr) {   // over the sketch's candidates q goes without the penalties: any q keeps p (spec_prob.hpp)
+    if (cand != nullptr) {   // over the sketch's candidates q goes without the penalties: any q keeps p (spec_prob.hpp)
+        if (cand_penalties) draft_cand_penalties(logits, nv, sub_to_id, cand, params, ring, cap, j, stream);
+    } else {
         q.memset(counts, 0, (size_t) nv * sizeof(int32_t));
         q.parallel_for(sycl::range<1>((size_t) cap), [=](sycl::id<1> i) {
             const int h = core::coupled_hist_len(params->penalty_last_n, cap);

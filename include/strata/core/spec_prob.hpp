@@ -81,7 +81,8 @@ float spec_prob_min_temp();
 /// default's 4, 0 elsewhere: --spec's).  On the 890M the sampled drafts pay up to 4 and greedy ones up to 6 (mtp.cpp).
 int spec_prob_max_t();
 /// XeStrata-890M: the drafter's q over the draft head's one-bit sketch candidates, without the penalties (any q keeps
-/// the target's distribution); STRATA_SPEC_PROB_SKETCH=0: over the whole head with the penalties, as upstream.
+/// the target's distribution; XESTRATA_DRAFT_PENALTY=1 applies them to the candidates); STRATA_SPEC_PROB_SKETCH=0: over
+/// the whole head with the penalties, as upstream.
 bool spec_prob_sketch();
 
 /// One q row = 128 int32 slots: 64 token ids (-1 ends the list), then the 64 probabilities as float bits.

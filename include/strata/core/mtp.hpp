@@ -168,14 +168,18 @@ public:
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
     /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
     /// the target's Philox draw for the verifying row, and `probs` is the draft's probability under that chain; a
-    /// greedy one keeps the argmax drafts and their graphs.  A no-op when the switch is off.
+    /// greedy one keeps the argmax drafts and their graphs (XESTRATA_DRAFT_PENALTY=1: a request with penalties drafts
+    /// over its penalised candidates).  A no-op when the switch is off.
     void set_draft_sampling(const strata::kernels::SamplerParams& sp);
-    /// Coupled mode with penalties: the history the next draft() chain starts from - what the session holds after the
+    /// Coupled mode with penalties (or wants_history()): the history the next draft() chain starts from - what the session holds after the
     /// window's commit (`tail`) and the window's pick at its last accepted row (`next`, the next window's row 0).
     void set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next);
     std::function<bool(int, float)> chain_rule_;
     std::function<int()> chain_kept_;
     bool coupled() const { return coupled_active_; }
+    /// XeStrata-890M (XESTRATA_DRAFT_PENALTY=1): whether the next draft() reads the penalty history (set_draft_history):
+    /// a coupled request, or one whose argmax drafts take its penalties.
+    bool wants_history() const { return coupled_active_ || pen_active_; }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): this request's drafts are SAMPLED from
     /// q and draft j's distribution is at spec_q() + j * kSpecQStride (ids, -1 terminated; then float bits), valid on
     /// the host once draft() has returned.  False for greedy requests and where the mode is off.
@@ -229,14 +233,20 @@ private:
     bool record_forward(int T, int step_row0, strata::gpu::Stream cs, std::string& err, bool rest_only = false);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
-    bool capture_round(int T, bool coupled, std::string& err);
-    bool capture_step(int j, bool coupled, std::string& err);
+    bool capture_round(int T, bool coupled, std::string& err, bool pen = false);
+    bool capture_step(int j, bool coupled, std::string& err, bool pen = false);
     strata::gpu::Graph* step_exec_[9] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
     strata::gpu::Graph* round_exec_c_[9] = {};
     strata::gpu::Graph* step_exec_c_[9] = {};
+    // XeStrata-890M (XESTRATA_DRAFT_PENALTY=1): the graphs of a request with penalties over the sketch's candidates,
+    // [0] the argmax drafts', [1] the coupled ones'; a request without penalties keeps the graphs above
+    strata::gpu::Graph* round_exec_p_[2][9] = {};
+    strata::gpu::Graph* step_exec_p_[2][9] = {};
+    bool pen_active_ = false;    ///< this request drafts with its penalties (set_draft_sampling)
+    bool pen_rec_ = false;       ///< record_forward: the penalties on the sketch's candidates (draft coupled_j_)
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;

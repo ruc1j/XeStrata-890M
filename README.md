@@ -151,6 +151,11 @@ Qwen3.8-Flash-Next alone.
     the rows committed and the proposals refused. With the speculative probabilities on, the CPU's expert rows are
     computed in a form that does not depend on the window size (the canonical rows are already, so only
     `STRATA_CANON=0` changes).
+  - `XESTRATA_DRAFT_PENALTY=1` (opt-in) applies the request's penalties (repeat, frequency, presence) to the draft's
+    candidates the head's 1-bit sketch picked as well: a greedy draft takes the best after the penalties, and a sampled
+    draft's q is built from the penalised candidates.  The drafts only propose, so the answers and the output's
+    distribution do not change.  On the Radeon 890M with presence_penalty 1.5, greedy went from 39.75 to 40.93 tok/s
+    (+3.0%); at temperature 0.7 it was +0.2%, within the run-to-run spread.
   - `STRATA_VERIFY_MARGIN=a,pmin` (opt-in, the answers change): on greedy requests, accept a draft and go on even
     when it is not the main model's argmax, provided the main model's probability for it is at least a times the
     argmax's and at least pmin. On the abliterated build's 6 chats (28 W, `--spec 4`), 0.5,0.3 gave decode +3.3%

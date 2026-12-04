@@ -101,11 +101,20 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
 // q with the drafter's own Philox stream, and q's (id, probability) list goes to qrows + j * kSpecQStride (the
 // drafter's mapped host memory; host-readable once the stream has synced).  *out_prob is q's top probability (what
 // --spec-min-p gates a further draft on).  `cand` (XeStrata-890M): the logits are the draft head's sketch candidates,
-// logit i the row cand[i] (then sub_to_id), and q leaves the penalties out (any q keeps the target's distribution).
+// logit i the row cand[i] (then sub_to_id), and q leaves the penalties out (any q keeps the target's distribution)
+// unless `cand_penalties` asks for them (draft_cand_penalties below, over the same window as the whole head's).
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                        void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, void* stream,
-                       const int32_t* cand = nullptr);
+                       const int32_t* cand = nullptr, bool cand_penalties = false);
+// XeStrata-890M (XESTRATA_DRAFT_PENALTY): the request's penalties on draft j's `nv` sketch candidates (logit i the row
+// cand[i], then sub_to_id), in place and in the target's arithmetic: candidate i's token is counted in the window
+// ring[cap + j - h, cap + j) itself, so no scratch over the draft vocabulary is needed.
+void draft_cand_penalties(float* logits, int nv, const int32_t* sub_to_id, const int32_t* cand,
+                          const SamplerParams* params, const int32_t* ring, int cap, int j, void* stream);
+// The argmax drafter's token joins the window of the drafts after it: ring[cap + j] <- *id (the sampled drafter's last
+// stage writes it itself).
+void draft_history_put(const int32_t* id, int32_t* ring, int cap, int j, void* stream);
 // The verify window's head under rejection sampling: row t (< n_tokens - 1) judges the draft dtok[t] (n_tokens - 1
 // ids); rows < n_q have the drafter's list at qbuf + t * kSpecQStride, the others are point masses.  out[t] = the
 // draft when kept, the residual sample when not, a plain sample on the last row; `p.counter` is the window's first

@@ -139,6 +139,8 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : step_exec_) if (e) strata::gpu::graph_destroy(e);
     for (auto& e : round_exec_c_) if (e) strata::gpu::graph_destroy(e);
     for (auto& e : step_exec_c_) if (e) strata::gpu::graph_destroy(e);
+    for (auto& v : round_exec_p_) for (auto& e : v) if (e) strata::gpu::graph_destroy(e);
+    for (auto& v : step_exec_p_) for (auto& e : v) if (e) strata::gpu::graph_destroy(e);
     if (cparams_) strata::gpu::free(cparams_);
     if (cring_) strata::gpu::free(cring_);
     if (dinv_) strata::gpu::free(dinv_);
@@ -175,7 +177,8 @@ void MtpDrafter::release_weights(bool keep_head) {
     const OnDevice on_device(device_);
     if (cs_) strata::gpu::stream_sync(cs_);
     if (side_) strata::gpu::stream_sync(side_);
-    for (strata::gpu::Graph** arr : {prefill_exec_, prefill_dev_exec_, round_exec_, step_exec_, round_exec_c_, step_exec_c_})
+    for (strata::gpu::Graph** arr : {prefill_exec_, prefill_dev_exec_, round_exec_, step_exec_, round_exec_c_, step_exec_c_,
+                                     round_exec_p_[0], round_exec_p_[1], step_exec_p_[0], step_exec_p_[1]})
         for (int i = 0; i < 9; ++i)
             if (arr[i]) { strata::gpu::graph_destroy(arr[i]); arr[i] = nullptr; }
     auto drop = [](auto*& p) {
@@ -616,15 +619,36 @@ bool MtpDrafter::setup_coupled(std::string& err) {
     return true;
 }
 
+namespace {
+// XeStrata-890M, XESTRATA_DRAFT_PENALTY=1 (off by default): the drafts of a request with penalties take them over the
+// sketch's candidates, in the target's arithmetic and over the same window (core/coupled_draft.hpp).  Sampled drafts: q
+// is the chain over the penalised candidates (any q keeps the target's distribution).  Argmax drafts (greedy requests,
+// and sampled ones below spec_prob_min_temp): the penalised candidates' best, which is what the target picks.  The
+// candidates are chosen without the penalties, as before.  Off by default because it was measured on the Radeon 890M
+// alone, faster only for greedy requests (presence_penalty 1.5: 39.75 -> 40.93 tok/s, +3.0%; at temperature 0.7 +0.2%,
+// within the run-to-run spread).
+bool draft_penalty_on() {
+    static const bool on = [] {
+        const char* v = strata::env_get("DRAFT_PENALTY");
+        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+}  // namespace
+
 void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
     coupled_active_ = coupled_ok_ && !sp.greedy && sp.temperature > 0.0f && sp.temperature >= spec_prob_min_temp();
-    if (!coupled_active_) return;
+    // only where the drafts come from the sketch's candidates: the coupled draws over the whole head have the penalties
+    pen_active_ = draft_penalty_on() && coupled_ok_ && sk_bits_ != nullptr && sp.penalty_last_n > 0 &&
+                  (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f) &&
+                  (!coupled_active_ || (m_q_ != nullptr && spec_prob_sketch()));
+    if (!coupled_active_ && !pen_active_) return;
     *h_cparams_ = sp;   // read by the next round graph (after the previous one has synced)
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
 }
 
 void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next) {
-    if (!coupled_active_) return;
+    if (!coupled_active_ && !pen_active_) return;
     const int h = coupled_hist_len(h_cparams_->penalty_last_n, kCoupledHistCap);
     coupled_hist_base(tail, n_tail, next, h, h_chist_ + (kCoupledHistCap - h));
 }
@@ -679,6 +703,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if ((coupled_draft_env() || spec_prob_on()) && cparams_ == nullptr && !setup_coupled(err)) return false;
     if (!make_hc_q8(err)) return false;
     if (shared == nullptr && !make_sketch(err)) return false;
+    if (shared == nullptr && draft_penalty_on())
+        std::fprintf(stderr, "xestrata mtp: XESTRATA_DRAFT_PENALTY: %s\n",
+                     coupled_ok_ && sk_bits_ != nullptr ? "a request's drafts take its penalties over the sketch's candidates"
+                                                        : "nothing to do (it needs the head sketch and the sampled drafts' buffers)");
     // upstream XeStrata's draft head at 2 bits (setup_int2): only where the one-bit sketch above is off
     // (STRATA_MTP_SKETCH=0); the sketch already reads a quarter of the head, and both re-pick the head's rows
     if (shared != nullptr) int2_ = shared->int2_;
@@ -1111,7 +1139,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                         sk_rows_, cs);
             native_mmvq(head_->type(), sk_rows_, xq_, sk_logits_, (int) N, n_cand_, 1, cs);
             spec_draft_sample(sk_logits_, n_cand_, sub ? dvocab_ : nullptr, nullptr, (int) n_vocab_, cparams_, cring_,
-                              kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_, cs, sk_cand_);
+                              kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_, cs, sk_cand_, pen_rec_);
             return true;
         }
         if (coupled_rec_) {
@@ -1131,8 +1159,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             gather_rows((const uint8_t*) (sub ? dhead_ : head_->weights()), (int64_t) head_->row_bytes(), sk_cand_, n_cand_,
                         sk_rows_, cs);
             native_mmvq(head_->type(), sk_rows_, xq_, sk_logits_, (int) N, n_cand_, 1, cs);
+            if (pen_rec_)
+                draft_cand_penalties(sk_logits_, n_cand_, sub ? dvocab_ : nullptr, sk_cand_, cparams_, cring_,
+                                     kCoupledHistCap, coupled_j_, cs);
             head_sketch_pick(sk_logits_, sk_cand_, n_cand_, out_ids_, probs_, cs);
             if (sub) map_ids(out_ids_, dvocab_, 1, cs);
+            if (pen_rec_) draft_history_put(out_ids_, cring_, kCoupledHistCap, coupled_j_, cs);
             return true;
         }
         SamplerParams sp;
@@ -1183,15 +1215,15 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
-bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
-    strata::gpu::Graph*& exec = coupled ? round_exec_c_[T] : round_exec_[T];
+bool MtpDrafter::capture_round(int T, bool coupled, std::string& err, bool pen) {
+    strata::gpu::Graph*& exec = pen ? round_exec_p_[coupled ? 1 : 0][T] : coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     if (!strata::gpu::begin_capture(cs_)) { err = "mtp: begin capture"; return false; }
     bool ok = true;
     // coupled: the request's chain and the penalty history's base, for this round's drafts
-    if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
+    if (coupled || pen) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
     const int ra = 2 * max_t_ - 1;
     const int64_t NH = g_->n_head;
     // the round's small inputs in one launch (upstream 4a5713fb), row a's cell (step row ra) among them; the window's
@@ -1212,9 +1244,10 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     }
     if (ok) {
         coupled_rec_ = coupled;
+        pen_rec_ = pen;
         coupled_j_ = 0;
         ok = record_forward(1, ra, cs_, err, /*rest_only=*/true);
-        coupled_rec_ = false;
+        coupled_rec_ = pen_rec_ = false;
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
@@ -1223,8 +1256,8 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
-bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
-    strata::gpu::Graph*& exec = coupled ? step_exec_c_[j] : step_exec_[j];
+bool MtpDrafter::capture_step(int j, bool coupled, std::string& err, bool pen) {
+    strata::gpu::Graph*& exec = pen ? step_exec_p_[coupled ? 1 : 0][j] : coupled ? step_exec_c_[j] : step_exec_[j];
     if (exec) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
@@ -1234,9 +1267,10 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     const MappedCopy in[2] = {{step_ + sr, m_step_ + sr, 4}, {pos_ + pr, m_pos_ + pr, g_->n_head}};
     copy_from_mapped_multi(in, 2, cs_);
     coupled_rec_ = coupled;
+    pen_rec_ = pen;
     coupled_j_ = j;
     bool ok = record_forward(1, row, cs_, err);
-    coupled_rec_ = false;
+    coupled_rec_ = pen_rec_ = false;
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
@@ -1515,14 +1549,17 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
-    if (!capture_round(T, cp, err)) return false;
+    const bool pen = pen_active_;      // XESTRATA_DRAFT_PENALTY and a request with penalties: their own too
+    if (!capture_round(T, cp, err, pen)) return false;
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
     int cap = max_drafts_;
     if (cp && h_q_ != nullptr && spec_prob_max_t() > 0) cap = std::min(cap, spec_prob_max_t() - 1);   // spec_prob.hpp
     const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, cap), st_.max_cells - (p + a));
     for (int j = 1; j < max_steps; ++j)
-        if (!capture_step(j, cp, err)) return false;
+        if (!capture_step(j, cp, err, pen)) return false;
+    strata::gpu::Graph* const round_graph = pen ? round_exec_p_[cp ? 1 : 0][T] : cp ? round_exec_c_[T] : round_exec_[T];
+    strata::gpu::Graph* const* const step_graph = pen ? step_exec_p_[cp ? 1 : 0] : cp ? step_exec_c_ : step_exec_;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {
@@ -1605,7 +1642,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         }
         return true;
     };
-    if (!strata::gpu::graph_launch(cp ? round_exec_c_[T] : round_exec_[T], cs_)) {
+    if (!strata::gpu::graph_launch(round_graph, cs_)) {
         err = std::string("mtp draft: ") + strata::gpu::last_error();
         return false;
     }
@@ -1624,7 +1661,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // the chain continues while the window's rule wants another draft after the ones made (STRATA_SPEC_COST: its own
     // rule, set_chain_rule)
     for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pr[j - 1]) : (!more || more(j, pr))); ++j) {
-        if (!strata::gpu::graph_launch(cp ? step_exec_c_[j] : step_exec_[j], cs_)) {
+        if (!strata::gpu::graph_launch(step_graph[j], cs_)) {
             err = std::string("mtp draft step: ") + strata::gpu::last_error();
             return false;
         }
