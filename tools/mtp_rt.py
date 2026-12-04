@@ -48,16 +48,17 @@ def q8_0(x: np.ndarray) -> bytes:
     return out.tobytes()
 
 
-def blob_of(gu: np.ndarray, dn: np.ndarray) -> bytes:
-    """gu: (1280, 720) Q2_0 rows (gate rows 0..639, up rows 640..1279); dn: (2560, 180)."""
-    gub = gu.reshape(2 * FF, H // 64, 18)
+def blob_of(gu: np.ndarray, dn: np.ndarray, h: int = H, ff: int = FF) -> bytes:
+    """gu: (2*ff, h/64*18) Q2_0 rows (gate rows 0..ff-1, up rows ff..2*ff-1); dn: (h, ff/64*18).  Flash-Next's
+    h and ff by default (1280 x 720 and 2560 x 180); tools/qwen4_mtp_rt.py passes another model's."""
+    gub = gu.reshape(2 * ff, h // 64, 18)
     inter = np.empty_like(gub)
-    inter[0::2] = gub[:FF]
-    inter[1::2] = gub[FF:]
-    dnb = dn.reshape(H, FF // 64, 18)
+    inter[0::2] = gub[:ff]
+    inter[1::2] = gub[ff:]
+    dnb = dn.reshape(h, ff // 64, 18)
     parts = [inter[:, :, 2:].tobytes(), dnb[:, :, 2:].tobytes(), inter[:, :, :2].tobytes(), dnb[:, :, :2].tobytes()]
     out = b"".join(parts)
-    assert len(out) == BLOB, len(out)
+    assert len(out) == 3 * (h * ff * 18 // 64), len(out)
     return out
 
 

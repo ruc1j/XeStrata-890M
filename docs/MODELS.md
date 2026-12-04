@@ -96,18 +96,26 @@ steps.
    its two shards.  UD-IQ4_XS is 20.5 GB and 11.5 GB.
 1. The published files are in llama.cpp's layout (the 40 trunk layers and the in-file MTP block, merged tensors).
    `python3 tools/qwen4_split_gguf.py --gguf <shard 1> --out <trunk file>` writes the trunk-only file the engine reads
-   (19.9 GB for UD-IQ4_XS).  After that, shard 1 is no longer needed.  The PLE table stays in shard 2, which the engine
-   reads with `--ple-gguf`.
+   (19.9 GB for UD-IQ4_XS).  The PLE table stays in shard 2, which the engine reads with `--ple-gguf`.
+1. `python3 tools/qwen4_mtp_rt.py --gguf <shard 1> --out <MTP folder>` writes the files the draft layer reads from the
+   in-file MTP block (about 290 MB for UD-IQ4_XS).  The trunk file leaves the MTP block out, so this reads shard 1.
+   Once the trunk file and the MTP folder are written, shard 1 is no longer needed.
 1. Make the pack and the expert profile:
    `python3 tools/iq_pack.py --gguf <trunk file> --out <pack> --compat-bf16` and
    `python3 tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out <pack>/expert-profile.bin`.
 1. Give the engine `--pack <pack> --native <trunk file> --native-dense-gguf <trunk file> --ple-gguf <shard 2>
-   --expert-profile <pack>/expert-profile.bin --expert-cache 10240 --spec 2 --prefill auto --kv int8`.
-   A native pack needs `--spec` 2 or more.  Without `--native-dense-gguf`, the `--ple-gguf` file is read as dense
-   tensors as well, and the tensors it then holds twice are refused.
+   --expert-profile <pack>/expert-profile.bin --expert-cache 10240 --mtp <MTP folder> --spec 4 --spec-min-p 0.5
+   --mtp-hnorm pooled --prefill auto --kv int8`.
+   On an integrated GPU `--mtp-hnorm` defaults to stream, the value for Flash-Next, but more of Qwen4's drafts are
+   accepted with pooled.
+   Without MTP, leave out `--mtp`, `--spec-min-p` and `--mtp-hnorm` and give `--spec 2`.  A native pack needs `--spec` 2
+   or more.
+   Without `--native-dense-gguf`, the `--ple-gguf` file is read as dense tensors as well, and the tensors it then holds
+   twice are refused.
 
-On the Radeon 890M (UD-IQ4_XS, all 10,240 expert slots in RAM), decode was 30.1 tok/s (6 chats, greedy, 200 tokens) and
-prefill 581 tok/s at 6,794 tokens and 559 tok/s at 27,264 tokens.  The in-file MTP block (the drafter) is not used.
+On the Radeon 890M (UD-IQ4_XS, all 10,240 expert slots in RAM), decode was 42.8 tok/s with MTP and 30.1 tok/s without
+(6 chats, greedy, 200 tokens), and prefill 581 tok/s at 6,794 tokens and 559 tok/s at 27,264 tokens.  With MTP, about
+half of the tokens came from accepted drafts, and the greedy answers are the same as without MTP.
 
 ## Inkling-2-Mini
 

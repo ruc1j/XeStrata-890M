@@ -5436,12 +5436,14 @@ int main(int argc, char** argv) {
         : o.draft_model.empty() ? std::string()
         : o.draft_model.substr(0, o.draft_model.find_last_of('/')) + "/draft_vocab.bin";
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;   // --batch-mtp: one a slot
-    // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned, so it always sees
-    // the canonical geometry; `static` because MtpDrafter keeps a reference (the batch slots' draft K/V copies too)
-    static const strata::core::ModelGeometry draft_geometry{};
-    // The drafters (--mtp's layer and --draft dflash2) are Qwen3.8-Flash-Next's: they read the trunk's hidden state at
-    // its width, and their kernels are compiled at kCompiledGeometry's.  A build for other widths (-DSTRATA_GEOMETRY)
-    // would run them on rows of another size, so it refuses them; the layer count alone does not matter to them.
+    // the draft layer is the compiled shape's MTP head: the canonical Flash-Next one (512 experts) even when the target
+    // is pruned, or the in-file block of a model of another shape (tools/qwen4_mtp_rt.py; MtpDrafter::load refuses a
+    // drafter made for other widths); `static` because MtpDrafter keeps a reference (the batch slots' draft K/V copies
+    // too)
+    static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
+    // --draft dflash2 is Qwen3.8-Flash-Next's drafter: it reads the trunk's hidden state at its width, and its kernels are
+    // compiled at kCompiledGeometry's.  A build for other widths (-DSTRATA_GEOMETRY) would run it on rows of another
+    // size, so it refuses it; the layer count alone does not matter to it.
     {
         constexpr auto& cg = strata::core::kCompiledGeometry;
         constexpr strata::core::ModelGeometry fn{};
@@ -5449,10 +5451,10 @@ int main(int argc, char** argv) {
                                    cg.head_dim == fn.head_dim && cg.ssm_k_heads == fn.ssm_k_heads &&
                                    cg.ssm_v_heads == fn.ssm_v_heads && cg.hc == fn.hc && cg.hc_lr == fn.hc_lr &&
                                    cg.n_expert == fn.n_expert && cg.n_expert_used == fn.n_expert_used && cg.n_ff == fn.n_ff;
-        if (!widths_ok && (!o.mtp.empty() || o.draft == "dflash2")) {
-            std::fprintf(stderr, "xestrata generate: %s takes Qwen3.8-Flash-Next's drafter, and this engine is built for "
-                                 "another shape (%s: n_embd %lld): run without it\n",
-                         o.draft == "dflash2" ? "--draft dflash2" : "--mtp", strata::core::kGeometryName, (long long) cg.n_embd);
+        if (!widths_ok && o.draft == "dflash2") {
+            std::fprintf(stderr, "xestrata generate: --draft dflash2 takes Qwen3.8-Flash-Next's drafter, and this engine is "
+                                 "built for another shape (%s: n_embd %lld): run without it\n",
+                         strata::core::kGeometryName, (long long) cg.n_embd);
             return 2;
         }
     }

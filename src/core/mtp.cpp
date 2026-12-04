@@ -45,6 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <immintrin.h>
 #include <new>
@@ -277,6 +278,27 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
             tensors_.push_back(t);
         }
+        // XeStrata-890M: a drafter's files are made for one model's widths (tools/mtp_rt.py: Qwen3.8-Flash-Next's
+        // checkpoint; tools/qwen4_mtp_rt.py: a qwen4exp file's in-file block), and the layer runs at the engine's
+        // compiled ones, so a directory made for another shape is refused here, before it is read
+        {
+            const int64_t N = g.n_embd, HCN = g.hc * g.n_embd, QD = g.n_head * g.head_dim, KVD = g.n_head_kv * g.head_dim;
+            struct Want { const char* name; int64_t rows, cols; };
+            const Want wants[] = {{"fc_embedding.weight", N, N}, {"fc_hidden.weight", N, N},
+                                  {"pre_fc_norm_hidden.weight", 1, HCN}, {"self_attn.q_proj.weight", 2 * QD, N},
+                                  {"self_attn.k_proj.weight", KVD, N}, {"self_attn.o_proj.weight", N, QD},
+                                  {"mlp.gate.weight", g.n_expert, N}, {"mlp.shared_expert.down_proj.weight", N, g.n_ff},
+                                  {"hyper_connection_mixer.input_mix_weight_down.weight", g.hc_lr, HCN}};
+            for (const Want& w : wants)
+                for (const Tensor& t : tensors_)
+                    if (t.name == w.name && (t.rows != w.rows || t.cols != w.cols)) {
+                        err = "mtp: " + rt_dir + "/dense.txt: " + t.name + " is " + std::to_string(t.rows) + " x " +
+                              std::to_string(t.cols) + ", and this engine (" + kGeometryName + ") reads " +
+                              std::to_string(w.rows) + " x " + std::to_string(w.cols) +
+                              ": the drafter was made for another model";
+                        return false;
+                    }
+        }
         std::vector<uint8_t> blob;
         if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
         if (!strata::gpu::alloc_device((void**) &dense_, blob.size())) {
@@ -315,16 +337,24 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             Runtime::get().finish(Runtime::get().compute());
         }
     }
-    // ---- the 512 routed experts, one blob each
+    // ---- the routed experts (Flash-Next's 512), one blob each
     if (shared == nullptr) {
         const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+        std::error_code size_ec;
+        const uintmax_t file_bytes = std::filesystem::file_size(rt_dir + "/experts.bin", size_ec);
+        if (!size_ec && file_bytes != bytes) {   // another model's experts (a shorter file is "truncated" below too)
+            err = "mtp: " + rt_dir + "/experts.bin is " + std::to_string(file_bytes) + " B, and this engine (" +
+                  kGeometryName + ") reads " + std::to_string(g.n_expert) + " experts of " +
+                  std::to_string(strata::kernels::cpu::BLOB) + " B: the drafter was made for another model";
+            return false;
+        }
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
         if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
         struct Closer {
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
-        if (!strata::gpu::alloc_device((void**) &experts_, bytes)) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+        if (!strata::gpu::alloc_device((void**) &experts_, bytes)) { err = "mtp: the routed experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
         strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
