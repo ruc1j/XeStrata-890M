@@ -17,7 +17,8 @@ import sys
 # "[C0301]" code (cmake-lint), and run.sh's own reports (gitleaks, a lint whose tool is missing)
 FINDING = re.compile(r"^\S+:\d+[:\s]|(warning|error|style|performance|portability|information):|\[[\w.-]+\]"
                      r"|possible secret|: not run \(")
-LINE = re.compile(r":\d+(:\d+)?(?=[:\s])")
+# the line number, and the column as ":col" or cmake-lint's ",col" ("CMakeLists.txt:2243,12: [C0103] ...")
+LINE = re.compile(r":\d+([:,]\d+)?(?=[:\s])")
 
 
 def findings(path: str) -> collections.Counter:
