@@ -10,9 +10,9 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 エンジンが GPU に求めること、移植した計算と検証の一覧をまとめます。
 使い方は [README](../README.ja.md) と [詳しい説明](DETAILS.ja.md)、ビルドの方法、setup の振る舞い、要るパッケージは [BUILD](BUILD.ja.md) にあります。
 
-XeStrata xe0.2.23-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
-移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.23（エンジンの版は 0.1.70、`4560d03`）までの変更のうち、
-この fork に当たるものを取り込んでいます（[Strata 0.1.70 の取り込み](#strata-0170-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
+XeStrata xe0.2.25-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
+移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.25（エンジンの版は 0.1.73、`781d7d5`）までの変更のうち、
+この fork に当たるものを取り込んでいます（[Strata 0.1.73 の取り込み](#strata-0173-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
 同じ SYCL のコードを intel/llvm で NVIDIA の GPU 向けにもコンパイルします（contrib-llvm のビルド、[ビルド](BUILD.ja.md#ビルド)）。
 upstream の CUDA のビルドは廃止してソースも消しました。
 CUDA のソースは upstream の Strata（`3ce2523`）に残っていて、Xe の各ソースは移植元の CUDA のファイル名をコメントに書いています。
@@ -284,6 +284,27 @@ upstream の Strata 0.2.10 の既定の drafter、DFlash2（incoai/Qwen3.8-Flash
 1 round に受け入れるトークンの数は MTP と同じほど（約 2.5）ですが、drafter 自身が 1 round に 7.8 ms かかり（5 層の Q4_0 の重み 0.5 GB を 890M の帯域で読む時間が大半）、MTP の約 4 ms より長いので、decode は 6〜7% 遅くなります。upstream が AMD の HIP で MTP より 4〜12% 速かったのは、帯域が 2.5〜6 倍のカード（Strix Halo、R9700）です。Issue #23（2026-10-24）の見積もり（drafter の重みの読みが MTP の 4 ms を超え、+2〜3% が上限）のとおりでした。drafter は下書きを変えるだけで、答えは verify が決めます。
 
 upstream が Strata-rdna3 から取り込んだ attention のカーネル（d31256b79）も、opt-in で移してあります（`STRATA_DF2_ATTN=3`）。Q と K と転置した V を FP16 でローカルメモリーに置き、S = Q K^T と O += P V を RDNA の行列命令（WMMA）で計算します。float64 の参照との差は出力の RMS の 0.2〜0.4% です（`dflash2_attention_parity`）。890M の交互 3 周（6 チャット、greedy、400 トークン）で、drafter は 7.89 / 7.72 / 7.72 ms から 7.61 / 7.57 / 7.56 ms/round になり、decode は 36.23 / 36.96 / 36.92 対 36.75 / 37.01 / 37.01 tok/s でした。同じ周の MTP は 40.81 / 42.27 / 42.02 tok/s です。答えは 3 周とも MTP と同じでした。drafter の時間の大半は重みを読む時間なので、attention を速くしても MTP との差は埋まりません。既定は FP32 のカーネルのままです。
+
+## Strata 0.1.73 の取り込み
+
+upstream の Strata 0.2.23 のあと（2026-11-28 の main の 8db8753d5 の先）から 0.2.25（エンジンの版は 0.1.73、2026-12-03）までの 816 コミット（merge を除きます。0.2.24 も含みます）を見ました。触ったファイルで分け、残った 161 件を 1 件ずつ読みました。一覧は `.upstream-0173.md`（リポジトリの根、git の外）です。
+およそ 300 件は新しいモデルの Ling-3.2-Air、60 件ほどは Hy4-Flash の GGUF、70 件ほどは Inkling-2-Mini の変更です。Qwen3.8-Flash-Next を 890M で動かす経路は変わっていません。
+
+移したものは次の 3 件です。
+
+- エンジン: `--deterministic`（`XESTRATA_DETERMINISTIC=1`、既定は off）。同じ prompt と設定なら、毎回同じ答えを出します（afb43ae35）。答えが実行ごとに変わりうるのは、CPU が計算するエキスパートの選び方と、検証の窓の大きさが、そのときの時間で決まるためです。このモードは、VRAM にないエキスパートをすべて GPU で計算し（`--pcie-frac 1`。与えた値はそのまま使います）、prompt では CPU の分担を使わず（`XESTRATA_PREFILL_CPU_SHARE=0`）、窓の大きさは決まった費用の表で選びます（`XESTRATA_SPEC_FIXED=1`）。自分で設定した値はそのまま使い、起動のときにそう書きます。両方のエンジンが使えます。890M（Qwen3.8-Flash-Next の IQ2_XS、MTP、6 チャット、greedy、200 トークン、交互に 2 周）では、答えは 4 回とも既定と同じで、既定でも 2 周の答えは同じでした。decode は 38.4 / 40.6 tok/s で、既定の 42.3 / 42.8 tok/s より 5〜9% 遅くなりました。窓の大きさを決まった表で選ぶので、下書きのトークンは 1,376 / 1,356 と、既定の 1,033 / 1,061 より 3 割ほど多くなります。
+- serve: ツール呼び出しの再試行で、`<tool_call>` の中の JSON に書かれた名前も読むようにしました（a0fb0aa89）。宣言にない名前なら、近い名前を添えて書き直させます。呼び出しにならない JSON は、前の改行も含めてそのままの文で返し、読めないツール呼び出しとして数えます。
+- serve とトークナイザー: 待機中の CPU と RAM を減らしました（b7357be0d）。モデルを外す（unload）ときに、prompt とトークナイザーのキャッシュを捨てます。monitor の記録の JSON は、書きながら 256 KiB で切ります。メトリクスは、15 秒読まれないと 10 秒おきの採取に落とし、読まれるとすぐ 1 秒おきに戻します。トークナイザーは merge の表に語彙の文字列をそのまま使い、256 文字を超える断片はキャッシュしません。
+
+入れていないものは次のとおりです。
+
+- Ling-3.2-Air（エンジン、serve と setup、MLA の CUDA カーネル、Metal、パッケージ）と、Hy4-Flash の GGUF のエンジンと setup。
+- Inkling-2-Mini の変更（エキスパートの置き場を伸び縮みさせる pool と VRAM の見張り、`--kv auto` の FP8、128K の既定の文脈、serve の Inkling の部分）。Inkling-2-Mini の変更は取り込まないことにしています（2026-11-25）。
+- 2 枚の GPU でエキスパートを分ける経路（peer_experts の autonomous window、mgpu の層、setup の非対称な組）。
+- CPU のエキスパートの pool の不具合の修正（af34ea030）。prefetch の batch を寝過ごした worker が、あとで走って止まるものです。XeStrata の pool には、この prefetch の batch がありません。
+- ggml 由来のコードを upstream が自分で書き直した変更（clean-p2 の 17 件、llama.cpp の写しの削除、ggml_type_name の改名、9 つのファイルの由来の表示）。XeStrata は ggml 由来のコードを MIT の表示つきで持ちます。表示が足された 9 つのファイルのうち、XeStrata にある kq_avx2.cpp は中身が別のもので、ggml 由来の部分はありません。
+- upstream の SYCL のエンジン（Intel の Windows 版の Qwen のビルド、Battlemage の ESIMD の密な積、Arc B の `--spec 2`）、Intel・Mac・NVIDIA 向けの setup の変更、app、upstream の試験とパッケージ。
+- `--deterministic` を upstream の launcher（strata_cli）から設定する部分と、要求ごとに出力の余地の下限を指定する項目（upstream の app のもの）。
 
 ## Strata 0.1.70 の取り込み
 

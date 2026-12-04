@@ -10,9 +10,9 @@ This document records how XeStrata's engine runs on Intel GPUs and how that was 
 How to use it is in the [README](../README.md) and the [details](DETAILS.md); how to build it, what setup does and the packages it needs, in [BUILD](BUILD.md).
 The Japanese version ([XE.ja.md](XE.ja.md)) is the original; this is its translation.
 
-XeStrata xe0.2.23-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
-It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.23 (engine 0.1.70, `4560d03`)
-(the sections from [Integration through Strata 0.1.70](#integration-through-strata-0170) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
+XeStrata xe0.2.25-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
+It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.25 (engine 0.1.73, `781d7d5`)
+(the sections from [Integration through Strata 0.1.73](#integration-through-strata-0173) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
 The same SYCL code is compiled with intel/llvm for NVIDIA GPUs as well (the contrib-llvm build, [Build and run](BUILD.md#build-and-run)).
 Upstream's CUDA build is retired and its sources are removed.
 Upstream Strata (`3ce2523`) keeps them, and each Xe source names the CUDA file it ports in a comment.
@@ -283,6 +283,27 @@ Three interleaved rounds (24,576 slots, cooled between runs): the MTP 31.6 / 31.
 The tokens accepted a round are about the MTP's (about 2.5), but the drafter itself takes 7.8 ms a round (mostly the time the 890M's bandwidth needs to read the 5 layers' 0.5 GB of Q4_0 weights), longer than the MTP's about 4 ms, so decode is 6 to 7% slower. Where upstream measured DFlash2 4 to 12% faster than the MTP on AMD HIP, the cards (Strix Halo, the R9700) have 2.5 to 6 times the bandwidth. Issue #23's estimate (2026-10-24: the drafter's weight reads exceed the MTP's 4 ms, +2 to 3% at best) held. The drafter changes only the drafts; the verify decides the answers.
 
 The attention kernel upstream took from Strata-rdna3 (d31256b79) is here as well, opt-in (`STRATA_DF2_ATTN=3`). It stages Q, K and the transposed V as FP16 in local memory and computes S = Q K^T and O += P V on RDNA's matrix instructions (WMMA). Against a float64 reference it differs by 0.2 to 0.4% of the output's RMS (`dflash2_attention_parity`). Three interleaved rounds on the 890M (six chats, greedy, 400 tokens): the drafter went from 7.89 / 7.72 / 7.72 ms to 7.61 / 7.57 / 7.56 ms a round, and decode was 36.23 / 36.96 / 36.92 against 36.75 / 37.01 / 37.01 tok/s. The MTP in the same rounds: 40.81 / 42.27 / 42.02 tok/s. The answers were the MTP's in all three rounds. Most of the drafter's time is reading its weights, so a faster attention does not close the gap to the MTP. The default stays the FP32 kernel.
+
+## Integration through Strata 0.1.73
+
+From after Strata 0.2.23 (main's 8db8753d5 of 2026-11-28) to 0.2.25 (engine version 0.1.73, 2026-12-03) is 816 commits without the merges, 0.2.24 among them. They were sorted by the files they touch, and the 161 left were read one by one; the list is `.upstream-0173.md` (the repository root, outside git).
+About 300 of them are the new model Ling-3.2-Air's, some 60 the Hy4-Flash GGUF's and some 70 Inkling-2-Mini's: the path Qwen3.8-Flash-Next runs on the 890M did not change.
+
+What went in is three changes:
+
+- The engine: `--deterministic` (`XESTRATA_DETERMINISTIC=1`, off by default): the same prompt and settings give the same answer on every run (afb43ae35). An answer can change from run to run because which experts the CPU computes and how large each verify window is are decided by the time things take. The mode computes every expert outside VRAM on the GPU (`--pcie-frac 1`; a share given is kept), gives the prompt no CPU share (`XESTRATA_PREFILL_CPU_SHARE=0`) and picks the windows' sizes from a fixed cost table (`XESTRATA_SPEC_FIXED=1`). A value you set is kept and said at the start. Both engines take it. On the 890M (Qwen3.8-Flash-Next IQ2_XS with MTP, 6 chats, greedy, 200 tokens, 2 interleaved rounds) all four runs gave the default's answers, and the default too gave the same answers in both rounds; decode was 38.4 / 40.6 tok/s against the default's 42.3 / 42.8, 5 to 9% slower. With the windows' sizes from the fixed table, 1,376 / 1,356 tokens were drafted against the default's 1,033 / 1,061, some 30% more.
+- serve: the retry of a tool call also reads the name written in a JSON body inside `<tool_call>` (a0fb0aa89): an undeclared name is written again with the nearest declared one as the hint. A JSON body that is no call goes out as the text it was, the newlines before it included, and counts as unread tool-call markup.
+- serve and the tokenizer: less CPU and RAM while idle (b7357be0d). Unloading the model drops the prompt cache and the tokenizer's cache; the monitor's record of a request is cut at 256 KiB while its JSON is written; the metrics are sampled every 10 s after 15 s without a reader and every second again at the next read; the tokenizer keys its merges with the vocabulary's own strings and does not cache pieces longer than 256 characters.
+
+What did not go in:
+
+- Ling-3.2-Air (its engine, serve and setup parts, the MLA CUDA kernel, Metal, packages) and the Hy4-Flash GGUF's engine and setup.
+- Inkling-2-Mini's changes (an expert pool that grows and shrinks with a VRAM guard, FP8 for `--kv auto`, a 128K default context, serve's Inkling parts). Inkling-2-Mini's changes are not taken (2026-11-25).
+- Splitting the experts over two GPUs (peer_experts' autonomous window, the mgpu layer, setup's asymmetric pairs).
+- The fix of the CPU expert pool (af34ea030) where a worker that slept through a prefetch batch ran it late and stalled: XeStrata's pool has no prefetch batch.
+- upstream rewriting its ggml-derived code itself (the 17 clean-p2 commits, the removal of its copy of llama.cpp, the ggml_type_name rename, the provenance notices of nine files). XeStrata keeps ggml-derived code under its MIT notice; of the nine files, XeStrata's kq_avx2.cpp holds other code, none of it from ggml.
+- upstream's SYCL engine (the Windows Intel build of the Qwen engine, Battlemage's ESIMD dense product, `--spec 2` on Arc B), setup's changes for Intel, the Mac and NVIDIA, the app, upstream's tests and packaging.
+- Setting `--deterministic` from upstream's launcher (strata_cli), and a request's floor for the output's room (a field of upstream's app).
 
 ## Integration through Strata 0.1.70
 

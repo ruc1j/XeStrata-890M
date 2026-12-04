@@ -35,7 +35,7 @@ AMD の GPU では intel/llvm の DPC++ の HIP のターゲットでその SYCL
 モデル、インストールの流れ、画面、API は Strata と XeStrata のままです。
 
 ビルドは自由ソフトウェアだけの free 方式だけです（ROCm は自由ソフトウェアです）。oneMKL や CUDA は使いません。
-元の XeStrata の 2026-11-25 の main（xe0.2.20-1 のあと）までの変更と、upstream の Strata 0.2.23（エンジン 0.1.70）のエンジン・serve・setup の変更を取り込んでいます（[docs/XE.ja.md](docs/XE.ja.md)）。
+元の XeStrata の 2026-11-25 の main（xe0.2.20-1 のあと）までの変更と、upstream の Strata 0.2.25（エンジン 0.1.73）のエンジン・serve・setup の変更を取り込んでいます（[docs/XE.ja.md](docs/XE.ja.md)）。
 元の XeStrata から来た機能、つまり画像の生成、動画の拡大、翻訳、LoRA の学習、ほかの文章のモデル（Inkling-2-Mini（QSA）など）も入っています。
 ただし、このフォークが 890M で速さを詰めているのは Qwen3.8-Flash-Next だけです。
 
