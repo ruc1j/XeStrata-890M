@@ -412,5 +412,20 @@ class PreTokenizerKind(unittest.TestCase):
         self.assertEqual(ST.pre_tokenizer_kind(""), "qwen35")
         for p in ST.PRE_TYPES:
             self.assertEqual(ST.pre_tokenizer_kind(p), p)
-        for p in ("qwen4", "default", "llama-bpe", "Qwen35", " qwen35"):   # gpt2 is Florence-2's (PRE_TYPES)
+        for p in ("default", "llama-bpe", "Qwen35", " qwen35", "qwen5"):   # gpt2 is Florence-2's (PRE_TYPES)
             self.assertIsNone(ST.pre_tokenizer_kind(p), p)
+
+    def test_qwen4_is_qwen35s_split_with_ignore_merges(self):
+        """Qwen4-35B-A3B's tokenizer.ggml.pre: the same pieces as qwen35, and a piece that is itself a vocabulary
+        token is that token without running the merges (upstream Strata #7774)."""
+        self.assertEqual(ST.PRE_TYPES["qwen4"][:2], (ST.QWEN35_PATTERN, True))
+        # "ab" is a token no merge builds: the merges alone give a, b
+        tokens, merges = ["a", "b", "c", "ab", "bc", "\u0120"], ["b c"]
+        q35, q4 = ST.Tokenizer(tokens, merges, pre="qwen35"), ST.Tokenizer(tokens, merges, pre="qwen4")
+        self.assertFalse(q35.ignore_merges)
+        self.assertTrue(q4.ignore_merges)
+        self.assertEqual(q35.encode("ab"), [0, 1])
+        self.assertEqual(q4.encode("ab"), [3])
+        self.assertEqual(q35.encode("abc"), [0, 4])        # not a vocabulary token: the merges, for both
+        self.assertEqual(q4.encode("abc"), [0, 4])
+        self.assertEqual(q4.decode(q4.encode("ab abc")), "ab abc")

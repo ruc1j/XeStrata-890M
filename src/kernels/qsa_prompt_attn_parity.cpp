@@ -177,6 +177,17 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size());
     par::copy_out(o.data(), d_old, o.size());
     par::copy_out(nw.data(), d_new, nw.size());
+    {   // a non-finite output fails every comparison below silently (NaN > x is false): count them first (upstream
+        // ffec4241, whose gfx12 kernel stored NaN at q4_lite's 8 query heads per KV head and passed)
+        long long bad = 0;
+        for (float x : nw) bad += !std::isfinite(x);
+        for (float x : o) bad += !std::isfinite(x);
+        if (bad) {
+            std::printf("FAIL ctx %lld, %lld queries: %lld non-finite outputs\n", (long long) ctx, (long long) nq,
+                        bad);
+            return 1;
+        }
+    }
     // 1. FP64 reference on a sample of queries
     const char* fast_env = std::getenv("STRATA_PA_FAST");
     const bool fast = !(fast_env != nullptr && fast_env[0] == '0');   // gfx1150's default; the bound holds elsewhere

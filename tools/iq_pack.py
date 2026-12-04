@@ -277,6 +277,18 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
+def merged_layout(model: Model):
+    """Why this model cannot be packed as it is, when it holds llama.cpp's merged tensors (Qwen4-35B-A3B's published
+    files), else None.  The engine's layout names the parts (attn_qkv, attn_gate, ...), so the index would name
+    tensors no layer asks for."""
+    merged = (".attn_qkv_gate.weight", ".ssm_beta_alpha.weight", ".hc_attn_down_inject.weight",
+              ".hc_ffn_down_inject.weight")
+    if not any(n.endswith(merged) for n in model.where):
+        return None
+    return ("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
+            "write the trunk view with tools/qwen4_split_gguf.py and pack that file")
+
+
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
@@ -441,6 +453,14 @@ def expert_layout(model: Model, src: pathlib.Path):
     another's (per-role data_start as in #255, gopinath87607)."""
     T = {n: w[1] for n, w in model.where.items()}
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
+    # An in-file MTP block is not a routing layer of the trunk: the engine's table has exactly n_layers entries
+    # (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1 -> 40; upstream Strata #7774).  Its experts are the
+    # drafter's.
+    meta: dict = next((w[0].metadata for w in model.where.values() if "qwen4exp.block_count" in w[0].metadata), {})
+    n_mtp = meta.get("qwen4exp.nextn_predict_layers", 0)
+    if type(n_mtp) is int and n_mtp > 0 and type(meta.get("qwen4exp.block_count")) is int:
+        trunk = meta["qwen4exp.block_count"] - n_mtp
+        exps = [n for n in exps if int(n.split(".")[1]) < trunk]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
@@ -609,6 +629,10 @@ def main() -> int:
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
+    refused = merged_layout(model)
+    if refused:
+        print(refused)
+        return 1
     got = expert_layout(model, src)
     if isinstance(got, str):
         print(got)

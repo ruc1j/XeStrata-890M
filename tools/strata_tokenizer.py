@@ -121,6 +121,10 @@ INKLING2_PATTERN = (
 # listed is refused: tokenizing it with another type's pattern gives plausible tokens the model was not trained on.
 PRE_TYPES = {
     "qwen35": (QWEN35_PATTERN, False, ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
+    # Qwen4-35B-A3B: llama.cpp maps "qwen4" to the qwen35 rule (LLAMA_VOCAB_PRE_TYPE_QWEN35) with ignore_merges on
+    # (src/llama-vocab.cpp, tokenizer_pre == "qwen4"); the vocabulary and the merges are Flash-Next's.  The reading
+    # is upstream Strata #7774's, not compared with llama.cpp at this tree's pin (de7fa0a3 is older than the type).
+    "qwen4": (QWEN35_PATTERN, True, "upstream Strata #7774 (89561aaa), after llama.cpp's llama-vocab.cpp \"qwen4\""),
     "qwen2": (QWEN2_PATTERN, False, "llama.cpp de7fa0a3 src/llama-vocab.cpp L389 (LLAMA_VOCAB_PRE_TYPE_QWEN2)"),
     "glm4": (CHATGLM4_PATTERN, True, "llama.cpp de7fa0a3 src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4)"),
     "glm5": (CHATGLM4_PATTERN, True, "llama.cpp de7fa0a3 src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4)"),
