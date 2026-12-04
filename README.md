@@ -17,17 +17,14 @@ Speed on the 890M (Ryzen AI 9 HX 370, 64 GB RAM, Fedora 45 (ROCm 7.2.2), Qwen3.8
 
 | | original XeStrata | XeStrata-890M |
 | --- | ---: | ---: |
-| decode (average of 6 short chats) | 15-22 tok/s | about 39 tok/s |
-| prefill 518 tokens | 5.4 s (98 tok/s) | 1.79 s (290 tok/s) |
-| prefill 3,461 tokens | 29.1 s (119 tok/s) | 10.2 s (339 tok/s) |
-| prefill 2,669 tokens (the same sentence repeated) | 22.0 s (121 tok/s) | 7.78 s (343 tok/s) |
+| decode (6 short chats, 200 tokens each, mean of 3 rounds) | 22.8 tok/s | 42.7 tok/s |
+| prefill 3,378 tokens (mean of 2) | 20.0 s (169 tok/s) | 9.82 s (344 tok/s) |
+| prefill 14,456 tokens (mean of 2) | 80.6 s (179 tok/s) | 43.1 s (335 tok/s) |
 
-The "original XeStrata" prefill column was measured on this 890M along the original XeStrata's prefill path; the
-answers are the same apart from rounding differences. Its 518- and 3,461-token rows were measured at 523 and
-3,481 tokens, when the start of the document read was different.
-The "original XeStrata" column, decode and prefill alike, was measured while the OS was Fedora 44 (ROCm 7.1.1);
-moving to Fedora 45 did not change XeStrata-890M's decode or prefill speed.
-The decode row is at temperature 0.7 with 400 tokens a chat; greedy, with 200 tokens a chat, it is about 43 tok/s.
+The original XeStrata and this fork were run in turn on the same PC on 2026-12-04 (greedy). The original XeStrata is
+its main of 2026-11-25 (aadd4f9fe), built on this PC and run with the arguments its setup writes for this model.
+Its expert cache sized itself to 9,123-9,330 slots and held 67-84% of the experts it used; XeStrata-890M keeps all
+24,576 in RAM. The answers differ between the two.
 
 > **Contents:** [About XeStrata-890M](#about-xestrata-890m) · [What you need](#what-you-need) · [The model](#the-model) ·
 > [Install](#install) ([Releases](https://github.com/ruc1j/XeStrata-890M/releases)) · [Using it](#using-it) · [When something goes wrong](#when-something-goes-wrong) ·

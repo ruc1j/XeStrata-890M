@@ -16,14 +16,12 @@ Radeon 890M と 64 GB の RAM を積んだノート PC 1 台で動かします�
 
 | | 元の XeStrata | XeStrata-890M |
 | --- | ---: | ---: |
-| decode（短い会話 6 つの平均） | 15〜22 tok/s | 約 39 tok/s |
-| prefill 518 トークン | 5.4 s（98 tok/s） | 1.79 s（290 tok/s） |
-| prefill 3,461 トークン | 29.1 s（119 tok/s） | 10.2 s（339 tok/s） |
-| prefill 2,669 トークン（同じ文の繰り返し） | 22.0 s（121 tok/s） | 7.78 s（343 tok/s） |
+| decode（短い会話 6 つ、200 トークンずつ、3 周の平均） | 22.8 tok/s | 42.7 tok/s |
+| prefill 3,378 トークン（2 回の平均） | 20.0 s（169 tok/s） | 9.82 s（344 tok/s） |
+| prefill 14,456 トークン（2 回の平均） | 80.6 s（179 tok/s） | 43.1 s（335 tok/s） |
 
-prefill の「元の XeStrata」の列は、この 890M で元の XeStrata の prefill の経路を測った値です。答えは丸めの差を除いて同じです。この列の 518 トークンと 3,461 トークンの行は、読ませる文書の先頭が今と違ったころに、523 トークンと 3,481 トークンで測った値です。
-「元の XeStrata」の列は、decode も prefill も、OS が Fedora 44（ROCm 7.1.1）だったころに測りました。Fedora 45 に上げても、XeStrata-890M の decode と prefill の速さは変わっていません。
-decode の行は、temperature 0.7 で 1 つの会話に 400 トークンを出した値です。greedy で 200 トークンずつ出すと、約 43 tok/s です。
+2026-12-04 に、元の XeStrata とこのフォークを同じ PC で交互に動かして測りました（greedy）。元の XeStrata は 2026-11-25 の main（aadd4f9fe）をこの PC でビルドし、その setup がこのモデルに書く引数で動かしました。
+元の XeStrata のエキスパートのキャッシュは自動で 9,123〜9,330 枠になり、使うエキスパートの 67〜84% がそこにありました。XeStrata-890M は 24,576 枠すべてを RAM に置きます。答えは 2 つで違います。
 
 > **目次:** [XeStrata-890M とは](#xestrata-890m-とは) · [必要なもの](#必要なもの) · [モデル](#モデル) ·
 > [インストール](#インストール)（[Releases](https://github.com/ruc1j/XeStrata-890M/releases)） · [使い方](#使い方) · [困ったとき](#困ったとき) · [しくみ](#しくみ) ·
