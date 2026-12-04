@@ -5,7 +5,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 -->
 # モデルの一覧と選び方
 
-この文書は [README の「モデルの選び方」](../README.ja.md#モデルの選び方)を補う一覧です。
+この文書は [README の「モデル」](../README.ja.md#モデル)を補う一覧です。
 `xestrata --setup` は、この中から PC に合うものを尋ねます。**迷ったら Enter を押してください。**
 
 ## 初回の勧めと尋ね方

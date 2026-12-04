@@ -5,7 +5,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 -->
 # The models in full
 
-This document fills in [Choosing a model in the README](../README.md#choosing-a-model).
+This document fills in [The model in the README](../README.md#the-model).
 `xestrata --setup` asks which of these fits your PC. **Not sure? Press Enter.**
 
 ## The first install and how setup asks
