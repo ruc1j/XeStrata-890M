@@ -117,6 +117,9 @@ AMD の GPU では intel/llvm の DPC++ の HIP のターゲットでその SYCL
    - 要求のペナルティ（repeat、frequency、presence）を、head の 1 ビットの写しが選んだ下書きの候補にも掛けます（`XESTRATA_DRAFT_PENALTY=0` で外せます）。
      greedy の下書きはペナルティを掛けたあとの最大を選び、標本抽出の q はペナルティを掛けた候補から作ります。下書きは提案だけなので、答えと出力の分布は変わりません。
      Radeon 890M の presence_penalty 1.5 で、greedy は 39.75 から 40.93 tok/s（+3.0%）になり、temperature 0.7 は +0.2% で揺れの中でした。
+   - `XESTRATA_SPEC_PROB_LENIENCE=l`（opt-in、出力の分布が変わります）: 標本抽出の下書きの受け入れ min(1, p/q) を、min(1, p/(l q)) に緩めます（0 < l < 1）。
+     各語彙の確率は q と p の間に入り、増えても p/l までで、p が 0 の語彙は出ません。出力と p の KL は log(1/l) 以下です（0.8 で 0.22、0.5 で 0.69）。
+     Radeon 890M の temperature 0.7 では、下書きの受け入れが 60.8% から 64.5%（0.8）、66.2%（0.5）に増え、decode は 0.8 が +3.6%、0.5 が +6.4% でした。
    - `STRATA_VERIFY_MARGIN=a,pmin`（opt-in、答えが変わります）: greedy の要求で、下書きが本体の argmax でなくても、本体の確率が argmax の a 倍以上かつ
      pmin 以上なら採って先へ進みます。abliterated 版の 6 チャット（28 W、`--spec 4`）で、0.5,0.3 は decode +3.3%（緩めて採った下書き 37 個、
      1 トークンあたり手放した対数確率 0.005）、0.3,0.2 は +6.2%（76 個、0.020）。答えは最初に緩めた所から別の言い回しになります。

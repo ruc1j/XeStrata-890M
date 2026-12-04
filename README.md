@@ -156,6 +156,11 @@ Qwen3.8-Flash-Next alone.
     a sampled draft's q is built from the penalised candidates.  The drafts only propose, so the answers and the
     output's distribution do not change.  On the Radeon 890M with presence_penalty 1.5, greedy went from 39.75 to
     40.93 tok/s (+3.0%); at temperature 0.7 it was +0.2%, within the run-to-run spread.
+  - `XESTRATA_SPEC_PROB_LENIENCE=l` (opt-in, the output's distribution changes): a sampled draft's acceptance
+    min(1, p/q) is loosened to min(1, p/(l q)) (0 < l < 1). Each token's probability lands between q and p and grows
+    to p/l at most, and a token with p = 0 never comes out; the KL from p is at most log(1/l) (0.22 at 0.8, 0.69 at
+    0.5). At temperature 0.7 on the Radeon 890M, the drafts accepted went from 60.8% to 64.5% (0.8) and 66.2% (0.5),
+    and decode was 3.6% (0.8) and 6.4% (0.5) faster.
   - `STRATA_VERIFY_MARGIN=a,pmin` (opt-in, the answers change): on greedy requests, accept a draft and go on even
     when it is not the main model's argmax, provided the main model's probability for it is at least a times the
     argmax's and at least pmin. On the abliterated build's 6 chats (28 W, `--spec 4`), 0.5,0.3 gave decode +3.3%

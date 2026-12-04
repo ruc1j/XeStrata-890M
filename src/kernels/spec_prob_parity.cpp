@@ -11,6 +11,9 @@
 //
 // The drafter's q over the sketch's candidates (spec_draft_sample's cand, XESTRATA_DRAFT_PENALTY): with the penalties
 // its list must be the chain over the candidates' penalised logits, computed here; without them, over the logits.
+//
+// With XESTRATA_SPEC_PROB_LENIENCE=l (the ctest spec_prob_parity_lenience) the judged rows must follow the approximate
+// law spec_lenience's comment gives instead of p, and the kept share sum min(q, p / l); at l = 1 the law is p.
 #include "strata/kernels/sampler.hpp"
 #include "strata/core/spec_prob.hpp"
 
@@ -247,14 +250,31 @@ int main() {
             ++plain[out[0]];
         }
     }
-    double accept = 0;   // the expected acceptance sum min(p, q)
-    for (auto& [id, pr] : P)
+    const double l = core::spec_lenience();
+    double accept = 0, left = 0;   // the expected acceptance sum min(q, p / l), and sum (p - q)+
+    auto q_of = [&](int id) {
         for (auto& [qi, qp] : Q)
-            if (qi == id) accept += std::min(pr, qp);
-    std::printf("spec_prob_parity: %d windows, %zu tokens in p, row 0 kept its q draft %.3f (min(p, q) sums to %.3f)\n",
-                TRIALS, P.size(), (double) kept / TRIALS, accept);
-    bool ok = chi2_ok(rows[0], P, TRIALS, "row 0 (q draft)");
-    ok = chi2_ok(rows[1], P, TRIALS, "row 1 (point-mass draft)") && ok;
+            if (qi == id) return qp;
+        return 0.0;
+    };
+    for (auto& [id, pr] : P) {
+        accept += std::min(q_of(id), pr / l);
+        left += std::max(0.0, pr - q_of(id));
+    }
+    // row 0's law, and row 1's (its drafts drawn from p, kept with min(1, p / l), else p without the draft)
+    std::vector<std::pair<int, double>> L0 = P, L1 = P;
+    for (auto& [id, pr] : L0)
+        pr = std::min(q_of(id), pr / l) + (1.0 - accept) * std::max(0.0, pr - q_of(id)) / left;
+    for (size_t x = 0; x < P.size(); ++x) {
+        double s = P[x].second * std::min(1.0, P[x].second / l);
+        for (size_t d = 0; d < P.size(); ++d)
+            if (d != x) s += P[d].second * (1.0 - std::min(1.0, P[d].second / l)) * P[x].second / (1.0 - P[d].second);
+        L1[x].second = s;
+    }
+    std::printf("spec_prob_parity: %d windows, %zu tokens in p, lenience %.3f, row 0 kept its q draft %.3f (min(q, p / l) "
+                "sums to %.3f)\n", TRIALS, P.size(), l, (double) kept / TRIALS, accept);
+    bool ok = chi2_ok(rows[0], L0, TRIALS, "row 0 (q draft)");
+    ok = chi2_ok(rows[1], L1, TRIALS, "row 1 (point-mass draft)") && ok;
     ok = chi2_ok(rows[2], P, TRIALS, "row 2 (no draft)") && ok;
     ok = chi2_ok(plain, P, 4000, "control: sample_tokens") && ok;
     const bool q_fails = !chi2_ok(drafts, P, TRIALS, "control: the drafts (q), must differ");

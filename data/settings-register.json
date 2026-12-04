@@ -465,7 +465,7 @@
   },
   "DRAFT_PENALTY": {
    "reads": [
-    "src/core/mtp.cpp:632"
+    "src/core/mtp.cpp:636"
    ]
   },
   "DRAFT_PROBE": {
@@ -746,7 +746,7 @@
   },
   "HEAD_MIX_MULTI": {
    "reads": [
-    "src/core/mtp.cpp:1094",
+    "src/core/mtp.cpp:1098",
     "src/core/verify.cpp:473"
    ]
   },
@@ -1288,7 +1288,7 @@
   },
   "MTP_PREFILL_SYNC": {
    "reads": [
-    "src/core/mtp.cpp:1333"
+    "src/core/mtp.cpp:1337"
    ]
   },
   "MTP_REVISION": {
@@ -1298,7 +1298,7 @@
   },
   "MTP_SHARED_BRANCH": {
    "reads": [
-    "src/core/mtp.cpp:1048"
+    "src/core/mtp.cpp:1052"
    ]
   },
   "MTP_TOP2": {
@@ -1438,8 +1438,8 @@
   },
   "OLD_SAMPLER": {
    "reads": [
-    "src/kernels/xe/sampler.cpp:782",
-    "src/kernels/xe/sampler.cpp:944"
+    "src/kernels/xe/sampler.cpp:786",
+    "src/kernels/xe/sampler.cpp:948"
    ]
   },
   "ONE_TOKEN_COMMIT": {
@@ -2144,7 +2144,7 @@
   },
   "SPEC_COST": {
    "reads": [
-    "src/core/mtp.cpp:1486",
+    "src/core/mtp.cpp:1490",
     "src/spec/draft_policy.cpp:269",
     "src/spec/draft_policy.cpp:298"
    ]
@@ -2171,12 +2171,17 @@
   },
   "SPEC_GUMBEL": {
    "reads": [
-    "src/kernels/xe/sampler.cpp:720"
+    "src/kernels/xe/sampler.cpp:724"
+   ]
+  },
+  "SPEC_PROB_LENIENCE": {
+   "reads": [
+    "include/strata/core/spec_prob.hpp:103"
    ]
   },
   "SPEC_SOURCE_COST": {
    "reads": [
-    "src/core/mtp.cpp:1500"
+    "src/core/mtp.cpp:1504"
    ]
   },
   "SPEC_WATCH": {

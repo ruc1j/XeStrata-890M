@@ -36,6 +36,8 @@
 // loop `while (a < T-1 && window[a+1] == out[a]) ++a` takes exactly the accepted prefix, and out[a] is the bonus token.
 #pragma once
 
+#include "strata/platform/env.hpp"
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -84,6 +86,26 @@ int spec_prob_max_t();
 /// (XESTRATA_DRAFT_PENALTY=0: without; any q keeps the target's distribution); STRATA_SPEC_PROB_SKETCH=0: over the
 /// whole head with the penalties, as upstream.
 bool spec_prob_sketch();
+
+/// XeStrata-890M, XESTRATA_SPEC_PROB_LENIENCE=l, 0 < l < 1 (opt-in; unset, 1 or anything else: the exact rule, the same
+/// bits): a draft is kept with min(1, p(d) / (l q(d))) - a masked measure's row with mu(d) for q(d), a point mass with
+/// min(1, p(d) / l).  AN APPROXIMATION: the tokens no longer follow p.  The residual stays (p - q)+ (p without d for a
+/// point mass, (p - mu)+ for a NULL tail, which has no acceptance draw): the kept drafts have the mass min(q, p / l),
+/// which is at least p wherever q >= p and is q elsewhere, so what they leave of p is (p - min(q, p / l))+ = (p - q)+,
+/// the exact rule's residual; only less mass reaches it.  So for a normalised q, with R = sum (q - p / l)+ the share
+/// rejected (a masked measure's NULL adds 1 - |mu| to it),
+///     out(x) = min(q, p / l)(x) + R (p - q)+(x) / sum (p - q)+
+/// lies between q and p at every token: one the drafter proposes less than p gets between q and p, one it proposes more
+/// gets at most p / l, a token p never emits is still never emitted, and TV(out, p) = TV(q, p) - R.  A reject means
+/// q(d) > p(d) / l >= p(d) (a point mass: p(d) < l < 1), so the residual has mass.
+inline double spec_lenience() {
+    static const double l = [] {
+        const char* e = strata::env_get("SPEC_PROB_LENIENCE");
+        const double x = e != nullptr ? std::strtod(e, nullptr) : 1.0;
+        return x > 0.0 && x < 1.0 ? x : 1.0;
+    }();
+    return l;
+}
 
 /// One q row = 128 int32 slots: 64 token ids (-1 ends the list), then the 64 probabilities as float bits.
 inline constexpr int kSpecQEntries = 64;
@@ -139,8 +161,10 @@ inline int32_t spec_sample(const SpecP& P, float u_pick) {
     return pick;
 }
 
-/// One verify row with a draft `d`: accept with min(1, p(d)/q(d)), else the residual sample.
-inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, float u_accept, float u_resid) {
+/// One verify row with a draft `d`: accept with min(1, p(d)/q(d)), else the residual sample.  `lenience`: spec_lenience's
+/// l (1: the exact rule).
+inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, float u_accept, float u_resid,
+                                  double lenience = 1.0) {
     double pd = 0.0;
     for (int i = 0; i < P.n; ++i)
         if (P.id[i] == d) { pd = P.p[i]; break; }
@@ -149,7 +173,8 @@ inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, flo
         for (int i = 0; i < Q.n; ++i)
             if (Q.id[i] == d) { qd = (double) Q.q[i]; break; }
     const bool point = !(qd > 0.0);   // no list, or d is not in it (it always is for a drafted token): a point mass
-    const bool accept = pd > 0.0 && (point ? (double) u_accept < pd : (double) u_accept * qd < pd);
+    const double ua = (double) u_accept * lenience;   // exactly u_accept at lenience 1
+    const bool accept = pd > 0.0 && (point ? ua < pd : ua * qd < pd);
     if (accept) return {d, 1};
     // the residual over p's support: max(0, p - q) (q = delta at d for a point mass: p without d)
     double w[64];

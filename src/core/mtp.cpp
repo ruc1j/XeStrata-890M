@@ -616,6 +616,10 @@ bool MtpDrafter::setup_coupled(std::string& err) {
     else
         std::fprintf(stderr, "xestrata mtp: coupled draft sampling on (XESTRATA_SPEC_COUPLED): sampled requests draft with the "
                              "target's chain and Philox draw over %lld tokens\n", (long long) nv);
+    if (spec_prob_on() && spec_lenience() < 1.0)
+        std::fprintf(stderr, "xestrata mtp: XESTRATA_SPEC_PROB_LENIENCE=%.3f: a sampled request's draft is kept with "
+                             "min(1, p / (%.3f q)), an approximation (the tokens no longer follow the model's "
+                             "distribution exactly; unset: the exact rule)\n", spec_lenience(), spec_lenience());
     return true;
 }
 

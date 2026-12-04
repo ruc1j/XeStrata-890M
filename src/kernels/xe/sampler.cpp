@@ -540,12 +540,16 @@ inline int chain_probs(const float* sel_logit, int k, const SamplerParams& pp, D
 // offer mu, n_q == n_tokens is a NULL tail (the last row has no draft and no acceptance draw: the residual (p - mu)+
 // is sampled directly), and a candidate without a positive finite mu(D), or a zero NULL residual, writes the error
 // token the verifier rejects after the synchronization.  No plain-p fallback.
+// `lenience` (XeStrata-890M, core::spec_lenience; verifier rows only): l in the acceptance's min(1, p(d) / (l q(d))), the
+// residuals as they are; 1 is the exact rule, the same bits.
 template <typename D, bool DRAFT, bool AUG = false>
 sycl::event spec_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParams pp, int k, int nb, const float* lv,
                         const int* li, int* out, const SamplerParams* device_params, const int32_t* step_rec,
                         const int32_t* sub_to_id, int32_t* ring_out, float* probability, int32_t* qrow,
-                        const int32_t* dtok, const int32_t* qbuf, int n_q, const int32_t* cand = nullptr) {
+                        const int32_t* dtok, const int32_t* qbuf, int n_q, const int32_t* cand = nullptr,
+                        double lenience = 1.0) {
     const int m = nb * k;
+    [[maybe_unused]] const D len = (D) lenience;   // the kernel takes it in D (no double on a GPU without FP64)
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> cv(sycl::range<1>((size_t) m), h);
         sycl::local_accessor<int, 1> ci(sycl::range<1>((size_t) m), h);
@@ -651,8 +655,8 @@ sycl::event spec_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParams
                 }
                 const bool point = !null_tail && !(qd > 0);   // a NULL tail subtracts its mu row, never a point
                 if (!null_tail) {   // the last row of a NULL tail has no draft and no acceptance draw
-                    const float ua = philox_uniform(chain.seed, pos | core::kSpecCtrAccept);
-                    if (pd > 0 && (point ? (D) ua < pd : (D) ua * qd < pd)) {
+                    const D ua = (D) philox_uniform(chain.seed, pos | core::kSpecCtrAccept) * len;   // len 1: the draw itself
+                    if (pd > 0 && (point ? ua < pd : ua * qd < pd)) {
                         out[t] = d;
                         return;
                     }
@@ -921,7 +925,7 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
     int32_t* qrow = qrows + (size_t) j * core::kSpecQStride;
     const auto launch = xe::has_fp64(q) ? spec_stage2<double, true> : spec_stage2<float, true>;
     launch(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j, out_prob, qrow,
-           nullptr, nullptr, 0, cand);
+           nullptr, nullptr, 0, cand, 1.0);
 }
 
 template <bool AUG>
@@ -955,7 +959,7 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
     split_stage1(q, logits, n_tokens, n_vocab, history, history_len, p, k, nb, lv, li);
     const auto launch = xe::has_fp64(q) ? spec_stage2<double, false, AUG> : spec_stage2<float, false, AUG>;
     const auto e = launch(q, n_tokens, n_vocab, p, k, nb, lv, li, out, nullptr, nullptr, nullptr, nullptr, nullptr,
-                          nullptr, dtok, qbuf, n_q, nullptr);
+                          nullptr, dtok, qbuf, n_q, nullptr, core::spec_lenience());
     if (!stream) core::Runtime::get().wait(e, AUG ? "sample_tokens_proposal" : "sample_tokens_spec");
     return true;
 }
