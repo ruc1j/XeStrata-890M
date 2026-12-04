@@ -138,7 +138,7 @@ AMD の GPU では intel/llvm の DPC++ の HIP のターゲットでその SYCL
    - 自身の WMMA のカーネル（mma_gemm）は、同時に走るワークグループが出力の小さな四角を受け持つ順（8 x 8 タイルのブロック、`STRATA_MMA_BLOCK`）で、
      2 MB の L2 に読む行が残るようにします。
    - エキスパートの int8 の積（MMQ）は、層のエキスパートがすべてキャッシュにあれば blob をその場で読みます（グループへの gather や
-     MMQ ring へのコピーを省く、`STRATA_PREFILL_MMQ_INPLACE=0` で元に戻せます。1 回に積むエキスパートの数は `STRATA_PREFILL_MMQ_GROUP`、既定 16）。
+     MMQ ring へのコピーを省く、`XESTRATA_PREFILL_MMQ_INPLACE=0` で元に戻せます。1 回に積むエキスパートの数は `XESTRATA_PREFILL_MMQ_GROUP` で、HIP の内蔵 GPU では既定 32、ほかの GPU では 16）。
      WMMA 版は出力の staging をローカルメモリに取らず、WGP に 2 ワークグループが載るようにします。
    - 密な射影（attn_qkv・attn_gate・ssm_out・attn_q/k/v・attn_output・shared expert）も、型と形が合うもの（出力が 128 の倍数）は
      FP16 に戻さず同じ int8 の積で掛けます（1 つのエキスパートに T 行、128 行のタイル）。523 トークンの prefill 2.68 → 2.44 s、

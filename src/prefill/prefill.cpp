@@ -1293,12 +1293,17 @@ inline int64_t mmq_group_rows_cap(size_t T) {
 // path waited on their launches: 980 ms of 4170).  The streamed walk (STREAM_ALL_MIN on) still gathers.
 constexpr int MMQ_RING = 2 * MMQ_GROUP;
 // XeStrata-890M: the experts a launch takes when the products read the blobs in place (no group buffer or ring slot
-// bounds the group): STRATA_PREFILL_MMQ_GROUP (4-64, default 16), fewer launches a layer with more.
+// bounds the group): STRATA_PREFILL_MMQ_GROUP (4-64), fewer launches a layer with more.  Default 32 on an integrated
+// GPU on the HIP backend, else 16.  Measured on the Radeon 890M (2026-12-04, every expert resident, 3 runs each, the
+// same 64-token greedy answers at every size): prompts of 136 / 512 / 1,139 tokens read in 861 / 1,752 / 3,370 ms at
+// 16, 840 / 1,716 / 3,329 at 32 and 846 / 1,742 / 3,338 at 64.  A group's tile shape rounds its sums, so an answer
+// can differ from the other size's; the other GPUs are not measured, so they keep 16.
 constexpr int MMQ_GROUP_MIN = 4, MMQ_GROUP_MAX = 64;
 inline int inplace_group() {
     static const int g = [] {
         const char* v = strata::env_get("PREFILL_MMQ_GROUP");
-        return v == nullptr ? MMQ_GROUP : std::clamp((int) std::strtol(v, nullptr, 10), MMQ_GROUP_MIN, MMQ_GROUP_MAX);
+        if (v != nullptr) return std::clamp((int) std::strtol(v, nullptr, 10), MMQ_GROUP_MIN, MMQ_GROUP_MAX);
+        return hip_igpu() ? 2 * MMQ_GROUP : MMQ_GROUP;
     }();
     return g;
 }

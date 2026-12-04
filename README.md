@@ -183,8 +183,9 @@ Qwen3.8-Flash-Next alone.
   - the own WMMA kernels (mma_gemm) give the output's small squares to the workgroups running at the same time in
     an order (blocks of 8 x 8 tiles, `STRATA_MMA_BLOCK`) that keeps the rows they read in the 2 MB L2.
   - the experts' int8 products (MMQ) read the blob in place when all of the layer's experts are in the cache,
-    skipping the gather into groups and the copy into the MMQ ring (`STRATA_PREFILL_MMQ_INPLACE=0` restores the old
-    form; the experts packed per product: `STRATA_PREFILL_MMQ_GROUP`, default 16). The WMMA version takes the
+    skipping the gather into groups and the copy into the MMQ ring (`XESTRATA_PREFILL_MMQ_INPLACE=0` restores the old
+    form; the experts packed per product: `XESTRATA_PREFILL_MMQ_GROUP`, default 32 on an integrated GPU on the HIP
+    backend, 16 elsewhere). The WMMA version takes the
     output's staging out of local memory and gets 2 workgroups onto each WGP.
   - the dense projections (attn_qkv, attn_gate, ssm_out, attn_q/k/v, attn_output, the shared expert) whose type and
     shape fit (output a multiple of 128) are multiplied with the same int8 product instead of being returned to
