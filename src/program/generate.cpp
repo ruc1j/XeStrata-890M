@@ -10581,6 +10581,7 @@ int main(int argc, char** argv) {
                     strata::core::session_zero(ss, g, nullptr, main_cs);
                     (void) strata::gpu::stream_sync(main_cs);
                 }
+                ver.tail_reset();   // XESTRATA_TAIL_STATS / XESTRATA_TAIL_CALIB: the warm-up's rows are no text
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
@@ -15411,6 +15412,9 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            for (int st = 0; st < n_stages; ++st)   // XESTRATA_TAIL_STATS / XESTRATA_TAIL_CALIB (XeStrata-890M)
+                if (const std::string tr = stage_ver(st).tail_report(); !tr.empty())
+                    std::fprintf(stderr, "xestrata serve: %s\n", tr.c_str());
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
@@ -16895,6 +16899,8 @@ int main(int argc, char** argv) {
         if (const std::string pr = ver.profile_report(); !pr.empty())   // STRATA_VERIFY_PROFILE=1: the stages' device time
 
             std::printf("%-24s%s\n", "verify profile", pr.c_str());
+        if (const std::string tr = ver.tail_report(); !tr.empty())   // XESTRATA_TAIL_STATS / XESTRATA_TAIL_CALIB (XeStrata-890M)
+            std::printf("%-24s %s\n", "expert trims", tr.c_str());
         std::printf("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n",
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,

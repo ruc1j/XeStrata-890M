@@ -76,12 +76,21 @@ bool native_moe_fuse_hits() {
 
 namespace {
 
+// What the picks a token's plan left out (their weights negated) weigh: their number (by_slot) or their weights' sum.
+inline float tail_share(const float* w, int k, bool by_slot) {
+    float s = 0.0f;
+    for (int e = 0; e < k; ++e)
+        if (w[e] < 0.0f) s += by_slot ? 1.0f : -w[e];
+    return s;
+}
+
 // native_moe_combine_multi_hits' launch.  kParts false: no `parts` rows are read, an entry is its hit row or zero
-// (0.0f + the hit row, the sum the zero-filled parts gave, so the bits are the same).
-template <bool kParts>
+// (0.0f + the hit row, the sum the zero-filled parts gave, so the bits are the same).  kComp (XeStrata-890M): plus
+// native_moe_tail_comp's product.
+template <bool kParts, bool kComp>
 void combine_multi_hits(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                         const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k, int n_tok,
-                        void* stream, const float* shared_gate) {
+                        void* stream, const float* shared_gate, const float* comp, bool by_slot) {
     constexpr int WG = 256;
     const int cap = n_tok * (int) k;
     const size_t cols = (size_t) ((n_embd + WG - 1) / WG) * WG;
@@ -100,13 +109,15 @@ void combine_multi_hits(const float* parts, const float* hits, const int32_t* ds
             const float* p = kParts ? parts + tk * k * n_embd : nullptr;
             const float* hp = hits + tk * k * n_embd;
             const uint8_t* ht = &hit[(size_t) (tk * k)];
-            output[tk * n_embd + col] = combine([&](int e) {
+            float sum = combine([&](int e) {
                 const int64_t o = int64_t(e) * n_embd + col;
                 // moe_hit_add's sum, then its product
                 if constexpr (kParts) return ht[e] ? p[o] + hp[o] : p[o];
                 else return ht[e] ? 0.0f + hp[o] : 0.0f;
             }, weights + tk * k, int(k), shared ? shared + tk * n_embd + col : nullptr,
                shared_gate ? shared_gate + tk : nullptr);
+            if constexpr (kComp) sum += tail_share(weights + tk * k, int(k), by_slot) * comp[col];
+            output[tk * n_embd + col] = sum;
         });
     });
 }
@@ -115,13 +126,54 @@ void combine_multi_hits(const float* parts, const float* hits, const int32_t* ds
 
 void native_moe_combine_multi_hits(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                    const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
-                                   int n_tok, void* stream, const float* shared_gate) {
+                                   int n_tok, void* stream, const float* shared_gate, const float* tail_comp,
+                                   bool tail_slot) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || (shared_gate && !shared) || !hits || !dst || !count)
         throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens, hits");
-    if (parts != nullptr)
-        combine_multi_hits<true>(parts, hits, dst, count, weights, shared, output, n_embd, k, n_tok, stream, shared_gate);
-    else
-        combine_multi_hits<false>(parts, hits, dst, count, weights, shared, output, n_embd, k, n_tok, stream, shared_gate);
+    if (tail_comp != nullptr) {
+        if (parts != nullptr)
+            combine_multi_hits<true, true>(parts, hits, dst, count, weights, shared, output, n_embd, k, n_tok, stream,
+                                           shared_gate, tail_comp, tail_slot);
+        else
+            combine_multi_hits<false, true>(parts, hits, dst, count, weights, shared, output, n_embd, k, n_tok, stream,
+                                            shared_gate, tail_comp, tail_slot);
+    } else if (parts != nullptr) {
+        combine_multi_hits<true, false>(parts, hits, dst, count, weights, shared, output, n_embd, k, n_tok, stream,
+                                        shared_gate, nullptr, false);
+    } else {
+        combine_multi_hits<false, false>(parts, hits, dst, count, weights, shared, output, n_embd, k, n_tok, stream,
+                                         shared_gate, nullptr, false);
+    }
+}
+
+void native_moe_tail_comp(float* output, const float* weights, const float* comp, bool by_slot, int64_t n_embd,
+                          int64_t k, int n_tok, void* stream) {
+    if (!stream || n_embd <= 0 || k < 1 || k > 64 || n_tok < 1 || !output || !weights || !comp)
+        throw std::invalid_argument("native MoE tail comp requires a stream, width, experts, tokens, a bias");
+    for_rows_cols(explicit_stream(stream), n_tok, n_embd, [=](int64_t tk, int64_t col) {
+        output[tk * n_embd + col] += tail_share(weights + tk * k, int(k), by_slot) * comp[col];
+    });
+}
+
+void native_moe_tail_calib(const float* hits, const float* weights, int64_t n_embd, int64_t k, int n_tok, int kmin,
+                           float tau, float* acc, void* stream) {
+    if (!stream || n_embd <= 0 || k < 1 || k > 64 || n_tok < 1 || kmin < 0 || !hits || !weights || !acc)
+        throw std::invalid_argument("native MoE tail calib requires a stream, width, experts, tokens, sums");
+    const int64_t cols = n_embd + 2;   // the width, then the weights' sum and the picks' number
+    for_rows_cols(explicit_stream(stream), 1, cols, [=](int64_t, int64_t c) {
+        float s = acc[c], err = acc[cols + c];
+        for (int64_t t = 0; t < n_tok; ++t)
+            for (int64_t j = kmin; j < k; ++j) {
+                const float w = weights[t * k + j];
+                if (!(w > 0.0f && w <= tau)) continue;   // (0: another trim's, its row is not written)
+                const float x = c < n_embd ? w * hits[(t * k + j) * n_embd + c] : c == n_embd ? w : 1.0f;
+                const float y = s + x, z = y - s;   // TwoSum: y + the error is s + x exactly
+                err += (s - (y - z)) + (x - z);
+                s = y;
+            }
+        acc[c] = s;
+        acc[cols + c] = err;
+    });
 }
 
 void native_moe_combine(const float* parts, const float* weights, const float* shared,

@@ -12,7 +12,10 @@
 //     replay of the documented contract (src/kernels/xe/native_moe.cpp, not CUDA's FMA): every product rounds to
 //     F32 and is added in expert order, the shared row once: memcmp;
 //   * native_moe_combine_multi_hits against the host's replay of moe_hit_add then that combine, with the parts rows
-//     and without them (nullptr): memcmp.
+//     and without them (nullptr): memcmp;
+//   * XeStrata-890M: its tail_comp (picks the plan left out, their weights negated) against the same replay plus the
+//     left-out share times the bias, and against native_moe_tail_comp in a launch of its own: memcmp; and
+//     native_moe_tail_calib's sums against the host's in FP64.
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -232,6 +235,102 @@ int main() {
         std::printf("  %-52s %s (%d cases)\n", (std::string("combine + hits ") + c.name).c_str(),
                     cfg_bad ? "*** NO ***" : "bitwise", cases);
         bad += cfg_bad;
+    }
+
+    // ---- the left-out picks' bias: entries without a hit row have their weight negated (never a token's first)
+    for (int by_slot = 0; by_slot < 2; ++by_slot) {
+        int cfg_bad = 0, cases = 0;
+        const int k = 10;
+        for (int n = 1; n <= 8; ++n) {
+            const int cap = n * k;
+            std::vector<float> hits((size_t) cap * N), w((size_t) cap), sh((size_t) n * N), comp((size_t) N);
+            for (auto& v : hits) v = gauss(rng);
+            for (auto& v : w) v = (float) (rng() % 1000 + 1) / 1000.0f;
+            for (auto& v : sh) v = gauss(rng);
+            for (auto& v : comp) v = gauss(rng);
+            std::vector<int32_t> dst;
+            std::vector<uint8_t> is_hit((size_t) cap, 0);
+            for (int e = 0; e < cap; ++e) {
+                if (e % k == 0 || rng() % 3 != 0) { dst.push_back(e); is_hit[(size_t) e] = 1; }
+                else w[(size_t) e] = -w[(size_t) e];
+            }
+            const std::vector<int32_t> count{(int32_t) dst.size()};
+            float* d_h = up(hits);
+            float* d_w = up(w);
+            float* d_s = up(sh);
+            float* d_c = up(comp);
+            int32_t* d_dst = up(dst);
+            int32_t* d_n = up(count);
+            auto* out = static_cast<float*>(P::alloc_bytes((size_t) n * N * 4 + 64));
+            auto* out2 = static_cast<float*>(P::alloc_bytes((size_t) n * N * 4 + 64));
+            native_moe_combine_multi_hits(nullptr, d_h, d_dst, d_n, d_w, d_s, out, N, k, n, st, nullptr, d_c, by_slot != 0);
+            native_moe_combine_multi_hits(nullptr, d_h, d_dst, d_n, d_w, d_s, out2, N, k, n, st);
+            native_moe_tail_comp(out2, d_w, d_c, by_slot != 0, N, k, n, st);
+            P::sync();
+            std::vector<float> want((size_t) n * N);
+            for (int t = 0; t < n; ++t) {
+                float share = 0.0f;
+                for (int e = 0; e < k; ++e) {
+                    const float we = w[(size_t) t * k + e];
+                    if (we < 0.0f) share += by_slot ? 1.0f : -we;
+                }
+                for (int col = 0; col < N; ++col) {
+                    float s = 0.0f;
+                    for (int e = 0; e < k; ++e) {
+                        const float part = is_hit[(size_t) t * k + e] ? hits[((size_t) t * k + e) * N + col] : 0.0f;
+                        const float product = part * w[(size_t) t * k + e];
+                        s = e == 0 ? product : s + product;
+                    }
+                    s += sh[(size_t) t * N + col];
+                    const float bias = share * comp[(size_t) col];
+                    s = s + bias;
+                    want[(size_t) t * N + col] = s;
+                }
+            }
+            ++cases;
+            const auto got = down(out, (size_t) n * N), got2 = down(out2, (size_t) n * N);
+            if (!same(got, want) || !same(got2, want)) {
+                std::printf("    *** the tail's bias, n=%d: %s the host replay ***\n", n,
+                            same(got, want) ? "its own launch differs from" : "the combine differs from");
+                ++cfg_bad;
+            }
+        }
+        std::printf("  %-52s %s (%d cases)\n", by_slot ? "tail comp, a left-out pick" : "tail comp, a unit of left-out weight",
+                    cfg_bad ? "*** NO ***" : "bitwise", cases);
+        bad += cfg_bad;
+    }
+    {
+        const int k = 10, n = 8, kmin = 4, W = N + 2;
+        const float tau = 0.5f;
+        std::vector<float> hits((size_t) n * k * N), w((size_t) n * k);
+        const std::vector<float> none((size_t) 2 * W, 0.0f);
+        for (auto& v : hits) v = gauss(rng);
+        for (auto& v : w) v = (float) (rng() % 1000) / 1000.0f;
+        float* d_h = up(hits);
+        float* d_w = up(w);
+        float* d_a = up(none);
+        std::vector<double> want((size_t) W, 0.0), mag((size_t) W, 0.0);
+        for (int round = 0; round < 3; ++round) {   // the sums go on over the calls
+            native_moe_tail_calib(d_h, d_w, N, k, n, kmin, tau, d_a, st);
+            for (int t = 0; t < n; ++t)
+                for (int j = kmin; j < k; ++j) {
+                    const float we = w[(size_t) t * k + j];
+                    if (!(we > 0.0f && we <= tau)) continue;
+                    for (int c = 0; c < W; ++c) {
+                        const float x = c < N ? we * hits[((size_t) t * k + j) * N + c] : c == N ? we : 1.0f;
+                        want[(size_t) c] += (double) x;
+                        mag[(size_t) c] += std::fabs((double) x);
+                    }
+                }
+        }
+        P::sync();
+        const auto acc = down(d_a, (size_t) 2 * W);
+        int cal_bad = 0;
+        for (int c = 0; c < W; ++c)
+            if (std::fabs((double) acc[(size_t) c] + (double) acc[(size_t) W + (size_t) c] - want[(size_t) c]) > 1e-9 * mag[(size_t) c])
+                ++cal_bad;
+        std::printf("  %-52s %s\n", "tail calibration's sums", cal_bad ? "*** NO ***" : "match FP64");
+        bad += cal_bad;
     }
 
     std::printf("\nnative_multi: %d failures\n", bad);

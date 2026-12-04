@@ -202,6 +202,102 @@ RouteResidentCfg& route_resident_cfg() {
     (void) parsed;
     return c;
 }
+// XeStrata-890M: the tail skip of upstream 6f3b0b375 (Inkling-2-Mini's --turbo) for the windows whose experts are
+// planned on the device (opt-in, changes the output; resident_plan's ResidentTail).  Not the MTP layer, not the prompt
+// path's batches.
+//   XESTRATA_TAIL_SKIP=kmin,tau[,L0[,L1]]   in layers L0..L1 (default: all) a token's pick of rank kmin or later (0 the
+//       heaviest, so kmin picks always stay) whose weight is at most tau is left out.  The weights are the router's
+//       softmax renormalized over the token's 10 picks, as upstream's share is.  Upstream's turbo is rank 7 of 8
+//       (kmin 6) at 0.08 in the last pass, not rescaled; turbo-max is kmin 5 at 0.08 in every layer, rescaled.
+//   XESTRATA_TAIL_RESCALE=0|1   whether the kept weights are scaled to the token's old sum (default 0, as upstream's
+//       turbo; on the 890M, teacher-forced over data/quant_quality/v1 (2026-12-04), 6,0.08 gave KL 0.155 rescaled and
+//       0.113 not, 6,0.06 gave 0.074 and 0.052)
+//   XESTRATA_TAIL_COMP=<file>   a table XESTRATA_TAIL_CALIB wrote: the left-out weight times the layer's mean left-out
+//       output (a unit of weight) is added to the token's sum.  XESTRATA_TAIL_COMP_SLOT=1: upstream's form, the mean
+//       weighted output of a left-out pick once a left-out pick.
+//   XESTRATA_TAIL_CALIB=<file>  nothing is left out; the picks XESTRATA_TAIL_SKIP would leave out are measured and the
+//       table is written after every request (tools/quant_quality.py run --gpu-experts 24576 over a text)
+//   XESTRATA_TAIL_STATS=1       counts what the expert trims leave out (also STRATA_EXPERT_SER's and KEEP's), a line
+//       after every request (Verifier::tail_report)
+struct TailCfg {
+    bool on = false;
+    int kmin = 0;
+    float tau = 0.0f;
+    int64_t lo = 0, hi = 999;   // layers, both ends included
+    bool rescale = false;
+    bool slot = false;
+    bool stats = false;
+    std::string comp, calib;          // paths; comp empty in a calibration
+};
+const TailCfg& tail_cfg() {
+    static const TailCfg cfg = [] {
+        TailCfg c;
+        // the names are read with env_get("...") at each site, so that tools/settings_register.py lists them
+        const auto set = [](const char* v) { return v != nullptr && *v != '\0' ? v : nullptr; };
+        const auto flag = [&](const char* v, bool dflt) {
+            v = set(v);
+            return v != nullptr ? std::strtol(v, nullptr, 10) != 0 : dflt;
+        };
+        c.stats = flag(strata::env_get("TAIL_STATS"), false);
+        if (const char* v = set(strata::env_get("TAIL_SKIP"))) {
+            char* end = nullptr;
+            const long kmin = std::strtol(v, &end, 10);
+            bool ok = end != v && *end == ',';
+            if (ok) {
+                const char* f = end + 1;
+                c.tau = std::strtof(f, &end);
+                ok = end != f;
+            }
+            for (int64_t* layer : {&c.lo, &c.hi}) {
+                if (!ok || *end != ',') break;
+                const char* f = end + 1;
+                *layer = std::strtol(f, &end, 10);
+                ok = end != f;
+            }
+            ok = ok && *end == '\0' && kmin >= 1 && c.tau > 0.0f && c.tau <= 1.0f && c.lo >= 0 && c.hi >= c.lo;
+            if (ok) {
+                c.on = true;
+                c.kmin = (int) std::min<long>(kmin, 64);
+            } else {
+                c = TailCfg{};
+                c.stats = flag(strata::env_get("TAIL_STATS"), false);
+                std::fprintf(stderr, "xestrata verify: XESTRATA_TAIL_SKIP=%s ignored (want kmin,tau[,L0[,L1]] with kmin >= 1, "
+                                     "0 < tau <= 1 and L0 <= L1)\n", v);
+            }
+        }
+        const char *comp = set(strata::env_get("TAIL_COMP")), *calib = set(strata::env_get("TAIL_CALIB"));
+        if (!c.on) {
+            if (comp != nullptr || calib != nullptr)
+                std::fprintf(stderr, "xestrata verify: XESTRATA_TAIL_COMP and XESTRATA_TAIL_CALIB need XESTRATA_TAIL_SKIP: "
+                                     "ignored\n");
+            return c;
+        }
+        if (calib != nullptr) c.calib = calib;
+        else if (comp != nullptr) c.comp = comp;
+        c.rescale = flag(strata::env_get("TAIL_RESCALE"), false);
+        c.slot = flag(strata::env_get("TAIL_COMP_SLOT"), false);
+        if (!c.calib.empty())
+            std::fprintf(stderr, "xestrata verify: XESTRATA_TAIL_CALIB=%s: the picks of rank %d or later weighing at most %.3g "
+                                 "are measured in layers %lld..%lld (nothing is left out)\n", c.calib.c_str(), c.kmin,
+                         (double) c.tau, (long long) c.lo, (long long) c.hi);
+        else
+            std::fprintf(stderr, "xestrata verify: XESTRATA_TAIL_SKIP: a token's picks of rank %d or later weighing at most %.3g "
+                                 "are left out in layers %lld..%lld, %s%s (an approximation)\n", c.kmin, (double) c.tau,
+                         (long long) c.lo, (long long) c.hi,
+                         c.rescale ? "the kept weights rescaled" : "the kept weights as they were",
+                         c.comp.empty() ? "" : c.slot ? ", a bias a left-out pick" : ", a bias a unit of left-out weight");
+        return c;
+    }();
+    return cfg;
+}
+bool tail_layer(int64_t l) { return tail_cfg().on && l >= tail_cfg().lo && l <= tail_cfg().hi; }
+// XESTRATA_TAIL_CALIB's file: the header, then a layer's left-out picks and their weights' sum (two doubles), every
+// layer's, then every layer's n_embd floats: the mean left-out output a unit of weight.
+struct TailFile {
+    char magic[8] = {'X', 'S', 'T', 'A', 'I', 'L', '0', '1'};
+    int32_t n_layers = 0, n_embd = 0, kmin = 0, lo = 0, hi = 0;
+    float tau = 0.0f;
+};
 // STRATA_ROUTE_DUMP=<path>: every verify window's routed experts and weights, after the router and every option that
 // changes them; STRATA_ROUTE_REPLAY=<path> (opt-in, changes the output): a dump's experts and weights in place of the
 // router's, so a quant is scored with the reference's routing and its KL is the rounding alone (tools/quant_quality.py
@@ -490,6 +586,8 @@ Verifier::~Verifier() {
     if (logit_bias_device_) strata::gpu::free(logit_bias_device_);
     if (stop_ids_device_) strata::gpu::free(stop_ids_device_);
     if (rs_dev_) strata::gpu::free(rs_dev_);
+    for (void* p : {(void*) tail_stats_, (void*) tail_comp_, (void*) tail_acc_})
+        if (p != nullptr) strata::gpu::free(p);
     for (float* b : slot_bias_dev_)
         if (b != nullptr) strata::gpu::free(b);
     if (slot_hist_d_) strata::gpu::free(slot_hist_d_);
@@ -811,6 +909,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             rs_dev_ = nullptr;
         }
     }
+    if (!tail_init(err)) return false;
     // The stamps are recorded in the window graph, so they need a clock a kernel reads: without one the profile is off
     // rather than the capture failing.  Level Zero native commands and profiling tags cannot be recorded in a graph.
     if (prof_on_ && !strata::kernels::gpu_stamp_available()) {
@@ -1758,13 +1857,22 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                  (const int32_t*) (m_rpl_w_ + ((size_t) l * (size_t) MT + (size_t) tb) * (size_t) K),
                                  (int64_t) n * K, cs);
         }
+        // XeStrata-890M, XESTRATA_TAIL_SKIP / XESTRATA_TAIL_STATS (TailCfg): the layer's rule and its counters, null when off
+        ResidentTail tail_rule;
+        const bool tail_drops = tail_layer(l) && tail_acc_ == nullptr;
+        tail_rule.kmin = tail_drops ? tail_cfg().kmin : (int) K;
+        tail_rule.tau = tail_cfg().tau;
+        tail_rule.rescale = !tail_drops || tail_cfg().rescale;
+        tail_rule.mark = tail_drops && tail_comp_ != nullptr;
+        tail_rule.stats = tail_stats_ != nullptr ? tail_stats_ + (size_t) l * 4 : nullptr;
+        const ResidentTail* const tail = tail_drops || tail_rule.stats != nullptr ? &tail_rule : nullptr;
         if (top10_in_plan)   // the top-10 and the plan in one launch (plan_fuse above)
             win_.resident_plan_top10(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, grp, tb,
                                      n, (uint32_t) ((l - lb_) * G + grp + 1), cs, expert_keep, expert_ser.first,
-                                     expert_ser.second, q8_in_plan ? mixed_ + tb * N : nullptr);
+                                     expert_ser.second, q8_in_plan ? mixed_ + tb * N : nullptr, tail);
         else if ((device_plan_ || recording_res_) && hits_.d_res != nullptr)   // E-6: every routed expert resident: this group's plan without the host
             win_.resident_plan(hits_.d_res + l * g.n_expert, grp, n, ids_ + tb * K, (uint32_t) ((l - lb_) * G + grp + 1),
-                               cs, expert_keep, w_ + tb * K, expert_ser.first, expert_ser.second);
+                               cs, expert_keep, w_ + tb * K, expert_ser.first, expert_ser.second, tail);
         if (!recording_res_ && !published)   // the resident graph asks the host nothing
             win_.doorbell(tb, n, xm, ids_ + tb * K, w_ + tb * K, cs);
         if ((route_rec_ || rt_dump_) && !batch_rec_ && !count_before)   // add_routing's ids: every layer's, also where the host is not asked
@@ -1862,6 +1970,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         mode.no_parts = no_parts;
         if (prof_on_ && grp == 0) mode.stamp = [&stamp, l, grp](int i) { stamp(l, i, grp); };
         if (!win_.experts(l, ring, grp, G, tb, n, cs, err, mode)) return false;
+        // XeStrata-890M (TailCfg): the layer's bias for the picks the plan left out; in a calibration the picks it
+        // would leave out, measured (every pick of the resident graph has its hit row)
+        const float* const tail_comp = tail_comp_ != nullptr && tail_layer(l) && (device_plan_ || recording_res_)
+                                           ? tail_comp_ + (size_t) l * (size_t) N : nullptr;
+        if (tail_acc_ != nullptr && tail_layer(l) && recording_res_) {
+            try {
+                native_moe_tail_calib(win_.hit_out(tb), w_ + tb * K, N, K, n, tail_cfg().kmin, tail_cfg().tau,
+                                      tail_acc_ + (size_t) l * 2 * (size_t) (N + 2), cs);
+            } catch (const std::exception& e) { err = "verify tail calibration: " + std::string(e.what()); return false; }
+        }
         if (sh_side_[grp]) {   // the shared expert's rows (STRATA_SH_BRANCH) before the combine reads them
             sh_side_[grp] = false;
             if (!join(0)) { err = std::string("verify shared branch: ") + strata::gpu::last_error(); return false; }
@@ -1869,7 +1987,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         if (dec_batch && n > 1) {   // one launch for the window's rows
             try {
                 win_.combine(grp, tb, n, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, gate_later_[grp] ? sh_g_ + tb : nullptr,
-                             cs, no_parts);
+                             cs, no_parts, tail_comp, tail_cfg().slot);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else {
             win_.add_hits(grp, tb, n, cs);
@@ -1877,6 +1995,11 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 MoEBuffers mb = ss.moe;
                 mb.weights = w_ + t * K; mb.shared = shared_ + t * N;
                 if (!moe_combine_parts(g, l, K, mb, win_.parts(t), bo_ + t * N, cs, err)) return false;
+            }
+            if (tail_comp != nullptr) {
+                try {
+                    native_moe_tail_comp(bo_ + tb * N, w_ + tb * K, tail_comp, tail_cfg().slot, N, K, n, cs);
+                } catch (const std::exception& e) { err = "verify tail comp: " + std::string(e.what()); return false; }
             }
         }
         stamp(l, 24, grp);
@@ -2106,6 +2229,125 @@ std::string Verifier::route_stats_report() {
     }
     strata::gpu::memset(rs_dev_, 0, h.size() * 8);
     std::memset(rs_win_, 0, sizeof rs_win_);
+    return out;
+}
+
+bool Verifier::tail_init(std::string& err) {
+    const TailCfg& c = tail_cfg();
+    const size_t L = (size_t) g_->n_layers, N = (size_t) g_->n_embd;
+    const auto zeroed = [](void** p, size_t bytes) {
+        return strata::gpu::alloc_device(p, bytes) && strata::gpu::memset(*p, 0, bytes);
+    };
+    if (c.stats && !zeroed((void**) &tail_stats_, L * 4 * sizeof(unsigned long long))) {
+        err = "verify: cannot allocate XESTRATA_TAIL_STATS' counters";
+        return false;
+    }
+    if (!c.calib.empty() && !zeroed((void**) &tail_acc_, L * 2 * (N + 2) * sizeof(float))) {
+        err = "verify: cannot allocate XESTRATA_TAIL_CALIB's sums";
+        return false;
+    }
+    if (c.comp.empty()) return true;
+    TailFile h, want;
+    std::vector<double> sums(L * 2);
+    std::vector<float> bias(L * N);
+    bool ok = false;
+    if (std::FILE* f = std::fopen(c.comp.c_str(), "rb")) {
+        ok = std::fread(&h, sizeof h, 1, f) == 1 && std::memcmp(h.magic, want.magic, sizeof h.magic) == 0 &&
+             h.n_layers == (int32_t) L && h.n_embd == (int32_t) N;
+        // each read only after the one before left the stream clean (a short read would leave it at EOF)
+        ok = ok && std::fread(sums.data(), sizeof(double), sums.size(), f) == sums.size();
+        ok = ok && std::feof(f) == 0 && std::ferror(f) == 0 &&
+             std::fread(bias.data(), sizeof(float), bias.size(), f) == bias.size();
+        std::fclose(f);
+    }
+    if (!ok) {
+        err = "verify: XESTRATA_TAIL_COMP=" + c.comp + " is not a table of this model (XESTRATA_TAIL_CALIB writes one)";
+        return false;
+    }
+    if (h.kmin != c.kmin || h.tau != c.tau)
+        std::fprintf(stderr, "xestrata verify: XESTRATA_TAIL_COMP was calibrated with kmin %d, tau %.3g\n", h.kmin,
+                     (double) h.tau);
+    int unmeasured = 0;
+    for (int64_t l = std::max<int64_t>(0, c.lo); l <= std::min((int64_t) L - 1, (int64_t) c.hi); ++l)
+        unmeasured += sums[(size_t) l * 2] > 0.0 ? 0 : 1;
+    if (unmeasured > 0)
+        std::fprintf(stderr, "xestrata verify: XESTRATA_TAIL_COMP has no measured pick in %d of the rule's layers\n",
+                     unmeasured);
+    if (c.slot)   // upstream's form: the mean weighted output of a left-out pick
+        for (size_t l = 0; l < L; ++l) {
+            const float per = sums[l * 2] > 0.0 ? (float) (sums[l * 2 + 1] / sums[l * 2]) : 0.0f;
+            for (size_t i = 0; i < N; ++i) bias[l * N + i] *= per;
+        }
+    if (!strata::gpu::alloc_device((void**) &tail_comp_, bias.size() * sizeof(float)) ||
+        !strata::gpu::copy(tail_comp_, bias.data(), bias.size() * sizeof(float))) {
+        err = "verify: cannot upload XESTRATA_TAIL_COMP's table";
+        return false;
+    }
+    return true;
+}
+
+void Verifier::tail_reset() {
+    if (g_ == nullptr || (tail_stats_ == nullptr && tail_acc_ == nullptr)) return;
+    const OnDevice on_device(device_);
+    const size_t L = (size_t) g_->n_layers, N = (size_t) g_->n_embd;
+    if (tail_stats_ != nullptr) strata::gpu::memset(tail_stats_, 0, L * 4 * sizeof(unsigned long long));
+    if (tail_acc_ != nullptr) strata::gpu::memset(tail_acc_, 0, L * 2 * (N + 2) * sizeof(float));
+}
+
+std::string Verifier::tail_report() {
+    if (g_ == nullptr || (tail_stats_ == nullptr && tail_acc_ == nullptr)) return std::string();
+    const OnDevice on_device(device_);
+    const size_t L = (size_t) g_->n_layers, N = (size_t) g_->n_embd;
+    std::string out;
+    char b[256];
+    if (tail_stats_ != nullptr) {
+        std::vector<unsigned long long> h(L * 4);
+        strata::gpu::copy(h.data(), tail_stats_, h.size() * sizeof(unsigned long long));
+        strata::gpu::memset(tail_stats_, 0, h.size() * sizeof(unsigned long long));
+        unsigned long long s[4] = {};
+        for (size_t i = 0; i < h.size(); ++i) s[i % 4] += h[i];
+        if (s[0] > 0) {
+            std::snprintf(b, sizeof b, "tail stats: %llu picks, %llu left out (%.2f%%); expert reads %llu of %llu distinct "
+                                       "(%.2f%% fewer); left out by layer (%%):",
+                          s[0], s[1], 100.0 * (double) s[1] / (double) s[0], s[3], s[2],
+                          s[2] > 0 ? 100.0 * (double) (s[2] - s[3]) / (double) s[2] : 0.0);
+            out += b;
+            for (size_t l = 0; l < L; ++l) {
+                std::snprintf(b, sizeof b, " %.1f", h[l * 4] > 0 ? 100.0 * (double) h[l * 4 + 1] / (double) h[l * 4] : 0.0);
+                out += b;
+            }
+        }
+    }
+    if (tail_acc_ != nullptr) {
+        const size_t W = N + 2;
+        std::vector<float> acc(L * 2 * W);
+        strata::gpu::copy(acc.data(), tail_acc_, acc.size() * sizeof(float));
+        const auto sum = [&](size_t l, size_t i) { return (double) acc[l * 2 * W + i] + (double) acc[(l * 2 + 1) * W + i]; };
+        TailFile f;
+        f.n_layers = (int32_t) L; f.n_embd = (int32_t) N; f.kmin = tail_cfg().kmin; f.tau = tail_cfg().tau;
+        f.lo = (int32_t) std::min<int64_t>(tail_cfg().lo, (int64_t) L - 1);
+        f.hi = (int32_t) std::min<int64_t>(tail_cfg().hi, (int64_t) L - 1);
+        std::vector<double> sums(L * 2);
+        std::vector<float> bias(L * N, 0.0f);
+        double picks = 0.0;
+        for (size_t l = 0; l < L; ++l) {
+            const double weight = sum(l, N);
+            sums[l * 2] = sum(l, N + 1);
+            sums[l * 2 + 1] = weight;
+            picks += sums[l * 2];
+            if (weight > 0.0)
+                for (size_t i = 0; i < N; ++i) bias[l * N + i] = (float) (sum(l, i) / weight);
+        }
+        std::FILE* o = std::fopen(tail_cfg().calib.c_str(), "wb");
+        bool ok = o != nullptr && std::fwrite(&f, sizeof f, 1, o) == 1 &&
+                  std::fwrite(sums.data(), sizeof(double), sums.size(), o) == sums.size() &&
+                  std::fwrite(bias.data(), sizeof(float), bias.size(), o) == bias.size();
+        if (o != nullptr) ok = std::fclose(o) == 0 && ok;
+        std::snprintf(b, sizeof b, "%stail calibration: %.0f picks so far, %s ", out.empty() ? "" : "\n", picks,
+                      ok ? "written to" : "could not write");
+        out += b;
+        out += tail_cfg().calib;
+    }
     return out;
 }
 

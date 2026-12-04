@@ -1328,30 +1328,46 @@ struct ResidentPlan {
     float ser_t;
 };
 
+// XeStrata-890M: the same with a tail skip or its counters (ResidentTail); the plan without one keeps its own kernels
+struct ResidentPlanTail {
+    ResidentPlan plan = {};
+    ResidentTail tail;
+};
+
 // One work-item per entry (at most kVerifyMaxT * 10 of them; one work-item alone grouped them in ~70 us a layer,
 // upstream 882764d).  The plan is the host loop's exactly: groups in order of first occurrence, entries in a group
 // in index order.  Entry i: L = its expert's first index; its group = the first occurrences before L; the group
 // starts at the number of entries whose leader is before L; its place in it = the earlier entries with leader L.
-template <int WG>
-inline void resident_plan_group(const sycl::nd_item<1>& it, const ResidentPlan& a,
+template <int WG, class Plan>
+inline void resident_plan_group(const sycl::nd_item<1>& it, const Plan& a,
                                 const sycl::local_accessor<int32_t, 1>& s_ids,
                                 const sycl::local_accessor<int32_t, 1>& s_excl) {
-    const int32_t* const ids = a.ids;
-    const int n = a.n, k = a.k, n_expert = a.n_expert, keep = a.keep, ser_kmin = a.ser_kmin;
-    const int32_t* const res = a.res;
-    const uint8_t* const cache_base = a.cache_base;
-    const unsigned long long* const slot_off = a.slot_off;
-    const long long blob = a.blob, capx = a.capx;
-    int32_t* const pl = a.pl;
-    uint32_t* const skip = a.skip;
-    const uint32_t ring = a.ring;
-    float* const w = a.w;
-    const bool ser = a.ser_on;
-    const float ser_t = a.ser_t;
+    constexpr bool kTail = std::is_same_v<Plan, ResidentPlanTail>;
+    const ResidentPlan* pa = nullptr;
+    if constexpr (kTail) pa = &a.plan; else pa = &a;
+    const int32_t* const ids = pa->ids;
+    const int n = pa->n, k = pa->k, n_expert = pa->n_expert, keep = pa->keep, ser_kmin = pa->ser_kmin;
+    const int32_t* const res = pa->res;
+    const uint8_t* const cache_base = pa->cache_base;
+    const unsigned long long* const slot_off = pa->slot_off;
+    const long long blob = pa->blob, capx = pa->capx;
+    int32_t* const pl = pa->pl;
+    uint32_t* const skip = pa->skip;
+    const uint32_t ring = pa->ring;
+    float* const w = pa->w;
+    const bool ser = pa->ser_on;
+    const float ser_t = pa->ser_t;
     const auto grp = it.get_group();
     const int t = (int) it.get_local_id(0);
     bool use = t < n && t % k < keep;
     if (ser && use && t % k >= ser_kmin) use = w[t] >= ser_t * w[t - t % k];   // read before any rescale
+    bool trim = keep < k || ser, rescale = true, mark = false;
+    if constexpr (kTail) {   // (a NaN weight is kept)
+        if (use && t % k >= a.tail.kmin) use = !(w[t] <= a.tail.tau);
+        trim = trim || a.tail.kmin < k;
+        rescale = a.tail.rescale;
+        mark = a.tail.mark;
+    }
     bool bad = false;
     if (t < n) {
         const int32_t ex = ids[t];
@@ -1362,13 +1378,13 @@ inline void resident_plan_group(const sycl::nd_item<1>& it, const ResidentPlan& 
         if (t == 0) *skip = 0;
         return;
     }
-    if ((keep < k || ser) && w != nullptr) {
+    if (trim && w != nullptr) {
         sycl::group_barrier(grp);   // every entry's `use` (s_ids) is written, and no weight is read any more
         if (t < n && t % k == 0) {   // one work-item a token: its weights
             float all = 0.0f, kept = 0.0f;
             for (int j = 0; j < k; ++j) { all += w[t + j]; if (s_ids[t + j] >= 0) kept += w[t + j]; }
-            const float scale = kept > 0.0f ? all / kept : 1.0f;
-            for (int j = 0; j < k; ++j) w[t + j] = s_ids[t + j] >= 0 ? w[t + j] * scale : 0.0f;
+            const float scale = rescale && kept > 0.0f ? all / kept : 1.0f;
+            for (int j = 0; j < k; ++j) w[t + j] = s_ids[t + j] >= 0 ? w[t + j] * scale : mark ? -w[t + j] : 0.0f;
         }
     }
     // an entry's leader L (its expert's first index) and, for a leader, its entry count; then one scan of
@@ -1411,10 +1427,27 @@ inline void resident_plan_group(const sycl::nd_item<1>& it, const ResidentPlan& 
         }
     }
     sycl::group_barrier(grp);
+    int routed = 0;   // the distinct experts the router picked, left-out ones included (ResidentTail::stats)
+    if constexpr (kTail) {
+        if (a.tail.stats != nullptr) {
+            int first = t < n ? 1 : 0;
+            for (int j = 0; j < t && j < n; ++j)
+                if (t < n && ids[j] == ids[t]) first = 0;
+            routed = sycl::reduce_over_group(grp, first, sycl::plus<int>());
+        }
+    }
     if (t != 0) return;
     const int total = s_excl[WG];
     const int n_used = (int) (total >> 16);
     const int groups = total & 0xffff;
+    if constexpr (kTail) {
+        if (a.tail.stats != nullptr) {
+            a.tail.stats[0] += (unsigned long long) n;
+            a.tail.stats[1] += (unsigned long long) (n - n_used);
+            a.tail.stats[2] += (unsigned long long) routed;
+            a.tail.stats[3] += (unsigned long long) groups;
+        }
+    }
     start[groups] = n_used;
     start2[0] = n_used;
     counts[0] = groups;
@@ -1445,9 +1478,9 @@ ResidentPlan resident_plan_args(const int32_t* ids, int n, int k, const int32_t*
 // them as resident_plan does.  WG: whole sub-groups for the tokens (128 work-items for up to 4, 256 for up to 8).
 // With q_n8 > 0 the launch has more work-groups, which write the experts' q8_1 image of q_x (q_n8 * 8 values, rows of
 // whole 256s) to q_y: quantize_q8_1_rows' work-items (q8_1_rows_item.hpp), that launch's bytes.
-template <int WG, int NPL>
+template <int WG, int NPL, class Plan>
 sycl::event launch_resident_plan_top10(sycl::queue& q, const float* logits, int32_t* ids, float* w, int n_tok,
-                                       const ResidentPlan& a, const float* q_x, long long q_n8, uint8_t* q_y) {
+                                       const Plan& a, const float* q_x, long long q_n8, uint8_t* q_y) {
     const size_t q_groups = q_n8 > 0 ? (size_t) ((q_n8 + WG - 1) / WG) : 0;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int32_t, 1> s_ids(sycl::range<1>(WG), h);
@@ -1476,12 +1509,13 @@ sycl::event launch_resident_plan_top10(sycl::queue& q, const float* logits, int3
 
 void resident_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert, const uint8_t* cache_base,
                    const unsigned long long* slot_off, long long blob, int32_t* pl, long long capx, uint32_t* skip,
-                   uint32_t ring, void* stream, int keep, float* w, int ser_kmin, float ser_t) {
+                   uint32_t ring, void* stream, int keep, float* w, int ser_kmin, float ser_t,
+                   const ResidentTail* tail) {
     constexpr int kNarrow = 128;   // a narrow window's 8 rows of 10 experts; a wider window's take 256 (upstream 9d3c8c366)
     if (n > 2 * kNarrow) throw std::invalid_argument("resident_plan: more entries than a work-group");
-    const ResidentPlan a = resident_plan_args(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring,
-                                              keep, w, ser_kmin, ser_t);
-    const auto launch = [&](auto wg) {
+    const ResidentPlan plan = resident_plan_args(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip,
+                                                 ring, keep, w, ser_kmin, ser_t);
+    const auto launch = [&](auto wg, const auto& a) {
         constexpr int WG = decltype(wg)::value;
         return Q(stream).submit([&](sycl::handler& h) {
             sycl::local_accessor<int32_t, 1> s_ids(sycl::range<1>(WG), h);
@@ -1490,8 +1524,11 @@ void resident_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_e
                            [=](sycl::nd_item<1> it) { resident_plan_group<WG>(it, a, s_ids, s_excl); });
         });
     };
-    const auto e = n <= kNarrow ? launch(std::integral_constant<int, kNarrow>{})
-                                : launch(std::integral_constant<int, 2 * kNarrow>{});
+    const auto sized = [&](const auto& a) {
+        return n <= kNarrow ? launch(std::integral_constant<int, kNarrow>{}, a)
+                            : launch(std::integral_constant<int, 2 * kNarrow>{}, a);
+    };
+    const auto e = tail != nullptr && w != nullptr ? sized(ResidentPlanTail{plan, *tail}) : sized(plan);
     done(stream, e, "resident_plan");
 }
 
@@ -1502,21 +1539,25 @@ bool resident_plan_top10_takes(int n_tok, int n_expert, int k) {
 void resident_plan_top10(const float* logits, int32_t* ids, float* w, int n_tok, const int32_t* res, int n_expert,
                          const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* pl,
                          long long capx, uint32_t* skip, uint32_t ring, void* stream, int keep, int ser_kmin,
-                         float ser_t, const float* q_x, int64_t q_rows, int64_t q_cols, void* q_y) {
+                         float ser_t, const float* q_x, int64_t q_rows, int64_t q_cols, void* q_y,
+                         const ResidentTail* tail) {
     if (!resident_plan_top10_takes(n_tok, n_expert, 10) || logits == nullptr || ids == nullptr || w == nullptr)
         throw std::invalid_argument("resident_plan_top10: 1..8 tokens, 256 or 512 experts, top 10");
     const long long q_n8 = q_x != nullptr ? (long long) q_rows * q_cols / 8 : 0;
     if (q_n8 > 0 && (q_cols % 256 != 0 || q_y == nullptr))
         throw std::invalid_argument("resident_plan_top10: the q8_1 image takes rows of whole 256s");
     uint8_t* const qy = static_cast<uint8_t*>(q_y);
-    const ResidentPlan a = resident_plan_args(ids, n_tok * 10, 10, res, n_expert, cache_base, slot_off, blob, pl, capx,
-                                              skip, ring, keep, w, ser_kmin, ser_t);
+    const ResidentPlan plan = resident_plan_args(ids, n_tok * 10, 10, res, n_expert, cache_base, slot_off, blob, pl,
+                                                 capx, skip, ring, keep, w, ser_kmin, ser_t);
     auto& q = Q(stream);
-    const auto e = n_expert == 512
-        ? (n_tok <= 4 ? launch_resident_plan_top10<128, 16>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy)
-                      : launch_resident_plan_top10<256, 16>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy))
-        : (n_tok <= 4 ? launch_resident_plan_top10<128, 8>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy)
-                      : launch_resident_plan_top10<256, 8>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy));
+    const auto sized = [&](const auto& a) {
+        return n_expert == 512
+            ? (n_tok <= 4 ? launch_resident_plan_top10<128, 16>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy)
+                          : launch_resident_plan_top10<256, 16>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy))
+            : (n_tok <= 4 ? launch_resident_plan_top10<128, 8>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy)
+                          : launch_resident_plan_top10<256, 8>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy));
+    };
+    const auto e = tail != nullptr ? sized(ResidentPlanTail{plan, *tail}) : sized(plan);
     done(stream, e, "resident_plan_top10");
 }
 

@@ -541,6 +541,12 @@ public:
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
+    /// XeStrata-890M, XESTRATA_TAIL_STATS / XESTRATA_TAIL_CALIB: the picks the expert trims (XESTRATA_TAIL_SKIP,
+    /// STRATA_EXPERT_SER, STRATA_EXPERT_KEEP) left out since the last call, one line, and the calibration's table
+    /// written again from everything read so far.  Empty when both are off.  Resets the counters, not the calibration.
+    std::string tail_report();
+    /// Forgets what tail_report would say and the calibration's sums (the start's warm-up windows).
+    void tail_reset();
 
 private:
     bool capture(int T, std::string& err);
@@ -668,6 +674,10 @@ private:
     int64_t prof_windows_ = 0;
     double prof_t_sum_[strata::kernels::kWindowMaxT + 1][2][kProfPer] = {};   // the same per window size T, for
     int64_t prof_t_win_[strata::kernels::kWindowMaxT + 1] = {};               // profile_by_t_report
+    bool tail_init(std::string& err);         // XESTRATA_TAIL_*: the buffers below, outside graph capture
+    unsigned long long* tail_stats_ = nullptr;   // XESTRATA_TAIL_STATS: [n_layers][4] (ResidentTail::stats), device
+    float* tail_comp_ = nullptr;              // XESTRATA_TAIL_COMP: [n_layers][n_embd], device
+    float* tail_acc_ = nullptr;               // XESTRATA_TAIL_CALIB: [n_layers][2][n_embd + 2] (native_moe_tail_calib), device
     bool rs_on_ = false;                      // STRATA_ROUTE_STATS (upstream d276adf2)
     unsigned long long* rs_dev_ = nullptr;    // [9 T][n_layers][8 rows]: experts of row r that no earlier row of the window routed to
     int64_t rs_win_[9] = {};

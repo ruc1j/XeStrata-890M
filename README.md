@@ -175,6 +175,13 @@ Qwen3.8-Flash-Next alone.
     `--spec 4`: 6,0.2 gave decode +1.4% (35.8 → 36.3 tok/s, teacher-forced next token KL 0.056, top-1 92.8%) and
     4,0.4 gave +5.1% (KL 0.218, top-1 83.6%). Compared with `STRATA_EXPERT_KEEP` at the same speed it is better on
     the gentle side (keep 8: +0.8%, KL 0.074) and worse on the strong side (keep 6: +9%, KL 0.18).
+  - `XESTRATA_TAIL_SKIP=kmin,tau[,L0[,L1]]` (opt-in, the answers change): in layers L0..L1 (all by default), leave out
+    each token's experts after its kmin heaviest whose weight is at most tau (the rule of upstream's Inkling-2-Mini
+    `--turbo`; only in the decode windows, not in the MTP layer or the prefill). `XESTRATA_EXPERT_SER` leaves out by the
+    ratio to the maximum, this by the weight itself. The kept weights are not rescaled (`XESTRATA_TAIL_RESCALE=1`
+    scales them to the sum before the skip). On the Radeon 890M, 6,0.08 gave greedy +3.7% and temperature 0.7 +5.2%
+    (33.7% fewer experts read per token, teacher-forced KL 0.113, top-1 88.3%); 6,0.06 has KL 0.052, but fewer MTP
+    drafts were accepted and it was 1.6% slower. `XESTRATA_TAIL_STATS=1` prints the share left out after each request.
   - `STRATA_VERIFY_ECAP=N` (opt-in, the answers change): the experts a speculative window reads are capped to token
     0's full choice plus the N−10 heaviest rows of the drafts (a port of upstream PR #3545). The rows with the cap
     (token 1 and beyond) pick no stop token: logits built without the dropped experts that hit a stop token would

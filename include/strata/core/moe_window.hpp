@@ -37,6 +37,7 @@
 #include <vector>
 
 namespace strata::prefill::mmq { class Context; }
+namespace strata::kernels { struct ResidentTail; }
 
 namespace strata::core {
 
@@ -143,14 +144,15 @@ public:
     /// Token group `grp`'s plan for ring `ring` built on the device from `res_layer` (the MoE layer's slot or -1 per
     /// expert, device) when every routed expert of `ids` (n tokens) is resident (the skip flag then holds the ring).
     /// XeStrata-890M: `keep` (STRATA_EXPERT_KEEP) and `ser_kmin` / `ser_t` (STRATA_EXPERT_SER) trim the plan over the
-    /// routed weights `w`, as strata::kernels::resident_plan does.
+    /// routed weights `w`, as strata::kernels::resident_plan does; `tail` (XESTRATA_TAIL_SKIP) as ResidentTail.
     void resident_plan(const int32_t* res_layer, int grp, int n, const int32_t* ids, uint32_t ring,
-                       strata::gpu::Stream cs, int keep = 0, float* w = nullptr, int ser_kmin = 0, float ser_t = 0.0f);
+                       strata::gpu::Stream cs, int keep = 0, float* w = nullptr, int ser_kmin = 0, float ser_t = 0.0f,
+                       const strata::kernels::ResidentTail* tail = nullptr);
     /// The router's top k of `logits` (n rows of n_expert) into `ids` / `w` and `resident_plan` in one launch
     /// (XeStrata-890M); with `q_x` (n rows of n_embd) also the experts' q8_1 image of it into nat_xq(tb).
     void resident_plan_top10(const float* logits, int32_t* ids, float* w, const int32_t* res_layer, int grp, int tb,
                              int n, uint32_t ring, strata::gpu::Stream cs, int keep, int ser_kmin, float ser_t,
-                             const float* q_x);
+                             const float* q_x, const strata::kernels::ResidentTail* tail = nullptr);
     /// The experts of MoE layer `layer` for ring `ring`, token group `grp` of `groups` (tokens [tb, tb + n)).
     bool experts(int64_t layer, uint32_t ring, int grp, int groups, int tb, int n, strata::gpu::Stream cs,
                  std::string& err, const MoeExpertsMode& mode = {});
@@ -159,9 +161,11 @@ public:
     /// out = the weighted sum of the n rows' experts (the VRAM hits added in the same launch where
     /// native_moe_fuse_hits), plus `shared` (scaled by the sigmoid of `shared_gate` where given), one launch.
     /// `no_parts` (XeStrata-890M, the resident graph with MoeExpertsMode::no_parts): the hit rows alone, parts()
-    /// unread.
+    /// unread.  `tail_comp` / `tail_slot` (XeStrata-890M, XESTRATA_TAIL_COMP): native_moe_tail_comp's share of the
+    /// picks the plan left out, added to each row.
     void combine(int grp, int tb, int n, const float* w, const float* shared, float* out, const float* shared_gate,
-                 strata::gpu::Stream cs, bool no_parts = false);
+                 strata::gpu::Stream cs, bool no_parts = false, const float* tail_comp = nullptr,
+                 bool tail_slot = false);
 
     /// Device (max_t * k, n_embd): the experts' outputs, row t * k + j for token t's j-th routed expert.
     float* parts(int tb = 0) const { return parts_ + (size_t) tb * (size_t) (sh_.k * sh_.n_embd); }

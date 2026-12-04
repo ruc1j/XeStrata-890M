@@ -647,19 +647,20 @@ bool MoeWindow::latent_d_stage(int64_t layer, int tb, int n, const float* x, str
 }
 
 void MoeWindow::resident_plan(const int32_t* res_layer, int grp, int n, const int32_t* ids, uint32_t ring,
-                              strata::gpu::Stream cs, int keep, float* w, int ser_kmin, float ser_t) {
+                              strata::gpu::Stream cs, int keep, float* w, int ser_kmin, float ser_t,
+                              const strata::kernels::ResidentTail* tail) {
     strata::kernels::resident_plan(ids, n * (int) sh_.k, (int) sh_.k, res_layer, (int) sh_.n_expert, tier_.cache_base,
                                    slot_off_d_, (long long) tier_.blob, plan_dev(grp), (long long) sh_.max_t * sh_.k,
-                                   skip_ + grp, ring, cs, keep, w, ser_kmin, ser_t);
+                                   skip_ + grp, ring, cs, keep, w, ser_kmin, ser_t, tail);
 }
 
 void MoeWindow::resident_plan_top10(const float* logits, int32_t* ids, float* w, const int32_t* res_layer, int grp,
                                     int tb, int n, uint32_t ring, strata::gpu::Stream cs, int keep, int ser_kmin,
-                                    float ser_t, const float* q_x) {
+                                    float ser_t, const float* q_x, const strata::kernels::ResidentTail* tail) {
     strata::kernels::resident_plan_top10(logits, ids, w, n, res_layer, (int) sh_.n_expert, tier_.cache_base,
                                          slot_off_d_, (long long) tier_.blob, plan_dev(grp),
                                          (long long) sh_.max_t * sh_.k, skip_ + grp, ring, cs, keep, ser_kmin, ser_t,
-                                         q_x, q_x != nullptr ? n : 0, sh_.n_embd, nat_xq(tb));
+                                         q_x, q_x != nullptr ? n : 0, sh_.n_embd, nat_xq(tb), tail);
 }
 
 bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int tb, int n, strata::gpu::Stream cs,
@@ -903,18 +904,20 @@ void MoeWindow::add_hits(int grp, int tb, int n, strata::gpu::Stream cs) {
 }
 
 void MoeWindow::combine(int grp, int tb, int n, const float* w, const float* shared, float* out,
-                        const float* shared_gate, strata::gpu::Stream cs, bool no_parts) {
+                        const float* shared_gate, strata::gpu::Stream cs, bool no_parts, const float* tail_comp,
+                        bool tail_slot) {
     using namespace strata::kernels;
     const int64_t N = sh_.n_embd, K = sh_.k, capx = (int64_t) sh_.max_t * K;
     const int32_t* pl = plan_dev(grp);
     const int32_t* p_dst = pl + 4 + capx + 1;
     if (native_moe_fuse_hits()) {   // the hit rows added inside the combine (the same bits, a launch fewer)
         native_moe_combine_multi_hits(no_parts ? nullptr : parts(tb), hit_out(tb), p_dst, pl + 1, w, shared, out, N, K,
-                                      n, cs, shared_gate);
+                                      n, cs, shared_gate, tail_comp, tail_slot);
         return;
     }
     moe_hit_add(parts(tb), hit_out(tb), p_dst, pl + 1, (int64_t) n * K, N, cs);
     native_moe_combine_multi(parts(tb), w, shared, out, N, K, n, cs, shared_gate);
+    if (tail_comp != nullptr) native_moe_tail_comp(out, w, tail_comp, tail_slot, N, K, n, cs);
 }
 
 // ---------------------------------------------------------------- the host

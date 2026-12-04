@@ -147,15 +147,28 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream);
 bool gpu_stamp_available();
 
 // ---- perf-review E-6: a layer whose routed experts are all in VRAM needs nothing from the host
+/// XeStrata-890M: a layer's tail skip (XESTRATA_TAIL_SKIP, opt-in, changes the output; the rule of upstream 6f3b0b375's
+/// Inkling tail skip): a token's pick of rank `kmin` or later (0 the heaviest) whose weight, its share of the token's
+/// routed sum, is at most `tau` is left out of the plan.  `rescale`: the kept weights are scaled to the token's old
+/// sum, else they stay.  `mark`: a left-out pick's weight is stored negated and not as 0, for the combine's
+/// `tail_comp`; its row is zero, so its own product adds nothing.  `stats` (device, or null): the launch adds the
+/// entries, the left-out entries, the distinct experts routed and the distinct experts planned to stats[0..3].
+struct ResidentTail {
+    int kmin = 0;
+    float tau = 0.0f;
+    bool rescale = true;
+    bool mark = false;
+    unsigned long long* stats = nullptr;
+};
 /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's
 /// layout (counts | start | dst | tok | pad | ptr | ptr2 | start2, `capx` entries) and order (distinct experts in
 /// routing order, their entries ascending), no PCIe groups.  *skip = ring when it did, else 0.
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, int keep = 0, float* w = nullptr,
-                   int ser_kmin = 0, float ser_t = 0.0f);
+                   int ser_kmin = 0, float ser_t = 0.0f, const ResidentTail* tail = nullptr);
 /// native_router_top10_multi(logits, ids, w, n_tok) and resident_plan(ids, n_tok * 10, 10, ..., keep, w, ser_kmin,
-/// ser_t) in one launch: the same ids, weights, plan and *skip (XeStrata-890M: a launch a layer less in the window
+/// ser_t, tail) in one launch: the same ids, weights, plan and *skip (XeStrata-890M: a launch a layer less in the window
 /// graph).  resident_plan_top10_takes: 1..8 tokens, the native router's shapes (256 or 512 experts, top 10).
 /// With q_x: quantize_q8_1_rows(q_x, q_rows, q_cols, q_y) as more work-groups of the same launch (q_cols a multiple of
 /// 256): the experts' q8_1 image of the layer's input, that launch's bytes.
@@ -164,7 +177,7 @@ void resident_plan_top10(const float* logits, int32_t* ids, float* w, int n_tok,
                          int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                          int32_t* plan, long long capx, uint32_t* skip, uint32_t ring, void* stream, int keep = 0,
                          int ser_kmin = 0, float ser_t = 0.0f, const float* q_x = nullptr, int64_t q_rows = 0,
-                         int64_t q_cols = 0, void* q_y = nullptr);
+                         int64_t q_cols = 0, void* q_y = nullptr, const ResidentTail* tail = nullptr);
 /// STRATA_VERIFY_ECAP=N (upstream PR 3545, opt-in, changes the output): the verify window's expert set capped in
 /// place - token 0 keeps all k picks, the speculative tail (tokens 1..n-1) keeps the top (cap - k) entries by
 /// routing weight; a dropped entry is redirected round-robin onto a kept expert with weight 0 (no extra expert read,
