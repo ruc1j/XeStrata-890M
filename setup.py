@@ -11653,6 +11653,33 @@ def plain_kv_takes(family: str) -> tuple:
     return base if native else ("i6r", "i4r") + base
 
 
+def plain_reader_ready(a, mm: dict, mmproj: Path) -> bool:
+    """The picture reader of a plain GGUF family is at `mmproj`, downloaded if need be and checked against its pinned
+    SHA-256.  False when it could not be fetched or checked: that never stops the model's install, which then goes on
+    with pictures off (upstream fffc7ec47; it used to end setup through fail())."""
+    try:
+        # the same file beside another size or the other family (Qwen3.5-9B's two share one): linked, not fetched
+        # (only a copy whose finish mark holds the pinned SHA-256: GLM-5.3-Flash's is named mmproj-BF16.gguf too)
+        other = [p for p in Path(a.models_dir).glob("*/" + mmproj.name)
+                 if p != mmproj and f"sha256 {mm['sha256']}" in (mark_text(p) or "")]
+        if other and not mmproj.exists() and not a.gguf_dir:
+            try:
+                os.link(other[0], mmproj)
+                mark(mmproj, f"sha256 {mm['sha256']}")
+                ok(f"{mmproj.name} shared with {other[0].parent.name} (identical file)")
+            except OSError:
+                pass
+        if not (mmproj.exists() and (done(mmproj) or a.gguf_dir)):
+            download(hf(mm["repo"]) + mm["path"], mmproj, "vision encoder")
+        verify_sha256(mmproj, mm["size"], mm["sha256"], own=bool(a.gguf_dir))
+    except SystemExit:
+        warn(f"the picture reader ({mmproj.name}) could not be fetched or checked: pictures are off (run this again "
+             f"when it can, or put the file in {mmproj.parent})")
+        return False
+    ok(f"vision encoder: {mmproj}")
+    return True
+
+
 def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, found: list, gpu_chosen: bool,
                 ram: float, roots: list, elsewhere: list, port: int, adopted: Path | None) -> int:
     """Steps 2-7 for a model of PLAIN_FAMILIES: its size and context, the engine, the GGUF file (size and SHA-256 at
@@ -11909,21 +11936,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     more = f" and {len(parts) - 1} more beside it" if len(parts) > 1 and not joined_path else ""
     ok(f"model file present: {gguf}{more}")
     if mm is not None and mmproj is not None:
-        # the same file beside another size or the other family (Qwen3.5-9B's two share one): linked, not fetched
-        # (only a copy whose finish mark holds the pinned SHA-256: GLM-5.3-Flash's is named mmproj-BF16.gguf too)
-        other = [p for p in Path(a.models_dir).glob("*/" + mmproj.name)
-                 if p != mmproj and f"sha256 {mm['sha256']}" in (mark_text(p) or "")]
-        if other and not mmproj.exists() and not a.gguf_dir:
-            try:
-                os.link(other[0], mmproj)
-                mark(mmproj, f"sha256 {mm['sha256']}")
-                ok(f"{mmproj.name} shared with {other[0].parent.name} (identical file)")
-            except OSError:
-                pass
-        if not (mmproj.exists() and (done(mmproj) or a.gguf_dir)):
-            download(hf(mm["repo"]) + mm["path"], mmproj, "vision encoder")
-        verify_sha256(mmproj, mm["size"], mm["sha256"], own=bool(a.gguf_dir))
-        ok(f"vision encoder: {mmproj}")
+        if not plain_reader_ready(a, mm, mmproj):       # pictures are optional: the model installs without them
+            vision, mm, mmproj = "none", None, None
     elif mmproj is not None and fam.get("embedded_vision"):
         ok(f"vision encoder: {mmproj}")
 
