@@ -2259,6 +2259,17 @@ class StrataEngine:
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False or sampling.get(KEEP_CKPT_KEY) is True:
             keys += " ckpt=0"
+        # The Looped adapter's choices for this request (upstream 0703867d1; absent = the engine's own start-up
+        # values).  An engine without them ignores the keys.
+        lp = sampling.get("loop_passes")
+        if isinstance(lp, int) and not isinstance(lp, bool) and lp >= 1:
+            keys += f" loop_passes={lp}"
+        lco = sampling.get("loop_cd_omega")
+        if isinstance(lco, (int, float)) and not isinstance(lco, bool) and math.isfinite(float(lco)):
+            keys += f" loop_cd_omega={float(lco)!r}"
+        lct = sampling.get("loop_cd_thinking")
+        if isinstance(lct, bool):
+            keys += f" loop_cd_thinking={1 if lct else 0}"
         # #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them, not by its embeddings
         ik = sampling.get("strata_img_keys")
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
@@ -5239,6 +5250,47 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     return ["--tail-role-token", str(role[0])]
 
 
+def loop_think_id_args(cfg: dict, exe: str | None, tok) -> list[str]:
+    """The engine arguments that tell the Looped adapter where a reply's thinking is (upstream 0703867d1), for
+    --loop-cd-thinking and a request's "loop_cd_thinking".  When the config loads the adapter (--loop-ckpt) or has
+    "loop_cd_thinking": true, and names no --loop-cd-think-ids itself, the ids of <think> and </think> are read from
+    the tokenizer and passed, for an engine that knows the option.  "loop_cd_thinking": true also passes
+    --loop-cd-thinking.  ValueError for a "loop_cd_thinking" that is not true or false."""
+    raw_args = [str(x) for x in (cfg.get("args") or [])]
+    cd_think = cfg.get("loop_cd_thinking")
+    if cd_think is not None and not isinstance(cd_think, bool):
+        raise ValueError(f'"loop_cd_thinking" must be true or false, not {cd_think!r}')
+    if ("--loop-ckpt" not in raw_args and "--loop-adapter" not in raw_args
+            and "--loop-cd-thinking" not in raw_args and cd_think is not True):
+        return []
+    known_ids = known_flag = False
+    if exe:
+        try:
+            with open(exe, "rb") as f:
+                blob = f.read()
+            known_ids = b"--loop-cd-think-ids" in blob
+            known_flag = b"--loop-cd-thinking" in blob
+        except OSError:
+            pass
+    out: list[str] = []
+    if cd_think is True and "--loop-cd-thinking" not in raw_args:
+        if known_flag:
+            out.append("--loop-cd-thinking")
+        else:
+            print("[xestrata] loop_cd_thinking: this engine does not know --loop-cd-thinking (build it again); the "
+                  "config key is ignored", flush=True)
+    if "--loop-cd-think-ids" not in raw_args and known_ids and tok is not None:
+        try:
+            ts = tok.encode("<think>", parse_special=True)
+            te = tok.encode("</think>", parse_special=True)
+        except Exception:  # noqa: BLE001 - a tokenizer without the tags: the engine's own defaults stay
+            ts, te = (), ()
+        if (len(ts) == 1 and len(te) == 1 and isinstance(ts[0], int) and isinstance(te[0], int)
+                and ts[0] >= 0 and te[0] >= 0 and ts[0] != te[0]):
+            out.extend(["--loop-cd-think-ids", str(ts[0]), str(te[0])])
+    return out
+
+
 def engine_silence_s(cfg: dict) -> float:
     """#481: the config's "engine_silence_s" - seconds an engine may print nothing during a request before the server
     ends it (default ENGINE_SILENCE_S; 0 = wait forever).  ValueError for anything but a number >= 0."""
@@ -6048,6 +6100,9 @@ class Service:
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
         # turn before the answer instead of the top of the prompt, so switching it keeps the cached conversation
         self.effort_end = False
+        # (opt-in: --loop-direct-t1 / "loop_direct_t1": true) with a Looped adapter loaded, a request that does not
+        # think runs the stock single pass (loop_passes=1) unless it names loop_passes itself (upstream 0703867d1)
+        self.loop_direct_t1 = False
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.disk_paths: list[tuple[str, Path]] = []    # the folders the disk watcher reads, from the run config
         self.engine_exe: str | None = None              # the engine's file (About > Licenses: the parts beside it)
@@ -8165,6 +8220,29 @@ class Service:
             if counted and gate is not None:
                 gate.release(getattr(cancel, "_xestrata_key", None))
 
+    def validate_loop_request(self, req) -> None:
+        """A request's "loop_passes" against the engine's own (INFO loop_passes), before anything is sent: 1 (the stock
+        single pass) or the count the adapter was loaded with; without an adapter only 1.  ValueError names the field
+        (upstream 0703867d1)."""
+        if not isinstance(req, dict):
+            return
+        lp = req.get("loop_passes")
+        if lp is None:
+            return
+        info = getattr(self.engine, "info", None) or {}
+        try:
+            loaded = int(info.get("loop_passes") or 0)
+        except (TypeError, ValueError):
+            loaded = 0
+        if loaded >= 2:
+            if lp not in (1, loaded):
+                raise ValueError(f"loop_passes: expected 1 (the stock single pass) or {loaded} (the passes the Looped "
+                                 f"adapter was loaded with), got {lp}")
+        elif not isinstance(self.engine, MockEngine) or "loop_passes" in info:
+            if lp != 1:
+                raise ValueError(f"loop_passes: the engine was started without a Looped adapter (only 1 is valid, "
+                                 f"got {lp})")
+
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
              declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -8173,9 +8251,17 @@ class Service:
             model_card_sampling(self.model_arch, thinking,
                                 greedy=asks_greedy(sampling, self.shared, self.sampling_defaults))
         defaults = {**card, **self.sampling_defaults, **self.shared}
+        asked_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        if self.loop_direct_t1 and not thinking and not asked_loop_passes:
+            try:
+                loaded_passes = int((getattr(self.engine, "info", None) or {}).get("loop_passes") or 0)
+            except (TypeError, ValueError):
+                loaded_passes = 0
+            if loaded_passes >= 2:
+                sampling = {**(sampling or {}), "loop_passes": 1}
         # parallel_tool_calls: false (OpenAI) / tool_choice.disable_parallel_tool_use (Anthropic): the reply ends with
         # its first call, a whole one (finish "stop", so the call is the reply's tool_calls / tool_use)
         choice = (sampling or {}).get("tool_choice")
@@ -13890,6 +13976,7 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            svc.validate_loop_request(req)                    # ... and a loop_passes the engine does not have
             check_logprobs(req)                               # ... and top_logprobs out of 0..20
             n = 1 if req.get("n") is None else req["n"]
             if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 128:
@@ -14356,6 +14443,7 @@ def make_handler(svc: Service):
                 raise ResponsesError(str(e), "stop") from None
             try:
                 check_request_sampling(req)                   # the request is also the sampling dict (see below)
+                svc.validate_loop_request(req)
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
@@ -14476,6 +14564,7 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            svc.validate_loop_request(req)                    # ... and a loop_passes the engine does not have
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
@@ -15258,6 +15347,18 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[xestrata] config sampling.{key}={value!r}: expected true or false "
                                  "(the default for requests that leave it out, when the engine has the vector)")
             out[key] = value
+        elif key == "loop_passes":                      # the Looped adapter's choices (upstream 0703867d1)
+            if not sampling.number(value, whole=True, lo=1):
+                raise SystemExit(f"[xestrata] config sampling.loop_passes={value!r}: expected an integer >= 1")
+            out[key] = int(value)
+        elif key == "loop_cd_omega":
+            if not sampling.number(value) or not math.isfinite(float(value)):
+                raise SystemExit(f"[xestrata] config sampling.loop_cd_omega={value!r}: expected a finite number")
+            out[key] = float(value)
+        elif key == "loop_cd_thinking":
+            if not isinstance(value, bool):
+                raise SystemExit(f"[xestrata] config sampling.loop_cd_thinking={value!r}: expected true or false")
+            out[key] = value
         else:
             print(f"[xestrata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
@@ -15290,7 +15391,7 @@ def check_request_sampling(req) -> None:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
-                         ("penalty_last_n", True), ("seed", True)):
+                         ("penalty_last_n", True), ("seed", True), ("loop_passes", True), ("loop_cd_omega", False)):
         value = (req or {}).get(key)
         if value is None:
             continue
@@ -15311,6 +15412,11 @@ def check_request_sampling(req) -> None:
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
         if isinstance(value, float) and not math.isfinite(value):   # JSON's Infinity and NaN parse as floats
             raise ValueError(f"{key}: a finite number")
+        if key == "loop_passes" and isinstance(value, int) and value < 1:
+            raise ValueError("loop_passes: an integer >= 1")
+    lct = (req or {}).get("loop_cd_thinking")     # the Looped adapter's <think> gate for this request
+    if lct is not None and not isinstance(lct, bool):
+        raise ValueError("loop_cd_thinking: true or false")
     guard = (req or {}).get("loop_guard")          # the loop guard for this request only (serve/loop_guard.py)
     if guard is not None and not isinstance(guard, bool):
         if isinstance(guard, str) and guard.strip().lower() in ("true", "false", "on", "off", "1", "0"):
@@ -16068,6 +16174,10 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
                          "and run one engine on each, requests spread over them (also \"replicas\" in the config: a "
                          "number, [{\"gpus\": [\"0000:03:00.0\"]}, {\"gpus\": [\"0000:09:00.0\"]}]; \"auto\", the "
                          "default, runs none and the start log says how many this machine could run)")
+    ap.add_argument("--loop-direct-t1", action="store_true",
+                    help="Looped adapter (opt-in): a request that does not think (enable_thinking false) runs the "
+                         "stock single pass (loop_passes=1) unless it names loop_passes itself (also "
+                         "\"loop_direct_t1\": true in the config)")
     ap.add_argument("--split-serve", default=None, metavar="PREFILL,DECODE",
                     help="split serving: one engine on the card PREFILL reads the prompt, a second on the card DECODE "
                          "makes the answer, the session handed over in RAM; the cards by PCI address "
@@ -16274,8 +16384,10 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
             raise SystemExit(f"[xestrata] config {e}")
         try:
             effort_end = effort_end_args(cfg, exe, tok)  # #458
+            loop_think = loop_think_id_args(cfg, exe, tok)
         except ValueError as e:
             raise SystemExit(f"[xestrata] config {e}")
+        extra_args = [*(effort_end or []), *loop_think]
         from serve import replicas as rp
         try:
             groups = rp.gpu_groups(cfg)
@@ -16289,11 +16401,11 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[xestrata] config {e}")
         if groups:
-            engine = start_replicas(cfg, groups, exe, effort_end or [], lazy)
+            engine = start_replicas(cfg, groups, exe, extra_args, lazy)
         elif split_serve:
-            engine = start_split(cfg, split_serve, exe, effort_end or [], lazy)
+            engine = start_split(cfg, split_serve, exe, extra_args, lazy)
         else:
-            eargs = engine_args(cfg, exe) + (effort_end or [])
+            eargs = engine_args(cfg, exe) + extra_args
             kept, said = (None, "") if image_env(cfg, env)[1] else kept_arena(cfg, eargs)
             if said:
                 print(f"[xestrata] {said}", flush=True)
@@ -16556,6 +16668,17 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
     if not svc.loop_guard:
         print("[xestrata] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
     svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
+    direct_t1 = cfg.get("loop_direct_t1")
+    if direct_t1 is not None and not isinstance(direct_t1, bool):
+        raise SystemExit(f"[xestrata] config \"loop_direct_t1\" must be true or false, not {direct_t1!r}")
+    svc.loop_direct_t1 = bool(a.loop_direct_t1 or direct_t1 is True)
+    try:
+        loaded_passes = int((getattr(engine, "info", None) or {}).get("loop_passes") or 0)
+    except (TypeError, ValueError):
+        loaded_passes = 0
+    if svc.loop_direct_t1 and loaded_passes >= 2:
+        print("[xestrata] loop_direct_t1: a request that does not think runs the stock single pass (loop_passes=1) "
+              "unless it names loop_passes", flush=True)
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         try:
             svc.reasoning_budget_tokens = cfg["reasoning_budget_tokens"]

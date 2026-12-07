@@ -278,6 +278,12 @@ public:
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 
+    /// The Looped adapter's choices for the runs that follow (upstream 0703867d1), on this stage and the later
+    /// stages of this process.  `bypass` (a request's loop_passes=1): the stock single pass, none of the adapter's
+    /// steps.  `omega_by_pos`: LoopCD-Hidden's weight of each prompt position (a request's loop_cd_omega, zero outside
+    /// <think> with loop_cd_thinking; a position past its end takes 0); null: the adapter's own weight everywhere.
+    void set_loop_request(bool bypass, const std::shared_ptr<const std::vector<float>>& omega_by_pos);
+
     /// Drain all writers before the expert tier writes over borrowed rows and GEMM scratch.
     bool finish_loan(std::string& err);
     const PrefillStats& stats() const { return stats_; }
@@ -359,6 +365,8 @@ private:
     void lm_release();
     bool lm_drain(std::string& err);
     Prefill* lm_next() const { return next_ != nullptr ? next_->local_next() : nullptr; }
+    bool loop_bypass_ = false;                                 ///< set_loop_request
+    std::shared_ptr<const std::vector<float>> loop_omega_;     ///< set_loop_request (null: the adapter's weight)
     bool lm_mid_ = false;
     std::future<bool> lm_next_run_;   ///< a layer split: the next stage's run of the last super-chunk handed on
     std::string lm_next_err_;

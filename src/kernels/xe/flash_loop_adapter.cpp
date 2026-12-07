@@ -750,6 +750,49 @@ sycl::event cd_hidden_kernel(sycl::queue& q, const float* m_cur, const float* m_
     });
 }
 
+// The same with a weight per token, read from device memory (a captured window graph follows the request's weights).
+// A token's work-groups all read the same weight, so the early return is uniform in each of them.
+sycl::event cd_hidden_per_tok_kernel(sycl::queue& q, const float* m_cur, const float* m_ref, float* out,
+                                     const float* omega_per_tok, int n_embd, int hc, int nt, float eps) {
+    constexpr int kWg = 256;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) nt, (size_t) hc * kWg), sycl::range<2>(1, kWg)),
+                       [=](sycl::nd_item<2> it) FLASH_LOOP_REQD_SG {
+                           const int t = (int) it.get_group(0);
+                           const int c = (int) it.get_group(1);
+                           const int tid = (int) it.get_local_id(1);
+                           const float omega = omega_per_tok[t];
+                           const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+                           const float* cr = m_cur + base;
+                           float* yr = out + base;
+                           if (omega == 0.0f) {   // off for this token: m_cur's bits
+                               if (yr != cr)
+                                   for (int i = tid; i < n_embd; i += kWg) yr[i] = cr[i];
+                               return;
+                           }
+                           const float* rr = m_ref + base;
+                           float sc = 0.0f, sb = 0.0f;
+                           for (int i = tid; i < n_embd; i += kWg) {
+                               const float cv = cr[i];
+                               const float bv = cv + omega * (cv - rr[i]);
+                               sc = sycl::fma(cv, cv, sc);
+                               sb = sycl::fma(bv, bv, sb);
+                           }
+                           const float tot_c = wg_sum16<kWg>(it, sc, sh);
+                           sycl::group_barrier(it.get_group());
+                           const float tot_b = wg_sum16<kWg>(it, sb, sh);
+                           const float scale = sycl::sqrt(tot_c / (float) n_embd + eps) *
+                                               sycl::rsqrt(tot_b / (float) n_embd + eps);
+                           for (int i = tid; i < n_embd; i += kWg) {
+                               const float cv = cr[i];
+                               const float bv = cv + omega * (cv - rr[i]);
+                               yr[i] = bv * scale;
+                           }
+                       });
+    });
+}
+
 void free_all() {
     for (int d = 0; d < kMaxDevices; ++d) {
         if (g_stores[d].device >= 0) {
@@ -792,7 +835,8 @@ void free() {
 }
 
 bool load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers, int64_t n_embd,
-          int64_t hc, std::string& summary, std::string& err) {
+          int64_t hc, std::string& summary, std::string& err, bool cd_thinking, int32_t think_start_id,
+          int32_t think_end_id) {
     std::lock_guard<std::mutex> lock(g_store_mutex);
     free_all();
     if (num_passes < 2) {
@@ -808,6 +852,9 @@ bool load(const std::string& safetensors_path, int num_passes, float cd_omega, i
     cfg.mode = "gated_workspace";
     cfg.num_passes = num_passes;
     cfg.cd_omega = cd_omega;
+    cfg.cd_thinking = cd_thinking;
+    cfg.think_start_id = think_start_id;
+    cfg.think_end_id = think_end_id;
     cfg.n_layers = n_layers;
     cfg.n_embd = n_embd;
     cfg.hc = hc;
@@ -881,11 +928,15 @@ bool load(const std::string& safetensors_path, int num_passes, float cd_omega, i
     g_pub = cfg;
     g_per_pass_cond = per_pass_cond;
 
-    char buf[256];
+    char buf[320];
     std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f", cfg.num_passes,
                   cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
                   cfg.cd_omega);
     summary = buf;
+    if (cfg.cd_thinking) {
+        std::snprintf(buf, sizeof buf, " cd_thinking=1(%d,%d)", (int) cfg.think_start_id, (int) cfg.think_end_id);
+        summary += buf;
+    }
     return true;
 }
 
@@ -926,7 +977,7 @@ int64_t extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval
     return n_core_qsa * (int64_t) la.extra_passes();
 }
 
-std::vector<Step> schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
+std::vector<Step> schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi, bool bypass) {
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     if (layer_hi < 0 || layer_hi > n_layers) layer_hi = n_layers;
     if (layer_lo < 0) layer_lo = 0;
@@ -941,7 +992,7 @@ std::vector<Step> schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer
 
     const Adapter& la = g_pub;
     std::vector<Step> out;
-    if (!la.loaded()) {
+    if (!la.loaded() || bypass) {
         out.reserve((size_t) (layer_hi - layer_lo));
         for (int64_t l = layer_lo; l < layer_hi; ++l) {
             Step s;
@@ -1208,6 +1259,16 @@ void cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega
     auto& q = queue_for(stream);
     const sycl::event ev = cd_hidden_kernel(q, m_cur, m_ref, R_out, omega, (int) la.n_embd, (int) la.hc, n_tok, kRmsEps);
     finish(stream, ev, "flash_loop::cd_hidden");
+}
+
+void cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok, int n_tok,
+                       void* stream) {
+    const Adapter& la = g_pub;
+    if (!la.loaded() || omega_per_tok == nullptr || n_tok <= 0) return;
+    auto& q = queue_for(stream);
+    const sycl::event ev = cd_hidden_per_tok_kernel(q, m_cur, m_ref, R_out, omega_per_tok, (int) la.n_embd,
+                                                    (int) la.hc, n_tok, kRmsEps);
+    finish(stream, ev, "flash_loop::cd_hidden_per_tok");
 }
 
 }  // namespace strata::kernels::flash_loop

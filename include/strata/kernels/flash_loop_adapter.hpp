@@ -73,6 +73,9 @@ struct Adapter {
     int t_max = -1;                ///< checkpoint trained T_max (-1: the pass tables' own slot count bounds)
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;
+    bool cd_thinking = false;          ///< --loop-cd-thinking: LoopCD-Hidden only inside <think> ... </think>
+    int32_t think_start_id = 248068;   ///< <think> (Qwen3.8-Flash-Next's; --loop-cd-think-ids)
+    int32_t think_end_id = 248069;     ///< </think>
     int64_t n_layers = 48;
     int64_t n_embd = 2560;
     int64_t hc = 4;
@@ -112,7 +115,8 @@ const Adapter& adapter();
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + fixed scratch buffers to the current device.
 bool load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers, int64_t n_embd,
-          int64_t hc, std::string& summary, std::string& err);
+          int64_t hc, std::string& summary, std::string& err, bool cd_thinking = false,
+          int32_t think_start_id = 248068, int32_t think_end_id = 248069);
 
 /// Replicate the loaded adapter onto the current device (for `--layer-split` multi-GPU stages).
 /// No-op if unloaded or already present on the current device.
@@ -121,13 +125,53 @@ bool replicate(std::string& err);
 /// Free device memory held by the global loop adapter (safe to call on shutdown).
 void free();
 
+/// The thinking state after one more token (upstream 0703867d1; vllm_looped_qwen38's compute_thinking_token_mask with
+/// default_thinking=False, include_end_token=False): <think> turns it on, itself included; </think> turns it off,
+/// itself excluded.
+inline bool think_step(bool in_thinking, int64_t token, int32_t think_start_id, int32_t think_end_id) {
+    if (token == (int64_t) think_start_id) return true;
+    if (token == (int64_t) think_end_id) return false;
+    return in_thinking;
+}
+
+/// The thinking state after `tokens[0 .. n-1]`, from `in_thinking`.
+template <class Token>
+inline bool think_state_after(const Token* tokens, int64_t n, int32_t think_start_id, int32_t think_end_id,
+                              bool in_thinking = false) {
+    if (tokens == nullptr || n <= 0 || think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id)
+        return in_thinking;
+    bool s = in_thinking;
+    for (int64_t i = 0; i < n; ++i) s = think_step(s, (int64_t) tokens[i], think_start_id, think_end_id);
+    return s;
+}
+
+/// `omega_out[0 .. n-1]`: each token's LoopCD-Hidden weight; returns the thinking state after `tokens[n-1]`.
+/// Without `cd_thinking` every token gets `omega`; with it, only the tokens inside a <think> span (the others 0).
+template <class Token>
+inline bool cd_fill_omega(const Token* tokens, int64_t n, float omega, bool cd_thinking, int32_t think_start_id,
+                          int32_t think_end_id, bool in_thinking, float* omega_out) {
+    if (n <= 0 || omega_out == nullptr) return in_thinking;
+    bool s = in_thinking;
+    if (!cd_thinking || think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id) {
+        for (int64_t i = 0; i < n; ++i) omega_out[i] = omega;
+        return s;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        s = think_step(s, (int64_t) tokens[i], think_start_id, think_end_id);
+        omega_out[i] = s ? omega : 0.0f;
+    }
+    return s;
+}
+
 /// Number of extra GDN / QSA state slots needed for `[layer_lo, layer_hi)` when the adapter is loaded.
 int64_t extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
 int64_t extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
 
 /// Build the ordered execution schedule for `[layer_lo, layer_hi)`.
-/// When unloaded, returns `[layer_lo, ..., layer_hi - 1]` with `pass = 0` and standard state ordinals.
-std::vector<Step> schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi);
+/// When unloaded, or with `bypass` (a request's loop_passes=1), returns `[layer_lo, ..., layer_hi - 1]` with
+/// `pass = 0` and standard state ordinals.
+std::vector<Step> schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi,
+                           bool bypass = false);
 
 /// One visit of a cyclic layer split: a run of consecutive steps of the whole model's looped order that one
 /// physical stage executes before the residual moves to another stage.  The global order is [0, core_end) on
@@ -155,8 +199,8 @@ bool split_cyclic(const std::vector<int64_t>& stage_begin);
 std::vector<Visit> itinerary(int64_t n_layers, int64_t qsa_interval, const std::vector<int64_t>& stage_begin);
 
 /// Does a step's output feed a DFlash2 tap?  Outside the core only pass 0 runs; inside it the last pass is final.
-inline bool tap_pass(const Step& s, const Adapter& la) {
-    if (!la.loaded()) return true;
+inline bool tap_pass(const Step& s, const Adapter& la, bool bypass = false) {
+    if (!la.loaded() || bypass) return true;
     const bool core = s.layer >= la.core_start && s.layer < la.core_end;
     return core ? s.pass == la.num_passes - 1 : s.pass == 0;
 }
@@ -181,5 +225,11 @@ void lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass,
 
 /// Ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` with per-stream RMS match (`omega == 0`: no-op).
 void cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);
+
+/// The same with a weight per token, read from device memory when the kernel runs (`omega_per_tok[t]`), so that a
+/// captured window graph follows a request's loop_cd_omega and the <think> gate without being captured again
+/// (upstream 0703867d1).  A token whose weight is 0 keeps `m_cur`'s bits.
+void cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok, int n_tok,
+                       void* stream);
 
 }  // namespace strata::kernels::flash_loop

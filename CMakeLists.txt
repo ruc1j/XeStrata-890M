@@ -1889,6 +1889,10 @@ if(STRATA_ENABLE_XE)
     target_include_directories(mmvq_parity PRIVATE third_party/main/ggml)
     target_link_libraries(mmvq_parity PRIVATE strata_kernels strata_kernels_cpu)
     add_test(NAME mmvq_parity COMMAND mmvq_parity)
+    # the Looped adapter's <think> gate and stock-order schedule (upstream 0703867d1); no model
+    add_executable(flash_loop_think_test src/kernels/flash_loop_think_test.cpp)
+    target_link_libraries(flash_loop_think_test PRIVATE strata_kernels strata_kernels_cpu)
+    add_test(NAME flash_loop_think_test COMMAND flash_loop_think_test)
     # the prompt's int8 expert products, in the form the GPU takes (Intel's XMX, NVIDIA's and AMD's matrix engines,
     # dp4a), against ggml's dequantizers on synthetic weights (.strata's rows against quant/sk_codecs.cpp's)
     add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp)

@@ -63,6 +63,10 @@ struct GenKeyFields {
     long long* hold_n = nullptr;          ///< hold=N:ID (the server's thinking budget, XeStrata-890M): N
     long long* hold_id = nullptr;         ///< ... and ID
     int* qsa = nullptr;                   ///< qsa=0|1: per-request QSA indexer toggle (Inkling2Loop)
+    int* loop_passes = nullptr;           ///< loop_passes=N: the Looped adapter's passes for this request (generate)
+    bool* loop_passes_set = nullptr;      ///< ... and that the key was given
+    float* loop_cd_omega = nullptr;       ///< loop_cd_omega=F: LoopCD-Hidden's weight for this request
+    bool* loop_cd_thinking = nullptr;     ///< loop_cd_thinking=0|1: LoopCD-Hidden only inside <think>
     std::vector<int32_t>* allowed = nullptr;
     std::vector<uint64_t>* img_keys = nullptr;
 };
@@ -130,6 +134,13 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
                 if (f.minp_rule) *f.minp_rule = true;
             }
             else if (key == "route_prior" && f.route_prior) *f.route_prior = std::strtol(v, nullptr, 10) != 0;
+            else if (key == "loop_passes" && f.loop_passes) {
+                *f.loop_passes = (int) std::strtol(v, nullptr, 10);
+                if (f.loop_passes_set) *f.loop_passes_set = true;
+            }
+            else if (key == "loop_cd_omega" && f.loop_cd_omega) *f.loop_cd_omega = std::strtof(v, nullptr);
+            else if (key == "loop_cd_thinking" && f.loop_cd_thinking)
+                *f.loop_cd_thinking = std::strtol(v, nullptr, 10) != 0;
             else if (key == "draft" && f.draft) *f.draft = val;
             else if (key == "spec" && f.spec_cap) *f.spec_cap = std::max(1, (int) std::strtol(v, nullptr, 10));
             else if (key == "probe" && f.probe) *f.probe = (int) std::strtol(v, nullptr, 10);

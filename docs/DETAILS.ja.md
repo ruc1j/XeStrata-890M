@@ -618,6 +618,12 @@ Qwen3.5 の 9B・2B・0.8B は、重みをすべて GPU の VRAM に置きます
   メニューの `qsa`・`loop`・`loop-qsa` の重複系統はこれらに統一され、旧ファミリー名（`qwen38-yasakani-loop-qsa` など）は互換エイリアスとして引き続き受理され、対応するベース系統＋`--qsa`/`--loop` に解決されます。
   Usuzumi の旧 `--usuzumi-qsa` は `--qsa` の互換エイリアスです。
   Qwen3.8-Flash-Next のフル系統は `--loop on`（統合 GPU の AMD の GPU のほかでは既定）で [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next)（MIT）のアダプターを `<data>/models/looped-flash-next/` へ自動取得し、`--loop-ckpt` と `--loop-passes` を渡します。
+  Looped アダプターを読み込んだエンジンでは、要求ごとにループの深さを選べます。Chat Completions、Responses、Messages の要求に `"loop_passes"` を付けます。
+  `1` はアダプターを通さない素の 1 回のパスで、答えはアダプターなしのエンジンと同じです。ほかに選べるのは、エンジンを起動したときの周数だけで、それ以外の値は 400 で断ります。
+  `"loop_cd_omega"`（数値）は LoopCD-Hidden の重みで、`0` にすると掛かりません。`"loop_cd_thinking"`（true か false）を付けると、LoopCD-Hidden は `<think>` から `</think>` の手前までのトークンにだけ掛かります。3 つとも、設定の `"sampling"` にも書けます。
+  エンジンの引数は `--loop-cd-thinking` と `--loop-cd-think-ids <開始> <終了>` です。`<think>` と `</think>` の id は、serve がトークナイザーから読んで渡します。
+  serve に `--loop-direct-t1`（設定では `"loop_direct_t1": true`）を付けると、思考しない要求は、`loop_passes` を付けていなければ `1` で動きます。
+  深さを切り替えた直後の要求では、エンジンが窓のグラフを取り直します。Looped アダプターを読み込んでいるあいだは会話のキャッシュを使わないので、深さの違う要求のあいだで状態は使い回されません。
 - **[Qwen3.8-27B（YASAKANI）](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-quality)**（Qwen・yasakani-dev、Apache-2.0）:
   27B の密な思考するモデルを `.yskn` v1 の 2〜5 ビット・トレリス量子化と符号付き Hadamard 回転で収めた版です（文脈は 256K まで）。
   `max-quality`（15.7 GB、24〜32 GB GPU 向け）、`quality`（12.4 GB、16 GB GPU 向け）、`fastest`（10.3 GB、16 GB GPU 向け）、

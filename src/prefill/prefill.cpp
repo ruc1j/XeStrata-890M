@@ -3808,9 +3808,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::vector<size_t> seq_start;
         size_t issued = 0, consumed = 0;
         // execution schedule (LB..LE-1 when the loop adapter is off; expands the core passes when on)
-        const auto loop_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, LB, LE);
-        const bool loop_on = strata::kernels::flash_loop::adapter().loaded();
+        // (a request's loop_passes=1, set_loop_request: the stock schedule and none of the adapter's steps)
+        const auto loop_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, LB, LE, loop_bypass_);
+        const bool loop_on = strata::kernels::flash_loop::adapter().loaded() && !loop_bypass_;
         const auto& la = strata::kernels::flash_loop::adapter();
+        // LoopCD-Hidden's weight of each of the chunk's tokens, as runs of rows with one weight (a request's
+        // loop_cd_omega; with loop_cd_thinking only the rows inside <think>): {first row, rows, weight}
+        struct CdRun { int64_t t0, n; float w; };
+        std::vector<CdRun> cd_runs;
+        if (loop_on) {
+            const std::vector<float>* om = loop_omega_.get();
+            for (int64_t t = 0; t < T; ++t) {
+                const int64_t pos = p0 + t;
+                const float w = om == nullptr ? la.cd_omega : pos < (int64_t) om->size() ? (*om)[(size_t) pos] : 0.0f;
+                if (w == 0.0f) continue;
+                if (!cd_runs.empty() && cd_runs.back().t0 + cd_runs.back().n == t && cd_runs.back().w == w)
+                    ++cd_runs.back().n;
+                else
+                    cd_runs.push_back({t, 1, w});
+            }
+        }
         if (stream_all) {
             seq_start.assign(loop_plan.size() + 1, 0);
             std::vector<Stager::Job> js;
@@ -6135,17 +6152,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (stp.save_anchor_after)
                         strata::gpu::copy_async(m.R_anchor, m.R, (size_t) T * D * 4, m.cs);
                     if (stp.save_mprev_after) {
-                        if (pass == 0 && la.cd_omega != 0.0f)
+                        if (pass == 0 && !cd_runs.empty())
                             strata::gpu::copy_async(m.R_m0, m.R, (size_t) T * D * 4, m.cs);
-                        if (pass == la.num_passes - 1 && la.cd_omega != 0.0f)
-                            strata::kernels::flash_loop::cd_hidden(m.R, m.R_m0, m.R, la.cd_omega, (int) T, m.cs);
+                        if (pass == la.num_passes - 1)
+                            for (const CdRun& r : cd_runs)
+                                strata::kernels::flash_loop::cd_hidden(m.R + (size_t) r.t0 * D, m.R_m0 + (size_t) r.t0 * D,
+                                                                       m.R + (size_t) r.t0 * D, r.w, (int) r.n, m.cs);
                         strata::gpu::copy_async(m.R_mprev, m.R, (size_t) T * D * 4, m.cs);
                     }
                 }
                 // the DFlash2 tap: this layer's completed output (the GR write has landed), the mean of the streams;
                 // a looped core taps only its final pass
                 if (half == 1 && tap_rows > 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
-                    strata::kernels::flash_loop::tap_pass(stp, la)) {
+                    strata::kernels::flash_loop::tap_pass(stp, la, loop_bypass_)) {
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D,
                                                   tap_dev_ + (size_t) tap_slot_[(size_t) l] * N,
                                                   (int64_t) tap_local_.size() * N, N, (int) HC, (int) tap_rows, m.cs);
@@ -7882,6 +7901,13 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                      (long long) n, total, line.c_str());
     }
     return true;
+}
+
+void Prefill::set_loop_request(bool bypass, const std::shared_ptr<const std::vector<float>>& omega_by_pos) {
+    for (Prefill* p = this; p != nullptr; p = p->lm_next()) {
+        p->loop_bypass_ = bypass && strata::kernels::flash_loop::adapter().loaded();
+        p->loop_omega_ = omega_by_pos;
+    }
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {

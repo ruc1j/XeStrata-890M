@@ -675,6 +675,9 @@ struct Options {
     std::string loop_ckpt;                 ///< --loop-ckpt / --loop-adapter FILE (.safetensors + sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (1 = identity bypass; default 2 when a ckpt is given)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (LoopCD-Hidden extrapolation weight, default 0)
+    bool loop_cd_thinking = false;         ///< --loop-cd-thinking (LoopCD-Hidden only inside <think> ... </think>)
+    int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, Qwen3.8-Flash-Next's)
+    int32_t loop_cd_think_end = 248069;    ///< ... (</think>)
 };
 
 using strata::spec::df2_default_conf;   // --draft-conf 0 (strata/spec/window_rule.hpp)
@@ -873,6 +876,9 @@ void usage() {
                  "                       --loop-adapter.  Runs T passes over the core layers with per-pass LoRA/state\n"
                  "  --loop-passes N      passes over the recurrent core (1 = identity bypass, 2 = default with a ckpt)\n"
                  "  --loop-cd-omega F    LoopCD-Hidden extrapolation weight on the core's last pass (default 0.0)\n"
+                 "  --loop-cd-thinking   LoopCD-Hidden only inside <think> ... </think> (opt-in)\n"
+                 "  --loop-cd-think-ids START END  the ids of <think> and </think> (default 248068 248069; turns\n"
+                 "                       --loop-cd-thinking on)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -3420,6 +3426,12 @@ int main(int argc, char** argv) {
         else if (a == "--loop-ckpt" || a == "--loop-adapter") o.loop_ckpt = next(a.c_str());
         else if (a == "--loop-passes") o.loop_passes = (int) std::strtol(next("--loop-passes"), nullptr, 10);
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
+        else if (a == "--loop-cd-thinking") o.loop_cd_thinking = true;
+        else if (a == "--loop-cd-think-ids") {
+            o.loop_cd_think_start = (int32_t) std::strtol(next("--loop-cd-think-ids"), nullptr, 10);
+            o.loop_cd_think_end = (int32_t) std::strtol(next("--loop-cd-think-ids"), nullptr, 10);
+            o.loop_cd_thinking = true;
+        }
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--native-flash-attn-short") o.native_flash_attn_short = true;
@@ -5326,7 +5338,8 @@ int main(int argc, char** argv) {
         } else {
             std::string loop_sum, loop_err;
             if (!strata::kernels::flash_loop::load(o.loop_ckpt, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
-                                                   loop_sum, loop_err)) {
+                                                   loop_sum, loop_err, o.loop_cd_thinking, o.loop_cd_think_start,
+                                                   o.loop_cd_think_end)) {
                 std::fprintf(stderr, "xestrata generate: %s\n", loop_err.c_str());
                 return 2;
             }
@@ -11976,6 +11989,12 @@ int main(int argc, char** argv) {
                     .add("lookup", o.suffix_draft)
                     .add("vram_free_mib", (long long) (free_b >> 20))
                     .add("cvec", cvec_summary)
+                    // the Looped adapter (upstream 0703867d1): the passes it was loaded with (0: none), which a
+                    // request's loop_passes may name beside 1, and LoopCD-Hidden's start-up values
+                    .add("loop_passes", strata::kernels::flash_loop::adapter().loaded()
+                                            ? strata::kernels::flash_loop::adapter().num_passes : 0)
+                    .add_f("loop_cd_omega", strata::kernels::flash_loop::adapter().cd_omega)
+                    .add("loop_cd_thinking", strata::kernels::flash_loop::adapter().cd_thinking ? 1 : 0)
                     .add("arena_mib", (long long) (ram_experts >> 20))
                     .add("pool_workers", pool.workers())
                     .add_f("pcie_frac", o.pcie_frac)
@@ -13982,6 +14001,14 @@ int main(int argc, char** argv) {
             std::string req_bias_text;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+            // The Looped adapter's choices for this request (upstream 0703867d1; absent: the engine's start-up values).
+            // loop_passes=N: 1 (the stock single pass) or the passes the adapter was loaded with; loop_cd_omega=F:
+            // LoopCD-Hidden's weight (0 turns it off); loop_cd_thinking=0|1: LoopCD-Hidden only inside <think>.
+            const auto& req_la = strata::kernels::flash_loop::adapter();
+            int req_loop_passes = req_la.loaded() ? req_la.num_passes : 1;
+            bool req_loop_passes_set = false;
+            float req_loop_cd_omega = req_la.loaded() ? req_la.cd_omega : 0.0f;
+            bool req_loop_cd_thinking = req_la.loaded() ? req_la.cd_thinking : false;
             // ckpt=0: a one-shot call whose turn no later request extends.  No checkpoint at its last turn boundary
             // (so no split there) nor every --prompt-cache-every tokens, and its session is neither continued nor
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
@@ -14067,6 +14094,8 @@ int main(int argc, char** argv) {
                 kf.logit_bias = &req_bias_text; kf.logit_bias_present = &req_bias_present;
                 kf.script_table = &req_script; kf.script_allow = &req_script_allow; kf.script_pending = &req_script_pending;
                 kf.cvec_int = &req_cvec; kf.aux_cpus_deferred = &req_aux_cpus;
+                kf.loop_passes = &req_loop_passes; kf.loop_passes_set = &req_loop_passes_set;
+                kf.loop_cd_omega = &req_loop_cd_omega; kf.loop_cd_thinking = &req_loop_cd_thinking;
                 kf.pcie_frac = &req_pcie_frac; kf.pcie_set = &req_pcie_set; kf.pcie_float = true;
                 kf.spec_min_p = &req_spec_min_p; kf.minp_rule = &req_minp_rule; kf.spec_float = true;
                 kf.route_prior = &req_route_prior;
@@ -14077,6 +14106,24 @@ int main(int argc, char** argv) {
                 kf.hold_n = &req_hold_n; kf.hold_id = &req_hold_id;   // hold=N:ID (the server's thinking budget)
                 strata::program::parse_gen_keys(endp, kf, geni, &emb_path);
             }
+            if (req_loop_passes_set) {
+                if (!req_la.loaded()) {
+                    if (req_loop_passes != 1) {
+                        std::printf("ERR loop_passes: the engine was started without a Looped adapter (only 1 is "
+                                    "valid, got %d)\n", req_loop_passes);
+                        continue;
+                    }
+                } else if (req_loop_passes != 1 && req_loop_passes != req_la.num_passes) {
+                    std::printf("ERR loop_passes: expected 1 (the stock single pass) or %d (the passes the Looped "
+                                "adapter was loaded with), got %d\n", req_la.num_passes, req_loop_passes);
+                    continue;
+                }
+            }
+            if (!std::isfinite(req_loop_cd_omega)) {
+                std::printf("ERR loop_cd_omega: expected a finite number\n");
+                continue;
+            }
+            if (!req_la.loaded() || req_loop_passes <= 1) req_loop_cd_omega = 0.0f;
             std::vector<float> req_bias;
             std::string bias_error;
             if (req_bias_present &&
@@ -14315,6 +14362,21 @@ int main(int argc, char** argv) {
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+            // The Looped adapter for this request: the <think> state in front of a prompt position (for the windows),
+            // and each prompt position's LoopCD-Hidden weight (for the batched prompt read)
+            auto think_before = [&](int64_t pos) {
+                return req_la.loaded() ? strata::kernels::flash_loop::think_state_after(
+                                             ids.data(), std::min<int64_t>(pos, (int64_t) ids.size()),
+                                             req_la.think_start_id, req_la.think_end_id, false)
+                                       : false;
+            };
+            if (req_la.loaded()) {
+                auto omega = std::make_shared<std::vector<float>>(ids.size(), 0.0f);
+                strata::kernels::flash_loop::cd_fill_omega(ids.data(), (int64_t) ids.size(), req_loop_cd_omega,
+                                                           req_loop_cd_thinking, req_la.think_start_id,
+                                                           req_la.think_end_id, false, omega->data());
+                sp.set_loop_request(req_loop_passes == 1, omega);
+            }
             // the last request's final commit may still run on the verifier's queue (set_commit_async): everything
             // below reads, restores or zeroes the session from other queues and the host
             if (!ver.wait_commit(err)) {
@@ -15050,6 +15112,9 @@ int main(int argc, char** argv) {
                 // overlaps there)
                 if (pipe && n_stages == 2 && pl_pw >= 1 && strata::env_get("LOGPOS") == nullptr)
                     return read_windows_pl(a, b, e);
+                if (req_la.loaded() &&
+                    !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(a), e))
+                    return false;
                 // every token is committed and the picks are discarded: no head sampling (see set_head_sampling)
                 struct NoHeadSampling {
                     strata::core::Verifier& v;
@@ -16525,6 +16590,12 @@ int main(int argc, char** argv) {
             // at the request's start chooses it (below).  Copy's hybrid, EditCopy and the rounds Copy preempts look at
             // the drafts and learn within the request, so they stay with the greedy and exact-match windows.
             const bool probabilistic = req_mtp && mtp.prob();
+            // the Looped adapter's choices for the answer's windows (the prompt's windows set them in read_windows)
+            if (req_la.loaded() && !pl_ran && !cancelled &&
+                !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(p), err)) {
+                std::printf("ERR %s\n", err.c_str());
+                return 1;
+            }
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -18106,6 +18177,14 @@ int main(int argc, char** argv) {
             }
         }
         if (pc_reused < n_batched) {
+            if (const auto& cli_la = strata::kernels::flash_loop::adapter(); cli_la.loaded()) {
+                // the Looped adapter's LoopCD-Hidden weight of each prompt position (--loop-cd-thinking: inside <think>)
+                auto omega = std::make_shared<std::vector<float>>(o.tokens.size(), 0.0f);
+                strata::kernels::flash_loop::cd_fill_omega(o.tokens.data(), (int64_t) o.tokens.size(), cli_la.cd_omega,
+                                                           cli_la.cd_thinking, cli_la.think_start_id,
+                                                           cli_la.think_end_id, false, omega->data());
+                prefill.set_loop_request(false, omega);
+            }
             if (!prefill.run(o.tokens.data() + pc_reused, n_batched - pc_reused, pc_reused, err)) {
                 std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                 return 1;
@@ -18834,6 +18913,17 @@ int main(int argc, char** argv) {
             return true;
         };
         int64_t p = spec_pos;
+        if (const auto& cli_la = strata::kernels::flash_loop::adapter(); cli_la.loaded()) {
+            // the <think> state in front of position p, for --loop-cd-thinking: the prompt's, then the answer's so far
+            const int64_t n_pr = std::min<int64_t>(p, (int64_t) o.tokens.size());
+            bool th = strata::kernels::flash_loop::think_state_after(o.tokens.data(), n_pr, cli_la.think_start_id,
+                                                                     cli_la.think_end_id, false);
+            if (p > n_pr && !produced.empty())
+                th = strata::kernels::flash_loop::think_state_after(
+                    produced.data(), std::min<int64_t>(p - n_pr, (int64_t) produced.size()), cli_la.think_start_id,
+                    cli_la.think_end_id, th);
+            ver.set_loop_cd_in_thinking(th);
+        }
         int32_t x = (int32_t) tok;
         std::vector<int32_t> drafts((size_t) o.spec, 0);
         std::vector<float> dprob((size_t) o.spec, 1.0f);

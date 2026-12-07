@@ -629,7 +629,8 @@ Verifier::~Verifier() {
     if (fetch_side_) strata::gpu::stream_destroy(fetch_side_);
     if (commit_done_) strata::gpu::event_destroy(commit_done_);
     if (arena_) strata::gpu::free(arena_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_cand_, h_nf_, h_route_, h_rw_, h_rpl_ids_, h_rpl_w_};
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_cand_, h_nf_, h_route_, h_rw_, h_rpl_ids_, h_rpl_w_,
+                     h_cd_omega_};
     for (void* h : hosts)
         if (h) strata::gpu::free(h);
 }
@@ -850,6 +851,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                          strata::kernels::kNonfiniteBlocks * 4,
                      (void**) &h_nf_, (void**) &m_nf_) &&
               mapped((size_t) g.n_layers * T * K * 4, (void**) &h_route_, (void**) &m_route_);
+    if (ok && strata::kernels::flash_loop::adapter().loaded())   // LoopCD-Hidden's weight of each token (zeroed)
+        ok = mapped(T * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
     {   // the routed experts' window (moe_window.hpp)
         MoeWindowShape ws;
@@ -902,6 +905,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             R_m0_ = b.take<float>(T * HC * N);
             ab_alpha_ = b.take<float>(T * HV);
             ab_beta_ = b.take<float>(T * HV);
+            cd_omega_ = b.take<float>(T);
         }
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
@@ -1113,7 +1117,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
-    const bool loop_on = strata::kernels::flash_loop::adapter().loaded();
+    // (a request's loop_passes=1, set_loop_request: the stock schedule and none of the adapter's steps)
+    const bool loop_on = strata::kernels::flash_loop::adapter().loaded() && !loop_bypass_;
     const auto& la = strata::kernels::flash_loop::adapter();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     const bool eager_kv = eager_pool_ != nullptr;
@@ -1158,6 +1163,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, cs);
         copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
     }
+    // LoopCD-Hidden's weight of each token, read when the graph runs: a request's loop_cd_omega and the <think> gate
+    // change them without a new capture (upstream 0703867d1)
+    // (the copy by words: copy_from_mapped takes multiples of four floats at 16-byte aligned addresses only)
+    if (loop_on && cd_omega_ != nullptr && m_cd_omega_ != nullptr)
+        copy_i32_from_mapped(reinterpret_cast<int32_t*>(cd_omega_), reinterpret_cast<const int32_t*>(m_cd_omega_), T,
+                             cs);
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
@@ -1239,7 +1250,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     }
 
     // execution schedule (0..n_layers-1 when the loop adapter is off; expands the core passes when on)
-    const auto loop_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    const auto loop_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_, loop_bypass_);
 
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
     auto pre = [&](size_t sidx, int grp) -> bool {
@@ -2246,16 +2257,18 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         // the core's materialized checkpoints after this step's write (and LoopCD on the last pass)
         const bool last_step = sidx + 1 == loop_plan.size();
         const bool loop_mat = loop_on && stp.materialize_after;
-        const bool cd_here = loop_on && stp.save_mprev_after && pass == la.num_passes - 1 && la.cd_omega != 0.0f;
+        // LoopCD-Hidden on the last pass's output, by each token's weight (0: the token's bits are kept), so one
+        // capture serves every request's loop_cd_omega and <think> gate
+        const bool cd_here = loop_on && stp.save_mprev_after && pass == la.num_passes - 1 && cd_omega_ != nullptr;
         auto loop_after = [&] {
             if (stp.save_anchor_after)
                 strata::gpu::copy_async(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * 4, cs);
             if (stp.save_mprev_after) {
-                if (pass == 0 && la.cd_omega != 0.0f)
+                if (pass == 0 && cd_omega_ != nullptr)
                     strata::gpu::copy_async(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * 4, cs);
                 if (cd_here)
-                    strata::kernels::flash_loop::cd_hidden(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb), la.cd_omega,
-                                                           n, cs);
+                    strata::kernels::flash_loop::cd_hidden_per_tok(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb),
+                                                                   cd_omega_ + tb, n, cs);
                 strata::gpu::copy_async(R_mprev_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * 4, cs);
             }
         };
@@ -2277,7 +2290,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         // the DFlash2 tap: a looped core taps only its final pass; the write has landed in R when a control vector
         // applied it or the step materialized (LoopCD included), else it is pending and the tap applies it itself
         if (!tap_layers_.empty() && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
-            strata::kernels::flash_loop::tap_pass(stp, la)) {
+            strata::kernels::flash_loop::tap_pass(stp, la, loop_bypass_)) {
             const int64_t nt = (int64_t) tap_layers_.size();
             float* dst = tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N;
             if (cvec().covers(l) || loop_mat)
@@ -2802,6 +2815,45 @@ bool Verifier::recover_after_release(std::string& err) {
     return next_ == nullptr || next_->recover_after_release(err);
 }
 
+void Verifier::stage_cd_omega(int T, const int32_t* tokens) {
+    if (h_cd_omega_ == nullptr) return;
+    const auto& la = strata::kernels::flash_loop::adapter();
+    const float om = la.loaded() && !loop_bypass_ ? (loop_req_set_ ? loop_cd_omega_ : la.cd_omega) : 0.0f;
+    const bool th = loop_req_set_ ? loop_cd_thinking_ : la.cd_thinking;
+    strata::kernels::flash_loop::cd_fill_omega(tokens, T, om, th, la.think_start_id, la.think_end_id,
+                                               loop_cd_in_thinking_, h_cd_omega_);
+}
+
+bool Verifier::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) {
+    const bool want_bypass = strata::kernels::flash_loop::adapter().loaded() && passes == 1;
+    if (want_bypass != loop_bypass_) {
+        // The captured window and commit graphs hold the other schedule: they are dropped, and each is captured
+        // again when a window of its size comes (the commit's here, as init captures it).
+        if (!wait_commit(err)) return false;
+        int dropped = 0;
+        if (!drop_window_graphs(dropped, err)) return false;
+        {
+            const OnDevice on_device(device_);
+            for (strata::gpu::Graph** e : {&commit_exec_, &commit_def_exec_})
+                if (*e != nullptr) {
+                    strata::gpu::graph_destroy(*e);
+                    *e = nullptr;
+                }
+        }
+        loop_bypass_ = want_bypass;
+    }
+    loop_req_set_ = true;
+    loop_cd_omega_ = cd_omega;
+    loop_cd_thinking_ = cd_thinking;
+    loop_cd_in_thinking_ = in_thinking;
+    return next_ == nullptr || next_->set_loop_request(passes, cd_omega, cd_thinking, in_thinking, err);
+}
+
+void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
+    loop_cd_in_thinking_ = in_thinking;
+    if (next_ != nullptr) next_->set_loop_cd_in_thinking(in_thinking);
+}
+
 bool Verifier::capture(int T, std::string& err) {
     if (!ensure_batch_scratch(T, err)) return false;
     if (exec_[T] != nullptr || !segs_[T].empty()) return true;
@@ -3033,7 +3085,7 @@ bool Verifier::capture_commit(std::string& err, bool defer) {
             const char* e = strata::env_get("COMMIT_BATCH");
             return e == nullptr || std::strtol(e, nullptr, 10) != 0;
         }();
-        const bool loop_on = strata::kernels::flash_loop::adapter().loaded();
+        const bool loop_on = strata::kernels::flash_loop::adapter().loaded() && !loop_bypass_;
         const bool commit_batch_eff = commit_batch && !loop_on;   // the batched commit walks layers, not the schedule
         bool gdn_batched = false, qsa_batched = false;
         // (the deferred commit, set_gdn_defer, has the batched form only; with the looped core the per-step loop below
@@ -3095,7 +3147,7 @@ bool Verifier::capture_commit(std::string& err, bool defer) {
                 qsa_batched = true;
             }
         }
-        const auto commit_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_);
+        const auto commit_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_, loop_bypass_);
         for (size_t sidx = 0; sidx < commit_plan.size() && ok; ++sidx) {
             const strata::kernels::flash_loop::Step& stp = commit_plan[sidx];
             const int64_t l = stp.layer;
@@ -3198,6 +3250,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
+    stage_cd_omega(T, tokens);
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + (size_t) t * kStepCount, pos0 + t, s);
@@ -3259,7 +3312,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    const auto run_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    const auto run_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_, loop_bypass_);
     for (size_t k = 0; !res && k < run_plan.size() * (size_t) G; ++k) {   // the resident graph rings nothing
         const int64_t l = run_plan[k / (size_t) G].layer;
         const int grp = (int) (k % (size_t) G);
@@ -4688,6 +4741,11 @@ void Verifier::set_commit_async(bool on) { g_commit_async = on && strata::env_ge
 bool Verifier::commit(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
+    if (h_cd_omega_ != nullptr) {   // the <think> state behind the kept tokens: the next window's first token's
+        const auto& la = strata::kernels::flash_loop::adapter();
+        loop_cd_in_thinking_ = strata::kernels::flash_loop::think_state_after(
+            last_tokens_, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
+    }
     const Clock::time_point t0 = Clock::now();
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
@@ -4806,6 +4864,7 @@ bool Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const QsaShapes s = shapes_of(g);
+    stage_cd_omega(T, tokens);
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + (size_t) t * kStepCount, pos0 + t, s);
@@ -5076,6 +5135,10 @@ bool InProcessStage::set_slot_logit_bias(int slot, const std::vector<float>& bia
     return next_->set_slot_logit_bias(slot, bias, err);
 }
 void InProcessStage::set_head_sampling(bool on) { next_->set_head_sampling(on); }
+bool InProcessStage::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) {
+    return next_->set_loop_request(passes, cd_omega, cd_thinking, in_thinking, err);
+}
+void InProcessStage::set_loop_cd_in_thinking(bool in_thinking) { next_->set_loop_cd_in_thinking(in_thinking); }
 bool InProcessStage::set_logit_bias(const std::vector<float>& bias, std::string& err) {
     return next_->set_logit_bias(bias, err);
 }

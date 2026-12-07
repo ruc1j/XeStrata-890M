@@ -667,6 +667,19 @@ a GPU ([a PC without a GPU](#a-pc-without-a-gpu)).
   The full Qwen3.8-Flash-Next families with `--loop on` (the default except on an integrated AMD GPU) fetch the
   [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) adapter (MIT) into
   `<data>/models/looped-flash-next/` and pass `--loop-ckpt` and `--loop-passes`.
+  On an engine with the Looped adapter loaded, a request chooses the depth of the loop: `"loop_passes"` on a Chat
+  Completions, Responses or Messages request.
+  `1` is the stock single pass, without the adapter, and gives the answers of an engine that has no adapter; the only
+  other value is the pass count the engine was started with, and anything else is refused with a 400.
+  `"loop_cd_omega"` (a number) is LoopCD-Hidden's weight, and `0` leaves it off. With `"loop_cd_thinking"` (true or
+  false), LoopCD-Hidden applies only to the tokens from `<think>` up to, not including, `</think>`. All three can also
+  be written in the config's `"sampling"`.
+  The engine's arguments are `--loop-cd-thinking` and `--loop-cd-think-ids <start> <end>`; serve reads the ids of
+  `<think>` and `</think>` from the tokenizer and passes them.
+  With serve's `--loop-direct-t1` (`"loop_direct_t1": true` in the config), a request that does not think runs with
+  `1` unless it names `loop_passes` itself.
+  On the request right after a change of depth the engine captures its window graphs again. While the Looped adapter
+  is loaded the conversation cache is not used, so no state is reused between requests of different depths.
 - **[Qwen3.8-27B (YASAKANI)](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-quality)** (Qwen and
   yasakani-dev, Apache-2.0): a 27B dense thinking model packed in `.yskn` v1 2- to 5-bit trellis codes with signed
   Hadamard rotations, context up to 256K. Four sizes are offered: `max-quality` (15.7 GB, for 24-32 GB GPUs),

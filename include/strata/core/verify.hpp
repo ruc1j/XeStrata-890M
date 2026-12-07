@@ -93,6 +93,13 @@ public:
     virtual void set_slot_history(int slot, const int32_t* tail, int64_t n) = 0;
     virtual bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) = 0;
     virtual void set_head_sampling(bool on) = 0;
+    /// Verifier::set_loop_request and set_loop_cd_in_thinking of the next stage (a stage that is not in this process
+    /// keeps the adapter's start-up values)
+    virtual bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) {
+        (void) passes; (void) cd_omega; (void) cd_thinking; (void) in_thinking; (void) err;
+        return true;
+    }
+    virtual void set_loop_cd_in_thinking(bool in_thinking) { (void) in_thinking; }
     virtual bool set_logit_bias(const std::vector<float>& bias, std::string& err) = 0;
     virtual bool set_stop_ids(const std::vector<int32_t>& ids, std::string& err) = 0;
     /// The grammar's allowed tokens for the next window's T rows (host bitmask rows), uploaded on the last stage's
@@ -144,6 +151,8 @@ public:
     void set_slot_history(int slot, const int32_t* tail, int64_t n) override;
     bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) override;
     void set_head_sampling(bool on) override;
+    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) override;
+    void set_loop_cd_in_thinking(bool in_thinking) override;
     bool set_logit_bias(const std::vector<float>& bias, std::string& err) override;
     bool set_stop_ids(const std::vector<int32_t>& ids, std::string& err) override;
     bool set_allowed(const uint32_t* rows, int T, std::string& err) override;
@@ -360,6 +369,15 @@ public:
     /// The previous stage in this process wrote rows [row0, row0 + n) of its hand-off `from`: they become this stage's
     /// (copied into its own hand-off when it has one: a stage on another GPU).  InProcessStage::rows.
     void accept_rows(const float* from, int row0, int n);
+
+    /// The Looped adapter's choices for the request that follows (upstream 0703867d1), handed on to every later stage.
+    /// `passes == 1` runs the stock single pass: no extra core passes, no workspace, mixer, LoRA or LoopCD (the window
+    /// and commit graphs captured for the other schedule are dropped and captured again as they are needed).
+    /// `passes >= 2` runs the loaded passes with LoopCD-Hidden's weight per token: `cd_omega`, or with `cd_thinking`
+    /// only inside a <think> span, whose state at the next window's first token is `in_thinking`.
+    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err);
+    /// The <think> state at the next window's first token, on this stage and the later ones.
+    void set_loop_cd_in_thinking(bool in_thinking);
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
@@ -848,6 +866,15 @@ private:
     float* R_m0_ = nullptr;                                   // T * hc * n_embd: pass-0 core output (LoopCD reference)
     float* ab_alpha_ = nullptr;                               // T * ssm_v_heads: alpha projection + LoRA, pre-gate
     float* ab_beta_ = nullptr;                                // T * ssm_v_heads: beta projection + LoRA, pre-gate
+    float* cd_omega_ = nullptr;                               // T: LoopCD-Hidden's weight of each token of the window
+    float* h_cd_omega_ = nullptr;                             // ... its mapped staging (the host's side)
+    float* m_cd_omega_ = nullptr;                             // ... and the device's view of it
+    bool loop_bypass_ = false;           ///< this request runs the stock single pass (set_loop_request, passes == 1)
+    bool loop_req_set_ = false;          ///< set_loop_request was called: its values, not the adapter's start-up ones
+    float loop_cd_omega_ = 0.0f;
+    bool loop_cd_thinking_ = false;
+    bool loop_cd_in_thinking_ = false;   ///< the <think> state at the next window's first token
+    void stage_cd_omega(int T, const int32_t* tokens);   ///< the window's weights into h_cd_omega_
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr;
     int32_t* ids_ = nullptr;
