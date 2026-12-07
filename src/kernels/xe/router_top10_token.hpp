@@ -27,12 +27,18 @@ inline void better(float& bv, int& bi, float ov, int oi) {
 
 // One token's top k (k <= 32) by one sub-group (the pinned kernel's 32 x 8 block has only its first warp active), NPL
 // values a lane, the experts past n_expert (<= NPL x 32) never picked: `ids2` and `weights2`, when given, get the same
-// values (the doorbell's mapped copies, written here instead of copied after)
+// values (the doorbell's mapped copies, written here instead of copied after).  The weights are the picks' share of
+// their sum times `scale` (norm), or the probabilities times `scale`; with ced_theta in (0, 0.99) (CED-MoE, upstream
+// 209a7b640) the picks after the first one whose share of the running sum falls below ced_theta are written as id -1
+// and weight 0, the top ced_native_k (when larger than k) taking part in the sum.
 template <int NPL>
 inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t* ids, float* weights, int32_t* ids2,
-                        float* weights2, int n_expert = NPL * 32, int k = 10) {
+                        float* weights2, int n_expert = NPL * 32, int k = 10, bool norm = true, float scale = 1.0f,
+                        int ced_native_k = 0, float ced_theta = 0.0f) {
         const int lane = (int) sg.get_local_linear_id();
         const bool full = n_expert == NPL * 32;
+        const int k_sel = (ced_native_k > k) ? ced_native_k : k;
+        const bool ced_dyn = (ced_theta > 0.0f && ced_theta < 0.99f);
         float values[NPL];
         for (int i = 0; i < NPL; ++i) values[i] = full || lane + i * 32 < n_expert ? logits[lane + i * 32] : -INFINITY;
         float maximum = -INFINITY;
@@ -55,7 +61,8 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
         // Pro B70: the routing table kept its old contents).  The picks, their order and the ties are the same.
         uint32_t picked = 0;
         float selected = 0.0f, selected_sum = 0.0f;
-        for (int rank = 0; rank < k; ++rank) {
+        int32_t my_id = -1;
+        for (int rank = 0; rank < k_sel; ++rank) {
             float best = -INFINITY;
             int expert = lane;
             for (int i = 0; i < NPL; ++i) {
@@ -65,20 +72,37 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
                 better(best, expert, strata_shfl_xor(sg, best, mask), strata_shfl_xor(sg, expert, mask));
             if ((expert & 31) == lane) {
                 picked |= 1u << (expert / 32);
-                ids[rank] = expert;
-                if (ids2 != nullptr) ids2[rank] = expert;
                 // Deliberately accumulate by WINNING EXPERT lane, not output rank.
                 // Multiple selected experts in one lane add in selection order.
                 selected_sum += best;
             }
-            if (rank == lane) selected = best;
+            if (rank == lane) {
+                selected = best;
+                my_id = expert;
+            }
         }
         for (unsigned mask = 16; mask; mask >>= 1u) selected_sum += strata_shfl_xor(sg, selected_sum, mask);
         selected_sum = sycl::max(selected_sum, 6.103515625e-5f);
-        const float inverse_selected_sum = 1.0f / selected_sum;
-        if (lane < k) {
-            weights[lane] = selected * inverse_selected_sum;
-            if (weights2 != nullptr) weights2[lane] = selected * inverse_selected_sum;
+        const float mult = norm ? (scale / selected_sum) : scale;
+        if (ced_dyn) {
+            const float p_cum = sycl::inclusive_scan_over_group(sg, lane < k_sel ? selected : 0.0f, sycl::plus<float>());
+            const float s_score = selected / (p_cum + 1e-9f);
+            const int fail = (lane > 0 && lane < k && s_score < ced_theta) ? 1 : 0;
+            const int cum_fail = sycl::inclusive_scan_over_group(sg, fail, sycl::plus<int>());
+            const bool keep = (cum_fail == 0);
+            if (lane < k) {
+                const int32_t out_id = keep ? my_id : -1;
+                const float out_w = keep ? (selected * mult) : 0.0f;
+                ids[lane] = out_id;
+                weights[lane] = out_w;
+                if (ids2 != nullptr) ids2[lane] = out_id;
+                if (weights2 != nullptr) weights2[lane] = out_w;
+            }
+        } else if (lane < k) {
+            ids[lane] = my_id;
+            weights[lane] = selected * mult;
+            if (ids2 != nullptr) ids2[lane] = my_id;
+            if (weights2 != nullptr) weights2[lane] = selected * mult;
         }
 }
 

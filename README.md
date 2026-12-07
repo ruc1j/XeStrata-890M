@@ -39,10 +39,10 @@ fork rebuilds that AMD path for the Radeon 890M. The models, the install flow, t
 XeStrata's as they are.
 
 The build is the free build only, of free software only (ROCm is free software). oneMKL and CUDA are not used.
-The fork carries in the original XeStrata's changes up to its main of 2026-11-25 (after xe0.2.20-1) and the engine,
+The fork carries in the original XeStrata's changes up to its xe0.2.23-1 (its main of 2026-12-04) and the engine,
 serve and setup changes of upstream Strata 0.2.25 (engine 0.1.73) ([docs/XE.md](docs/XE.md)).
-What came with the original XeStrata is here too: image generation, video upscaling, translation, LoRA training
-and other text models (Inkling-2-Mini (QSA) among them). The fork tunes the speed on the 890M for
+What came with the original XeStrata is here too: image generation, turning images into SVG, video upscaling,
+translation, LoRA training and other text models (Qwen3.8-27B and Inkling-2-Mini (QSA) among them). The fork tunes the speed on the 890M for
 Qwen3.8-Flash-Next alone.
 
 **What an 890M is, and how to use this fork**
@@ -149,7 +149,8 @@ Qwen3.8-Flash-Next alone.
     computed in a form that does not depend on the window size (the canonical rows are already, so only
     `STRATA_CANON=0` changes).
   - The request's penalties (repeat, frequency, presence) apply to the draft's candidates the head's 1-bit sketch
-    picked as well (`XESTRATA_DRAFT_PENALTY=0` turns this off): a greedy draft takes the best after the penalties, and
+    picked as well, by default on an integrated GPU on the HIP backend (`XESTRATA_DRAFT_PENALTY=0` turns this off;
+    on other GPUs `XESTRATA_DRAFT_PENALTY=1` turns it on): a greedy draft takes the best after the penalties, and
     a sampled draft's q is built from the penalised candidates.  The drafts only propose, so the answers and the
     output's distribution do not change.  On the Radeon 890M with presence_penalty 1.5, greedy went from 39.75 to
     40.93 tok/s (+3.0%); at temperature 0.7 it was +0.2%, within the run-to-run spread.
@@ -265,18 +266,23 @@ The model run and measured in this fork is Qwen3.8-Flash-Next at **IQ2_XS**, the
 (a 68 GB download). `--expert-cache 24576` puts all the experts in RAM, using about 34 GiB. No other size or
 version has been run in this fork. If all the experts cannot go in the RAM, lower `--expert-cache` (decide by the
 free memory in the startup log).
-The other text models the original XeStrata takes (SC117 Swift, Signal-2, Sync, Inkling-2-Mini (QSA),
-SenseNova-Loop-9B and more) can be chosen in setup too. They have not been run in this fork. The list is in
-[docs/MODELS.md](docs/MODELS.md).
+The other text models the original XeStrata takes (SC117 Swift, Signal-2, Sync, Qwen3.8-27B YASAKANI,
+Inkling-2-Mini (QSA), SenseNova-Loop-9B, ERNIE-5.5, GigaChat 4 37B-A4B and more) can be chosen in setup too. They
+have not been run in this fork. The list is in [docs/MODELS.md](docs/MODELS.md).
+An `image-only` choice installs no text model and runs only image generation, the tools and video.
 
 ### Image generation (optional)
 
-A model that makes images (Qwen-Image-2.1, Mage-Flow, MageTrail, HunyuanImage 3.0, MOSS-Image or Anima) can be
-installed with the text model: choose it in `xestrata --setup`, or name it, as in `--images qwen-image-turbo`.
+A model that makes images (Qwen-Image-2.1, Mage-Flow, MageTrail, HunyuanImage 3.0, MOSS-Image, Anima, P-H3-Image
+or Nemotron-Labs-Image-30B-A3B (English prompts only; NVIDIA's non-commercial license)) can be installed with the
+text model, or alone with `image-only`: choose it in `xestrata --setup`, or name it, as in `--images qwen-image-turbo`.
 The image model needs 16-20 GB of RAM besides the text model's (HunyuanImage 3.0 about 50 GB).
-LoRA training works from the browser too ([LORA_TRAIN](docs/LORA_TRAIN.md#training-from-the-browser)).
+LoRA training works from the browser too ([LORA_TRAIN](docs/LORA_TRAIN.md#browser-workflow-and-api)).
 The default combinations are -uncensored versions.
-Choosing one, using it and the API: [docs/IMAGE.md](docs/IMAGE.md).
+The Tools tab's fifth tool, Unlimited-SVG (MIT), turns a picture into an editable SVG (`POST /v1/images/vectorize`,
+the bundled skill `vectorize-image`).
+Choosing one, using it, the API and the bundled skills (`p-h3-image`, `nemotron-labs-image`, `vectorize-image` and
+others): [docs/IMAGE.md](docs/IMAGE.md).
 
 ### Translation (optional)
 
@@ -314,8 +320,11 @@ In each, setup looks at the GPU and writes [the settings for the 890M](#the-sett
    - Image models: which models that make images to install, none for none ([Image generation](docs/IMAGE.md)).
    - Translation model: auto by default (PLaMo 3 Translate's 2B or 0.8B, by the RAM), no for none
      ([Translation](docs/TRANSLATE.md)).
-   - The experimental speed projection: an experimental feature that changes how it answers, off by default. Read
-     [what it does](docs/DETAILS.md#experimental-speed-projection-experimental-off-by-default) before you use it.
+   - Refusal-direction removal: a control vector that makes the model refuse fewer requests. On by default for the
+     models that take it (Qwen3.8-Flash-Next among them), and it changes how the model answers; off leaves it out.
+     Read [what it does](docs/DETAILS.md#refusal-direction-removal---refusal-removal) before you use it.
+   - Looped reasoning: whether to add the two-pass adapter to Qwen3.8-Flash-Next. Off by default on the 890M
+     ([The settings for the 890M](#the-settings-for-the-890m)).
 1. Next time, run `xestrata`. Close its window to stop it.
 
 - **Where things go:** the model files in `~/.local/share/xestrata` (68 GB, and about 6 GB for the MTP layer), the
@@ -405,6 +414,13 @@ rewrite the settings with `xestrata --setup --host-cache off` (`./setup.sh --set
 source). On a PC whose RAM does not hold the model (the low-RAM mode), these settings are not written and the
 original path stays.
 
+- **The KV cache (`--kv`):** on an integrated AMD GPU, setup writes 8-bit (`int8`) for a context above 8K. The
+  original XeStrata's default, the rotated 6-bit `i6r`, is not read by this fork's prompt attention, and the prefill
+  is a little slower with it. To take `i6r`, rewrite the settings with `xestrata --setup --kv i6r`.
+- **Looped reasoning (`--loop`):** on an integrated AMD GPU, setup does not add the Looped adapter to
+  Qwen3.8-Flash-Next by default. Its two passes run the looped layers twice for each token and grow the KV cache by
+  about half, and the adapter is not measured on the 890M. To turn it on, rewrite the settings with
+  `xestrata --setup --loop on`.
 - For Japanese, `xestrata --setup --draft-vocab ja` gives the draft layer the Japanese and English vocabulary
   (`data/draft_vocab_ja.bin`): the answers do not change and it is a bit faster. The choice is kept by later setups.
 - **The PC is heavy while the model starts:** starting the model reads about 34 GiB of experts into RAM. The first
@@ -433,8 +449,8 @@ record holds: [docs/BENCH.md](docs/BENCH.md). The record is not sent anywhere.
 ## Using it
 
 - **In the browser:** `http://127.0.0.1:8095` (it opens by itself when the model starts): **Chat**, **Images**,
-  **Tools**, **Video**, **Translate**, **Monitor** (the model and the GPU, CPU and RAM) and **About**
-  (the settings and addresses).
+  **Tools** (upscale, fix, mask, remove the background, vectorize to SVG), **Video**, **Translate**, **Monitor**
+  (the model and the GPU, CPU and RAM) and **About** (the settings and addresses).
 - **Chat in the terminal:** `xestrata chat` (`.venv/bin/python chat.py` when installed from the source)
 - **Apps and coding agents:** add it as an "OpenAI-compatible" provider with the base URL
   **`http://127.0.0.1:8095/v1`**. Any API key and model name work. Apps that use Anthropic's API:
@@ -445,7 +461,7 @@ record holds: [docs/BENCH.md](docs/BENCH.md). The record is not sent anywhere.
 - **Showing it a picture:** press **Picture** in the chat page; in `chat.py`, type `/image <path>`; in apps, attach
   it.
 - **Making a picture:** in the Images tab, or ask in the chat ([Image generation](docs/IMAGE.md)).
-- **Images, video and translation:** `/v1/images/generations`, `/v1/videos` and `/v2/translate`; LoRA training
+- **Images, video and translation:** `/v1/images/generations`, `/v1/images/vectorize`, `/v1/videos` and `/v2/translate`; LoRA training
   through `/v1/lora/jobs` ([IMAGE](docs/IMAGE.md#api), [TRANSLATE](docs/TRANSLATE.md),
   [LORA_TRAIN](docs/LORA_TRAIN.md)).
 - **Skills and MCP:** read the bundled skills from outside with `GET /v1/skills` and `GET /v1/skills/<name>`;
@@ -490,6 +506,14 @@ The RAM is not enough. Close other programs, lower `--expert-cache`, or pick a s
 Usually too little RAM (Linux stops the engine). Send the same message again: the engine starts again by itself.
 If it keeps happening, close other programs or lower `--expert-cache`.
 
+**The engine stopped, the log says `gpu-failsafe`, and it does not start again.**
+When a request makes no progress for 60 seconds, or a wait for the GPU lasts over 120 seconds, the engine stops and
+leaves a mark that the GPU hung (`~/.config/xestrata/gpu_hang_<PCI address>.txt`).
+On an integrated GPU such as the 890M the engine then does not open the GPU until the PC starts again, and the server
+does not restart it, so that the whole desktop does not freeze.
+Starting the PC again clears the mark. Without that, check that the GPU works, then delete the mark's file or put
+`XESTRATA_IGNORE_HANG=1` in the engine's environment (the engine's `--clear-hang` clears the mark too).
+
 **It gets slower in the middle of a long generation.**
 The clock is throttled when the GPU reaches 95 degrees. Don't block the laptop's air intake. Raising the APU's
 power limit (PPT) still ends slower on long generations, from the heat (28 W is recommended).
@@ -523,8 +547,10 @@ GPU share one RAM, so **XeStrata-890M uses the whole RAM as the GPU's memory**.
 - **Long texts are read in large pieces** (up to 32,768 tokens at a time). prefill's dense matrix products run on
   the 890M's WMMA, and the experts' products on int8 WMMA.
 
-The two text engines and the image engine's DiTs and VAEs share their parts: the matrix products, the attention,
-the experts' placement and the rest.
+The two text engines and the image engine's DiTs and VAEs share their parts: the matrix products, the attention
+(XeFlash), the Walsh-Hadamard transforms, the experts' placement and the rest.
+So do the check that asks the driver for the kernels' register spills (`--spill-scan`) and the guard on a start
+after the GPU hung (`--clear-hang`).
 Each part is explained in [docs/DETAILS.md](docs/DETAILS.md#how-it-works) (the original XeStrata's explanation).
 
 ## For developers
@@ -570,10 +596,12 @@ number, the licenses, the additional permission under GPL section 7, what goes i
      [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) by Qwen and [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) by Z.ai (both GGUFs by Unsloth);
    - [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) by Thinking Machines (the `.strata` files are upstream [Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)'s).
    - [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) by Qwen (GGUFs by Unsloth), and the version with its refusals removed, [Qwen3.5-9B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive), by HauhauCS;
-   - the other models that came with the original XeStrata: hiruhiru2005, SC117, SenseNova, Preferred Networks
-     (PLaMo 3 Translate), CircleStone Labs and others. Their names and licenses one by one are in the
+   - the other models that came with the original XeStrata: Qwen's Qwen3.8-27B, hiruhiru2005, SC117, yasakani-dev,
+     shibadogcap (Usuzumi), Edge0, Baidu (ERNIE-5.5 and Unlimited-SVG), SaluteDevices (GigaChat 4 37B-A4B),
+     alesha-pro's Looped-Qwen3.8-Flash-Next, sliderforthewin's Looped-Qwen3.8-27B, higa2515's and tamanekokoro's QSA
+     indexers, SenseNova, Preferred Networks (PLaMo 3 Translate), CircleStone Labs and others. Their names and licenses one by one are in the
      [model list](docs/MODELS.md) and [DETAILS' credits](docs/DETAILS.md#credits-and-licenses);
-   - image generation: Qwen's Qwen-Image-2.1, Microsoft's Mage-Flow, RicemanT's MageTrail with Black Forest Labs' Flux2 VAE, Tencent's HunyuanImage 3.0, OpenMOSS's MOSS-Image, and Qwen3-VL and Qwen3.5-9B as the text encoders ([IMAGE](docs/IMAGE.md#licenses)).
+   - image generation: Qwen's Qwen-Image-2.1, Microsoft's Mage-Flow, RicemanT's MageTrail with Black Forest Labs' Flux2 VAE, Tencent's HunyuanImage 3.0, OpenMOSS's MOSS-Image, PrunaAI's P-H3-Image, NVIDIA's Nemotron-Labs-Image-30B-A3B, and Qwen3-VL and Qwen3.5-9B as the text encoders ([IMAGE](docs/IMAGE.md#licenses)).
 
   Each model's own license applies to its files.
 - **Parts it uses:**
@@ -594,7 +622,8 @@ number, the licenses, the additional permission under GPL section 7, what goes i
      attention on AMD GPUs;
    - [py3langid](https://github.com/adbar/py3langid) (BSD-3-Clause): the translation's language detection;
      [mermaid](https://mermaid.js.org/) (MIT): the chat's diagrams;
-   - YASAKANI, Sync-Strata, vLLM-Omni and others the original XeStrata took in ([NOTICE](NOTICE));
+   - YASAKANI, Sync-Strata, Edge0, radiance, vllm-hf-int4-g16-xpu, SageAttention, ai-toolkit, vLLM-Omni, jasontitus's
+     loopedqwen (the looped models' base idea) and others the original XeStrata took in ([NOTICE](NOTICE));
    - [quantscope](https://github.com/1872183316/quantscope) (MIT or Apache-2.0): what `setup.py --inspect` reads a GGUF's contents with;
    - the web app's font, [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1);
    - [KaTeX](https://katex.org/) (MIT), which draws the math in the chat.
@@ -640,8 +669,8 @@ the code that comes from Strata and ggml / llama.cpp (MIT) and the components li
      the licenses of the packages it bundles are in `BUNDLED.md`).
    - The app's font Outfit (`third_party/main/outfit/`): SIL Open Font License 1.1.
    - KaTeX, which draws the math in the chat (`third_party/main/katex/`): MIT.
-   - `third_party/nonfree/`: what is not free software. The original model's chat template and the experimental
-     speed projection's vector, both under the Qwen Community License 1.0.
+   - `third_party/nonfree/`: what is not free software. The original model's chat template, under the Qwen Community
+     License 1.0.
 - **Without `third_party/nonfree/`,** XeStrata still builds and runs. The packages leave it out.
 - **What else the packages carry:** intel/llvm's SYCL runtime (Apache-2.0 WITH LLVM-exception), llama.cpp's gguf-py
   (MIT), oneMath (Apache-2.0), oneDNN (Apache-2.0), AOTriton's library and kernels (MIT; the kernels can carry parts of aiter (MIT), FlyDSL (Apache-2.0) and Triton (MIT)),

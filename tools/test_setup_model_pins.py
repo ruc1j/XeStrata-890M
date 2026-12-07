@@ -99,7 +99,9 @@ class EveryFileIsPinned(unittest.TestCase):
             for name, (size, sha) in files.items():
                 with self.subTest(repo=repo, file=name):
                     self.assertIsInstance(size, int)
-                    self.assertGreater(size, 1000)
+                    # a weight file is large; the JSON beside it (a generation config, a tokenizer's) can be a few
+                    # hundred bytes
+                    self.assertGreater(size, 0 if name.endswith(".json") else 1000)
                     self.assertRegex(sha, HEX)
 
     def test_known_values(self):

@@ -62,6 +62,7 @@ struct GenKeyFields {
     int* probe = nullptr;                 ///< probe=K: the start's measurement's run K (its own lines only)
     long long* hold_n = nullptr;          ///< hold=N:ID (the server's thinking budget, XeStrata-890M): N
     long long* hold_id = nullptr;         ///< ... and ID
+    int* qsa = nullptr;                   ///< qsa=0|1: per-request QSA indexer toggle (Inkling2Loop)
     std::vector<int32_t>* allowed = nullptr;
     std::vector<uint64_t>* img_keys = nullptr;
 };
@@ -141,6 +142,7 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
                     if (ie != he + 1 && *ie == '\0' && hid >= 0) { *f.hold_n = hn; *f.hold_id = hid; }
                 }
             }
+            else if (key == "qsa" && f.qsa) *f.qsa = std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
             else if (key == "allowed" && f.allowed) {
                 f.allowed->clear();
                 for (const char* q = v; *q != '\0';) {

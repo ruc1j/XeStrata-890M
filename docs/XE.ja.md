@@ -26,6 +26,18 @@ CUDA のソースは upstream の Strata（`3ce2523`）に残っていて、Xe �
 量子化したまま int8 で積むエキスパートの積（iq_mmq）は、Intel の XMX（Xe2・Xe-HPG）、NVIDIA の Tensor Core（Turing 以降）、RDNA3・RDNA4 の WMMA で動き、DP4a で積むのは行列エンジンのない GPU だけです。
 int8 の行列エンジンのない Volta は FP16 の経路を使います。
 Qwen3.8 の prompt は xmx_gemm が動く GPU では FP16 の経路のままにします（B70 ではそちらが速い）。
+起動時のログは選ばれた経路とタイルの形（`XMX 8x16x16/16`、`joint_matrix 8x8x16/8`、`WMMA 16x16x16/32`、`DP4a` 等）を併記します。
+
+Arc A シリーズ（Alchemist / DG2）での密な積の実測（Arc A380、128 CU、compute-runtime 26.05、IGC 2.28.4、FP16 / BF16 とも `joint_matrix 8x8x16/8` を報告）:
+
+| 形状（T × N × K） | 型 | DP4a（`XESTRATA_NO_XMX=1`） | 自前 `mma_gemm`（`joint_matrix 8x8x16/8`、free 相当） | oneMKL（contrib 既定） |
+| --- | --- | --- | --- | --- |
+| 4096 × 2560 × 2560 | FP16 | 20.08 ms（2.67 TFLOPS） | 12.23 ms（4.39 TFLOPS） | 5.20 ms（10.33 TFLOPS） |
+| 4096 × 2560 × 2560 | BF16 | 20.91 ms（2.57 TFLOPS） | 12.23 ms（4.39 TFLOPS） | 5.16 ms（10.40 TFLOPS） |
+| 4096 × 10240 × 2560 | FP16 | 84.32 ms（2.55 TFLOPS） | 48.37 ms（4.44 TFLOPS） | 13.77 ms（15.60 TFLOPS） |
+| 4096 × 10240 × 2560 | BF16 | 88.23 ms（2.43 TFLOPS） | 48.36 ms（4.44 TFLOPS） | 13.72 ms（15.65 TFLOPS） |
+
+`iq_mmq_parity --bench`（16 エキスパート × 256 行）では、`llmjp-q4_k_m` が int8 XMX 24.21 ms 対 DP4a 40.22 ms、FP16 `joint_matrix 8x8x16/8` 30.79 ms 対 DP4a 33.38 ms、`ornith-q4_k_m` が int8 XMX 13.23 ms 対 DP4a 18.55 ms でした。
 
 小さい GPU は B70 を小さく見せて確かめます。
 `STRATA_VRAM_LIMIT_MIB` はエンジンから見える VRAM を、`STRATA_MAX_ALLOC_MIB` は想定する最大の確保量を制限し、
@@ -184,6 +196,46 @@ Qwen3.8-Flash-Next の decode の 1 窓を段ごとに測り、段ごとに速�
 - hc write の 16 バイトの読み書き: 見込みが 0.4% ほどです。
 - エキスパートの prefill を FP16 にほどいて積む形: 890M のモデルの量子化形式には専用のコードブックが要り、780M では差がありませんでした。
 - decode の細かいカーネルの切り替え: 890M の decode は帯域で決まり、見込みが小さいと判断しました。
+
+## 上流の XeStrata の取り込み（xe0.2.23-1 まで）
+
+上流の XeStrata（MistVVK/XeStrata）の main を、前回の aadd4f9fe の次から 2026-12-04 の e6dc3f07f（xe0.2.23-1）まで merge しました（2026-12-07）。
+上流自身のコミットは 1,142 件です。
+上流は Strata を 0.2.23 まで取り込んでいて、この fork は 0.2.25 まで自分で移してあります。
+衝突したのは 99 ファイルです。
+
+入った主なものは次のとおりです。
+
+- prefill: 測った選択をディスクに残す tune cache（`XESTRATA_TUNE_CACHE=0` で止まります）、会話のチェックポイントの非同期の保存、長い prefill が短い要求に順番を譲ること、DeltaNet の前処理の融合、prefill の VRAM の予算、RDNA の WMMA で積むエキスパートの int8 の積の新しい本体（ローカルメモリーの二重バッファ）、密な積の K の開始位置のずらし。
+- decode: 推測の木（`XESTRATA_OMEGA`）、コピーと組み合わせる下書き、MTP の下書きをデバイスで続けて出す形、結合した下書きの標本化の既定化、KV の既定の i6r（回転した 6 ビット）。
+- モデルと機能: Qwen3.8-Flash-Next の Looped アダプター（`--loop-ckpt`）、PQ2_0、PlainModel への統合（ERNIE 5.5、GigaChat 4 など）、Qwen3.8-27B、画像の P-H3-Image と Nemotron-Labs-Image、画像を SVG にする道具、拒否の方向を取り除く制御ベクトル（setup の既定でオン）、GPU のフェイルセーフ（ハングの印と `--clear-hang`）。
+- ビルド: GPU ごとのデバイスのコードを共有ライブラリー（`libxestrata_dev_*.so`）に分けました。エキスパートの int8 の積は 15 個の翻訳単位に分かれました。
+- 上流は `src/inkling2` を消しました。Inkling-2-Mini は plain のエンジンで動きます。
+
+fork の形を残したものは次のとおりです。HIP の統合 GPU であることは、デバイスの報告から決めます。
+
+- 推測の木: HIP の統合 GPU では既定で使いません（`XESTRATA_OMEGA=2` で使えます）。890M の 6 チャットでは、木ありで 34.2 tok/s、木なしで 41.8 tok/s でした。木の枝の行は窓を広げ、1 行ごとに費用がかかります。fork の費用の規則は割に合わない行を窓に入れないように決めていました。
+- HC の up の積の整数の腕（`XESTRATA_GR_UP_DP4A`）: HIP の統合 GPU では `=1` のときだけ使います。上流は実行中に時間を測って腕を選ぶので、890M の 6 チャットの答えが起動ごとに変わりました。速さは揺れの中でした。
+- KV: HIP の統合 GPU でのエンジンの既定は FP16 のままです。setup は統合 AMD GPU では 8K を超える文脈で int8 を渡します。上流の既定は i6r です。fork の prompt の注意（`PA_FAST`）が読めるのは FP16、int8、q4_0 だけです。i6r では 3,378 トークンの prefill が 324.3 tok/s、int8 では 327.7 tok/s で、decode の速さは同じでした。
+- QSA の decode の注意: ゲートと q8_1 を merge の起動にまとめる形、塊を細かく分けない形、per-cell の点数を使わない形、AMD のシャッフルを残しました。MTP の下書きの層の注意は既定では fork の `qsa_decode_attn_gate_q8_batch` を使います。`XESTRATA_QSA_MERGE_FUSE=0` のときと、回転した K/V（`XESTRATA_KV_ROT`、i4r）のときは、上流の `qsa_dense_attn_batch` を使います。
+- BF16 の GEMV の 1 行の形: HIP の統合 GPU では work-group の形のままです（`XESTRATA_MMVF_T1` で選べます）。上流が時間を測って選ぶ vec2 の形では、同じトークンの行が 1 行の窓と数行の窓でビットが違いました。そのため 890M の答えが窓の大きさに従い、起動ごとに変わりました。
+- 下書きの罰則（`XESTRATA_DRAFT_PENALTY`）: 未設定のときはデバイスに尋ね、HIP の統合 GPU で入ります。上流は結合した下書きの標本化をすべての GPU で既定にしました。
+- router の top-10: 上流の CED-MoE を入れ、AMD のシャッフルを残しました。
+- prefill の密な射影: 上流の新しい本体とタイルの選び方を使います。fork の 128 行のタイルを上流の本体に載せると、2,048 行の積が 2 倍遅くなりました（スタックに 272 バイト）。down の行を FP16 で書く形（`PF_DM16`）と、gfx1150 で本体を 1 回だけ呼ぶ形は残しました。上流の E1 Fast Path 1 は HIP の統合 GPU では `XESTRATA_GPU_ROUTER_GROUP=1` のときだけ使います。
+- 状態だけを持つ層（KVA）の DeltaNet の再帰: HIP の統合 GPU では、1 トークンずつ計算します。上流が時間を測って選ぶ塊の走査は、890M では汎用の形が選ばれ、状態の誤差が 3.7e-4 でした（1 トークンずつでは 3.6e-6、試験の基準は 1e-4）。`XESTRATA_GDN_CHUNKED=1` で塊の走査を使えます。
+- tail skip: 未設定ではオフのままです。`XESTRATA_ROUTE_TAIL_SKIP=auto` で、上流の重みの上限つきの規則（順位 8、重みの上限 0.15、両端の 4 層は飛ばさない）を使います。上流は未設定を `auto` にしました。
+- GPU のフェイルセーフ: HIP の統合 GPU では、serve の見張りが止めたときと、`XESTRATA_GPU_WAIT_LIMIT_S` を超えて待ったときは、ハングの印を残しません。serve はエンジンを再起動します。デバイスを失ったときは上流と同じで、印を残して止まります（リブートか `--clear-hang` まで起動しません）。
+- エキスパートの RAM の層: 上流は統合 GPU では作りません。fork は GPU のキャッシュの横に作るときだけ断ります。
+- setup: 統合 AMD GPU では Qwen3.8-Flash-Next に Looped アダプターを既定で付けません（`--loop on` で付きます）。2 回のパスでトークンごとにループの層を 2 回通し、KV も約 1.5 倍になります。890M では測っていません。
+- DFlash2: 行列がすべて Q4_0 で 16 列までの積は fork のカーネルを使い、それ以外は上流の融合した起動を使います。
+
+890M での merge 前（0a732cb2c）との比較は次のとおりです（IQ2_XS、`--spec 4`、KV int8、どれも merge 前、merge 後の順）。
+
+- decode: 6 チャットの greedy で 3 周の平均 42.46 対 41.08 tok/s です。答えは 6 つとも merge 前と違う言い回しになり、merge 後どうしでは 3 周とも同じです。窓の大きさを固定の表で決める `--deterministic` で比べると、同じ大きさの窓の時間は同じでした（平均 4.44 行の窓で 73.0 対 72.4 ms）。差は、文面が変わって 1 窓で受け入れる下書きが変わった分です。
+- prefill: 3,378 トークンで 344.5、330.5 対 324.5、325.0 tok/s、14,456 トークンで 335.5、334.9 対 321.9、321.6 tok/s です。差のほとんどは IQ2_XS のエキスパートの int8 の積です。上流の新しい本体では、fork の格子の表をローカルメモリーに置く形が外れました（`iq_mmq_parity --bench` の 8 行で 542 対 753 us）。
+- 長い prompt のあとの答え: 3,378 トークンと 14,456 トークンの prompt のあとの 64 トークンは、merge 前と同じです。
+
+確かめたこと: free と contrib-llvm のビルド、CTest（274 本のうち 14 本が skip、ほかは通ります）、serve の Python の試験（1,957 本、28 本は skip）、tools の試験（799 本、30 本は skip）、merge が新しく足した lint の指摘がないこと。CTest で skip したのは、Windows 専用の 1 本、統合 GPU にエキスパートの RAM の層がない 1 本、2 枚目の GPU が要る 1 本と、この機械にないモデル、パック、torch、試験の材料が要る 11 本です。
 
 ## 上流の XeStrata の取り込み（2026-11-25 の main まで）
 
@@ -708,7 +760,7 @@ upstream の Strata v0.2.8 から v0.2.20（`a34979fc94f3d126b9bb8210f4ad3113456
 - serve: ツール呼び出しの閉じタグ・コードの囲み・名前空間と Anthropic のツール検索を扱います。要求の停止やエラー後の処理、画像の読み手が使えない場合の CPU への切り替えも直しました。
 - setup と道具: ダウンロードの範囲の検査を再試行し、固定したファイルをハッシュで確かめます。パックの保存先の空き容量を調べ、GGUF の整数テンソルも読みます。
 - エンジン: 会話のキャッシュの退避で空いた RAM を返し、エキスパートの共有領域と PLE の固定を直しました。バッチのサンプリング、下書きの窓と長い文脈にも対応を足しました。
-- XeStrata の共通部品にはトレリス符号の K/V、固定小数点の積、層ごとの VRAM 予算と流す道を加えました。DeltaNet の塊の走査は `XESTRATA_GDN_CHUNKED=1` で選べます。
+- XeStrata の共通部品にはトレリス符号の K/V、固定小数点の積、層ごとの VRAM 予算と流す道、XeFlash 共有 KV マルチクエリ復号、レジスタ完結のサブグループ Walsh-Hadamard 変換、ウェーブ占有率駆動の `native_mmvq`/`iq_gemv` 行数選択、64 行適応 Copy+Hybrid 推測、3 社 GPU 共通の `--spill-scan` / GPU フェイルセーフ（`--clear-hang`）を加えました。DeltaNet の塊の走査は `XESTRATA_GDN_CHUNKED=1` で選べます。
 - upstream のアプリ・ターミナル・Mac・Metal は、XeStrata の対象でないため移していません。upstream の CUDA と HIP の専用カーネルは、共通の SYCL の部品を使うためそのまま移していません。
 
 Edge0-120B-NVFP4 の prefill / decode（tok/s）です。小さい構成は VRAM の上限を設定しています。「前」は一時領域の修正前の測定です。RX の 8192 MiB 相当は枠を前後で揃えた serve の測定、ほかは CLI です。
@@ -1162,7 +1214,7 @@ nonfree のビルドの 4 トークンの窓は Intel のランタイムの中�
 
 - BIOS: 単体の GPU では Above 4G Decoding と Re-Size BAR を有効にし、CSM を無効にします。
   そうしないと B70 の BAR が割り当てられず、xe ドライバーがつながりませんでした。
-- GPU の選び方: GPU を 1 枚使います（層の分割では複数、[MULTIGPU](MULTIGPU.ja.md#gpu-の番号)）。Intel の GPU は Level Zero、NVIDIA の GPU は CUDA のバックエンドを通します（OpenCL は同じ Intel の GPU を重ねて見せるので使いません）。
+- GPU の選び方: GPU を 1 枚使います（層の分割では複数、[MULTIGPU](MULTIGPU.ja.md#層の分割と補助キャッシュ)）。Intel の GPU は Level Zero、NVIDIA の GPU は CUDA のバックエンドを通します（OpenCL は同じ Intel の GPU を重ねて見せるので使いません）。
   メーカー名やデバイス ID では選ばず、報告される能力で選びます。
   32 幅のサブグループ、FP16、デバイスとホストの USM が必要です。
   実行ファイルがその GPU 向けのコードを持たないとき（`STRATA_CUDA_ARCHS` なしのビルドと NVIDIA の GPU など）も断ります。
@@ -1191,6 +1243,7 @@ nonfree のビルドの 4 トークンの窓は Intel のランタイムの中�
   登録に memlock の上限は要りません（B70 で、上限 8 MiB のまま 47.46 GiB のアリーナを登録できました）。
   Level Zero の登録（xe や i915 の userptr）はページを固定せずに追いかけるので、メモリの compaction がページを 1 つ動かすと、ドライバーは次のコピーで登録全体を GPU に写し直します（#42）。
   そのため詰め終えたアリーナは、`vm.compact_unevictable_allowed` が 0 なら `mlock` し（`locked_bytes`）、そうでなければ io_uring の固定バッファで固定します。
+  Docker（`EPERM`）や素の `podman run`（`ENOSYS`）の既定 seccomp プロファイルは io_uring を禁じるため、コンテナでは公式の Podman compose 手順（同梱の `seccomp-io_uring.json` を適用）または Incus（LXC、既定で許可）を使うか、ホスト側で `vm.compact_unevictable_allowed=0` と `--ulimit memlock=-1` を設定してください（塞がれているときは警告を出して起動を続けます）。
   共有のアリーナ（memfd）は固定しても動かされるので、`mlock` と `vm.compact_unevictable_allowed=0` でだけ守れます。どちらも memlock の上限がアリーナの分要ります。
 - **デバイスの能力に合わせる**: カーネルはデバイスの報告に従います。
   1024 個のワークアイテムのワークグループは、それを受け付けるデバイスでだけ使います（UHD 770 は 512 まで）。

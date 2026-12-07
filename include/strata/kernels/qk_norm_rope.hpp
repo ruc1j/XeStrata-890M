@@ -395,6 +395,105 @@ sycl::event qk_norm_rope(sycl::queue& q, const Shape& sh, const In in, const Ang
     return norm ? go.template operator()<false, false, true>() : go.template operator()<false, false, false>();
 }
 
+/// Split 2D NeoX rotation (independent `rotate_half` on each axial half of the rotated head channels):
+/// For `n_rot` divisible by 4 (`half = n_rot / 2`, `quarter = n_rot / 4`), pairs `p in [0, quarter)` rotate columns
+/// `(p, p + quarter)` (axis 0, e.g. height) and pairs `p in [quarter, half)` rotate columns
+/// `(half + (p - quarter), half + (p - quarter) + quarter)` (axis 1, e.g. width), using `ang.row(t)` at pair index
+/// `p`.  Supports optional RMSNorm (`sh.wq`/`sh.wk`) and `v` head copy (`sh.values`), keeping existing `qk_norm_rope`
+/// paths untouched.
+template <int WHICH, bool ROPE_FIRST, bool NORM, class In, class Ang, class Out>
+inline void qk_head_split_2d(const sycl::sub_group& sg, const In& in, const Ang& ang, const Out& out, const float* w,
+                             float eps, int64_t t, int64_t head, int64_t hd64, int64_t n_rot64, bool tail) {
+    const int lane = static_cast<int>(sg.get_local_linear_id());
+    const int hd = static_cast<int>(hd64), n_rot = static_cast<int>(n_rot64);
+    const int half = n_rot / 2, quarter = n_rot / 4;
+    const auto x = in.head(WHICH, t, head);
+    const auto y = out.out_head(WHICH, t, head);
+    const auto rot = ang.row(t);
+    float r = 1.f;
+    if (NORM) {
+        float ss = 0.f;
+        for (int p = lane; p < half; p += static_cast<int>(kLanes)) {
+            const int i0 = p < quarter ? p : (half + (p - quarter));
+            const int i1 = i0 + quarter;
+            const float a = x(i0), b = x(i1);
+            ss += a * a + b * b;
+        }
+        for (int d = n_rot + lane; d < hd; d += static_cast<int>(kLanes)) {
+            const float a = x(d);
+            ss += a * a;
+        }
+        r = 1.f / sycl::sqrt(sycl::reduce_over_group(sg, ss, sycl::plus<float>()) / static_cast<float>(hd) + eps);
+    }
+    for (int p = lane; p < half; p += static_cast<int>(kLanes)) {
+        const int i0 = p < quarter ? p : (half + (p - quarter));
+        const int i1 = i0 + quarter;
+        float a = x(i0), b = x(i1), c, s;
+        rot(p, c, s);
+        if (ROPE_FIRST) {
+            const float a2 = a * c - b * s, b2 = a * s + b * c;
+            a = NORM ? a2 * r * w[i0] : a2;
+            b = NORM ? b2 * r * w[i1] : b2;
+        } else {
+            if (NORM) {
+                a = a * r * w[i0];
+                b = b * r * w[i1];
+            }
+            if (Ang::on) {
+                const float a2 = a * c - b * s;
+                b = a * s + b * c;
+                a = a2;
+            }
+        }
+        y(i0, a);
+        y(i1, b);
+    }
+    if (!tail) return;
+    for (int d = n_rot + lane; d < hd; d += static_cast<int>(kLanes)) {
+        const float a = x(d);
+        y(d, NORM ? a * r * w[d] : a);
+    }
+}
+
+template <bool ROPE_FIRST, bool NORM, class In, class Ang, class Out>
+sycl::event rope_2d_split_neox_t(sycl::queue& q, const Shape& sh, const In in, const Ang ang, const Out out) {
+    const int64_t hd = sh.head_dim, n_rot = sh.n_rot > 0 ? sh.n_rot : hd;
+    const int64_t qh = sh.q_heads, kvh = sh.kv_heads, nh = std::max(qh, kvh), n = sh.T * nh;
+    const float *wq = sh.wq, *wk = sh.wk, eps = sh.eps;
+    const bool values = sh.values, tail = sh.tail || NORM;
+    return q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>((n + kJobs - 1) / kJobs * kJobs * kLanes)),
+                          sycl::range<1>(static_cast<size_t>(kJobs * kLanes))),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const auto sg = it.get_sub_group();
+            const int64_t job = static_cast<int64_t>(it.get_group_linear_id()) * kJobs +
+                                static_cast<int64_t>(sg.get_group_linear_id());
+            if (job >= n) return;
+            const int64_t t = job / nh, h = job - t * nh;
+            if (h < qh) qk_head_split_2d<0, ROPE_FIRST, NORM>(sg, in, ang, out, wq, eps, t, h, hd, n_rot, tail);
+            if (h < kvh) {
+                qk_head_split_2d<1, ROPE_FIRST, NORM>(sg, in, ang, out, wk, eps, t, h, hd, n_rot, tail);
+                if (values) {
+                    const auto x = in.head(2, t, h);
+                    const auto y = out.out_head(2, t, h);
+                    for (int d = static_cast<int>(sg.get_local_linear_id()); d < static_cast<int>(hd);
+                         d += static_cast<int>(kLanes))
+                        y(d, x(d));
+                }
+            }
+        });
+}
+
+template <class In, class Ang, class Out>
+sycl::event rope_2d_split_neox(sycl::queue& q, const Shape& sh, const In in, const Ang ang, const Out out) {
+    const bool norm = sh.wq != nullptr || sh.wk != nullptr;
+    if (sh.rope_first)
+        return norm ? rope_2d_split_neox_t<true, true>(q, sh, in, ang, out)
+                    : rope_2d_split_neox_t<true, false>(q, sh, in, ang, out);
+    return norm ? rope_2d_split_neox_t<false, true>(q, sh, in, ang, out)
+                : rope_2d_split_neox_t<false, false>(q, sh, in, ang, out);
+}
+
 // ---- the backward (a training step's), FP32 rows [T][heads][head_dim] in and out.  Normed first (rope_first false):
 // z = x r w, y = R z, so dz = R^T dy and dx = r (dz w - x^ mean(dz w x^)) with x^ = x r, and dw += dz x^.  Rotated
 // first: z = R x, y = z r w (r the same: the rotation keeps the sum of squares), so dz = r (dy w - z^ mean(dy w z^)),
@@ -551,6 +650,31 @@ sycl::event qk_norm_rope_bwd(sycl::queue& q, const Shape& sh, const float* xq, c
     if (sh.rope_first) return norm ? go.template operator()<false, true, true>()
                                    : go.template operator()<false, true, false>();
     return norm ? go.template operator()<false, false, true>() : go.template operator()<false, false, false>();
+}
+
+/// Register-resident NeoX RoPE on a 32-lane sub-group holding contiguous slices d = lane * VPL + k (VPL = HD / 32,
+/// HALF = n_rot / 2).  Every lane calls permute_group_by_xor uniformly with PARTNER_XOR = HALF / VPL, rotating pairs
+/// (p, p + HALF) in FP32 with zero SLM and leaving tail columns d >= 2 * HALF untouched.
+template <int HD, int VPL, int HALF, class Rot>
+inline void rope_sub_group_neox(const sycl::sub_group& sg, int lane, float (&y)[VPL], const Rot& rot) {
+    static_assert(HD == 32 * VPL && HALF > 0 && (HALF % VPL) == 0 && (HALF / VPL) < 32,
+                  "HALF / VPL must be a sub-group XOR distance in {1, 2, 4, 8, 16}");
+    constexpr int PARTNER_XOR = HALF / VPL;
+    static_assert((PARTNER_XOR & (PARTNER_XOR - 1)) == 0, "PARTNER_XOR must be a power of two");
+    const int d0 = lane * VPL;
+#pragma unroll
+    for (int k = 0; k < VPL; ++k) {
+        const float self = y[k];
+        const float partner = sycl::permute_group_by_xor(sg, self, (size_t) PARTNER_XOR);
+        const int d = d0 + k;
+        if (d < 2 * HALF) {
+            const bool first = d < HALF;
+            const int p = first ? d : (d - HALF);
+            float c, s;
+            rot(p, c, s);
+            y[k] = first ? (self * c - partner * s) : (partner * s + self * c);
+        }
+    }
 }
 
 }  // namespace strata::kernels::qk

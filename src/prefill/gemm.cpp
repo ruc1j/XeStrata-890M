@@ -8,8 +8,12 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/platform/downgrade.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/kernels/cublaslt_gemm.hpp"
+#include "strata/kernels/fp8_gemm.hpp"
 #include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/rows_i8.hpp"
+#include "strata/kernels/rows16.hpp"
+#include "strata/kernels/rad_ops.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
@@ -18,6 +22,8 @@
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/timed_choice.hpp"
+#include "strata/core/tune_cache.hpp"
+#include "strata/core/vram_budget.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/rows_cols.hpp"
 #include "strata/platform/env.hpp"
@@ -25,13 +31,10 @@
 #if STRATA_ONEMATH
 #include "strata/kernels/matrix_report.hpp"
 #include <oneapi/math/blas.hpp>
-#include <chrono>
 #include <filesystem>
 #include <future>
 #include <map>
-#include <functional>
 #include <type_traits>
-#include <vector>
 #if defined(_WIN32)
 #define NOMINMAX
 #ifndef WIN32_LEAN_AND_MEAN
@@ -49,6 +52,7 @@
 #include <type_traits>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -56,6 +60,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <vector>
 
 namespace strata::prefill {
 
@@ -74,12 +79,12 @@ void training_gemm(const char* kind, const char* path, int64_t t, int64_t n, int
                      (long long) t, (long long) n, (long long) k, (long long) batch, path);
 }
 
-#if STRATA_ONEMATH
 bool env_on(const char* name) {
     const char* v = strata::env_get(name);
     return v != nullptr && std::strtol(v, nullptr, 10) != 0;
 }
 
+#if STRATA_ONEMATH
 struct Trial {
     std::string why;   // empty when oneMath took the products
     bool bf16 = true;
@@ -194,12 +199,26 @@ Backend backend(const sycl::device& dev) {
 // Y[T, N] row-major is Y^T[N, T] column-major (ld ldy) = W^T . X^T, with row-major W[N, K] read as the transpose of a
 // column-major K x N and X[T, K] as a column-major K x T.  beta 0 leaves Y unread.
 template <class E>
-void product(sycl::queue& q, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
-             int64_t ldy, bool accumulate) {
+void om_product(sycl::queue& q, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                int64_t ldy, bool accumulate) {
     namespace om = oneapi::math;
     om::blas::column_major::gemm(q, om::transpose::trans, om::transpose::nontrans, N, T, K, 1.0f,
                                  reinterpret_cast<const E*>(W), K, reinterpret_cast<const E*>(X), K,
                                  accumulate ? 1.0f : 0.0f, Y, ldy);
+}
+
+template <class E>
+void product(sycl::queue& q, void* stream, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
+             int64_t K, int64_t ldy, bool accumulate) {
+#if defined(STRATA_CUDA_CUBLASLT)
+    if (strata::kernels::cublaslt_dense_f32(std::is_same_v<E, oneapi::math::bfloat16>, X, W, Y, T, N, K, ldy,
+                                            accumulate, stream)) {
+        return;
+    }
+#else
+    (void) stream;
+#endif
+    om_product<E>(q, X, W, Y, T, N, K, ldy, accumulate);
 }
 
 template <class E>
@@ -208,8 +227,14 @@ bool blas(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, 
     sycl::queue& q = core::Runtime::get().stream(stream);
     const Backend b = backend(q.get_device());
     if (!b.blas || (std::is_same_v<E, oneapi::math::bfloat16> && !b.bf16)) return false;
+#if defined(STRATA_CUDA_CUBLASLT)
+    if (strata::kernels::cublaslt_dense_f32(std::is_same_v<E, oneapi::math::bfloat16>, X, W, Y, T, N, K, ldy,
+                                            accumulate, stream)) {
+        return true;
+    }
+#endif
     try {
-        product<E>(q, X, W, Y, T, N, K, ldy, accumulate);
+        om_product<E>(q, X, W, Y, T, N, K, ldy, accumulate);
         return true;
     } catch (const oneapi::math::exception& e) {
         platform::downgrade("gemm.onemath", std::string("oneMath: ") + e.what() + "; the prompt's matrix products take "
@@ -219,15 +244,43 @@ bool blas(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, 
         return false;
     }
 }
-// The dense products XeStrata's own kernels can take in place of oneMath's library: X . W^T in FP16 and in BF16, and
-// X . W with W as it is (FP16; a training step's dgrad).
+#endif
+
+// The dense products XeStrata's own kernels can take in place of a library: X . W^T in FP16 and in BF16, and X . W
+// with W as it is (FP16; a training step's dgrad).
 enum class Own { f16 = 0, bf16 = 1, kn = 2 };
+// Whether oneMath's library takes products of kind `k` on `dev` (none in the free mode).
+bool lib_takes([[maybe_unused]] const sycl::device& dev, [[maybe_unused]] Own k) {
+#if STRATA_ONEMATH
+    const Backend b = backend(dev);
+    return b.blas && (k != Own::bf16 || b.bf16);
+#else
+    return false;
+#endif
+}
 
-// own_first's choices: by GPU, then by the product's kind, its rows' power-of-two class, N and K (in the process-local timed cache)
-core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, bool> g_own;
+// The dense products' three ways: XeStrata's own kernels (xmx_gemm, gemm_kn), oneMath's library, oneDNN's matmul
+// (kernels::onednn_dense / onednn_dense_ex, Intel GPUs in a build with oneDNN, both modes).
+enum class Pick { own, lib, dnn };
+// Whether oneDNN's matmul is a candidate on `stream`'s GPU (not with XESTRATA_NO_BLAS=1)
+bool dnn_candidate(void* stream) {
+    static const bool off = env_on("NO_BLAS");
+    return !off && strata::kernels::onednn_dense_ok(stream);
+}
+struct Choice {
+    Pick pick = Pick::own;
+    Pick without_dnn = Pick::own;   // what a queue recording a graph takes in its place (oneDNN's are not recorded)
+};
 
-// Whether a product of kind `k` and shape T x N x K on `stream`'s GPU takes XeStrata's own kernels (mma_gemm) before
-// oneMath's library: the faster of the two, `own` and `lib` (each runs the product itself, into its own output), timed
+// own_first's choices: by GPU, then by kind, row band, N, K and scratch cap
+core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t, int64_t>, Choice> g_own;
+// batch_ex_pick's choices: by GPU, then by transpose bits, rows' class, N, K, batch interleaved-stride flag, and scratch cap
+core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t, int64_t, bool, int64_t>, Pick> g_batch_ex;
+// last timed trial end (shared by own_first and batch_ex_pick to warm up idle GPU clocks)
+std::atomic<int64_t> g_last_trial_ns{0};
+
+// What takes a product of kind `k` and shape T x N x K on `stream`'s GPU: XeStrata's own kernels (mma_gemm) or
+// oneMath's library, the faster of the two, `own` and `lib` (each runs the product itself, into its own output), timed
 // the first time a product of that kind, N, K and rows' power-of-two class comes, and kept for the GPU (the own
 // kernels 5% faster or more; the RTX 4070 took them for its small-N products: 1016 x 512 x 2560 at 44.9 TFLOPS against
 // cuBLAS's 35.2, the large ones staying with cuBLAS at 55-63 against 47-51).  One shape for
@@ -238,57 +291,203 @@ core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, bool> g_o
 // choice already made for the class and otherwise the library.  XESTRATA_BLAS=1 keeps the library; without one (the
 // trial failed, or XESTRATA_NO_BLAS=1) the products take the own kernels anyway.
 //
+// On an Intel GPU in a build with oneDNN, oneDNN's matmul (`dnn`, false where it does not take the shape) is timed in
+// the same trial at every row size: the free mode's one library for these products (none before it: its products took
+// the own kernels throughout), and beside oneMath's library both where the own kernels are timed (mma_gemm's GPUs:
+// three-way) and where they are not (Intel's XMX GPUs with oneMKL: two-way oneMKL vs oneDNN).  On ties (within 5%),
+// oneDNN is preferred over oneMath; oneMath wins when 5% faster or more, and the own kernels win when 5% faster or more
+// than the best library.  Before timing after an idle gap, the trial warms up the GPU clock so cold P-states do not
+// bias or jitter the measurement.  XESTRATA_BLAS=1 takes oneDNN's in the free mode and oneMath's where oneMath is
+// present; XESTRATA_NO_BLAS=1 takes neither library.
+//
 // The choice is made per start, and the library's speed moves between starts: on the RX 9060 XT the same BF16 product
 // (4096 x 320 x 10240) measured 13.1 to 25.5 TFLOPS through rocBLAS while XeStrata's kernels held at 16.8-21.3, and a
 // class near the two paths' speed changed sides from start to start, taking the answer's last bits with it (2026-11-14:
 // the same binary and settings split a 64K greedy answer at token 18).  The library's own fast and slow states gave the
 // same bits.  A run whose answer must be the same every time takes the own kernels throughout: XESTRATA_NO_BLAS=1.
-bool own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measure, const std::function<void()>& own,
-               const std::function<void()>& lib) {
+//
+// Timed on at most kRepRows rows (QSAGDN-G3, 2026-11-26): a product of more rows takes the choice of the kRepRows class,
+// measured on the first kRepRows rows of X and Y (the full product follows and writes them again).  Measured on all its
+// rows, a 32K prompt's first products spent 953 ms of the RX 9060 XT's prefill in the trials (each shape three times
+// each way, rocBLAS the faster every time): the GDN and QSA projections' whole gap to upstream's.
+// Decode, short prefill, and large chunk occupy different kernels. Adjacent powers of two in a band share a trial.
+int64_t rows_bucket(int64_t rows) {
+    return rows <= 16 ? 16 : rows <= 256 ? 256 : rows <= 1024 ? 1024 : 4096;
+}
+constexpr int64_t kRepRows = 4096;
+Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, int64_t scratch_mib, bool measure,
+               const std::function<void(int64_t)>& own, const std::function<void(int64_t)>& lib,
+               const std::function<bool(int64_t)>& dnn) {
     static const bool library = env_on("BLAS");
     const XmxType t = k == Own::bf16 ? XmxType::bf16 : XmxType::f16;
-    if (library || !strata::kernels::mma_products(t, k == Own::kn)) return false;
     sycl::queue& q = core::Runtime::get().stream(stream);
     const sycl::device dev = q.get_device();
-    const Backend b = backend(dev);
-    if (!b.blas || (k == Own::bf16 && !b.bf16)) return true;
-    int rows = 0;
-    while (((int64_t) 1 << rows) < T) ++rows;
-    const auto key = std::make_tuple((int) k, rows, N, K);
-    if (const auto found = g_own.get(dev, key)) return *found;
     namespace sx = sycl::ext::oneapi::experimental;
-    if (!measure || q.ext_oneapi_get_state() == sx::queue_state::recording) return false;
-    // each once first (its kernels' build, the library's load), then the two in turn, the fastest of each kept: the
-    // mean of three runs, one after the other, moved a shape from run to run, and the image with it (the RTX 4070,
-    // Mage-Flow's 1024 x 384 x 384: the library 13.9 or 20.0 TFLOPS from start to start, 2026-11-11)
-    double own_s = 0, lib_s = 0;
+    const bool recording = q.ext_oneapi_get_state() == sx::queue_state::recording;
+    const bool lib_ok = lib_takes(dev, k), mma = strata::kernels::mma_products(t, k == Own::kn);
+    const bool own_ok = !lib_ok || mma || (k != Own::kn && T <= 256 && strata::kernels::xmx_available(t));
+    if (lib_ok && library) return Pick::lib;
+    const int64_t rows = rows_bucket(T);
+    const bool dnn_ok = !recording && !core::no_onednn_scope() && dnn_candidate(stream) && (!measure || dnn != nullptr);
+    if (library) return dnn_ok ? Pick::dnn : Pick::lib;
+    if (!own_ok && !dnn_ok) return Pick::lib;
+    if (!lib_ok && !dnn_ok) return Pick::own;
+    const int64_t trial_rows = std::min(T, kRepRows);
+    const auto key = std::make_tuple((int) k, rows, N, K, scratch_mib);
+    auto available = [&](Choice c) {
+        const Pick best = c.pick == Pick::dnn && !dnn_ok ? c.without_dnn : c.pick;
+        if (best == Pick::lib && !lib_ok) return Pick::own;
+        if (best == Pick::own && !own_ok) return Pick::lib;
+        return best;
+    };
+    if (const auto found = g_own.get(dev, key)) return available(*found);
+    if (!measure || recording || core::timing_depth != 0) return lib_ok ? Pick::lib : Pick::own;
+    const core::TuneCache cache(q, scratch_mib);
+    const auto disk_key = core::tune_fields({(int) k, rows, N, K});
+    int64_t saved[2];
+    if (const auto value = cache.get("gemm.own", disk_key);
+        value && core::parse_tune_fields(*value, saved) && saved[0] >= 0 && saved[0] <= (int) Pick::dnn &&
+        saved[1] >= 0 && saved[1] <= (int) Pick::lib) {
+        const Choice c{(Pick) saved[0], (Pick) saved[1]};
+        return available(g_own.put(dev, key, c));
+    }
+    // each once first (its kernels' build, the library's load), then a short clock warm-up if the GPU has been idle,
+    // then the two (or three) in turn, the fastest of each kept: without the warm-up an idle GPU clocks up mid-trial
+    // (B70 4096 x 10240 x 2560 at 67 TFLOPS vs 156 steady-state; A380 small shapes oscillating between two P-states).
+    std::vector<core::TimedCandidate> runs;
+    int own_i = -1, lib_i = -1, dnn_i = -1;
+    if (own_ok) { own_i = (int) runs.size(); runs.push_back({[&] { own(trial_rows); return true; }}); }
+    if (lib_ok) { lib_i = (int) runs.size(); runs.push_back({[&] { lib(trial_rows); return true; }}); }
+    if (dnn_ok) { dnn_i = (int) runs.size(); runs.push_back({[&] { return dnn(trial_rows); }}); }
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t prev_ns = g_last_trial_ns.load(std::memory_order_relaxed);
+    const double warm_s = (prev_ns == 0 || (now_ns - prev_ns) > 50'000'000LL) ? 0.10 : 0.015;
+    double own_s = 0, lib_s = 0, dnn_s = 0;
     try {
-        const auto measured = core::timed_choice({{[&] { own(); return true; }}, {[&] { lib(); return true; }}},
-                                                 [&] { q.wait_and_throw(); });
-        own_s = measured.seconds[0];
-        lib_s = measured.seconds[1];
+        const auto measured = core::timed_choice(runs, [&] { q.wait_and_throw(); }, 5, 1.05, warm_s);
+        if (own_i >= 0) own_s = measured.seconds[(size_t) own_i];
+        if (lib_i >= 0) lib_s = measured.seconds[(size_t) lib_i];
+        if (dnn_i >= 0) dnn_s = measured.seconds[(size_t) dnn_i];
     } catch (const std::exception& e) {
         std::fprintf(stderr, "xestrata: measuring a dense product: %s\n", e.what());
-        own_s = lib_s = 0;
+        own_s = lib_s = dnn_s = 0;
     }
+    g_last_trial_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count(),
+                          std::memory_order_relaxed);
     // the own kernels only where they are 5% faster or more: a near tie stays with the library, so that the noise of a
-    // trial does not flip a shape from run to run (as the image engine's W8A8 and FP16 forms are chosen)
-    const auto [pick, first] = g_own.put_first(dev, key, own_s > 0 && lib_s > 0 && own_s * 1.05 < lib_s,
-                                              [&](const auto& shape) { return std::get<0>(shape) == (int) k; });
-    if (own_s > 0 && lib_s > 0 && (first || strata::env_get("TRACE") != nullptr)) {
+    // trial does not flip a shape from run to run (as the image engine's W8A8 and FP16 forms are chosen); between
+    // oneDNN and oneMath, oneDNN is preferred on ties and oneMath wins only when 5% faster or more
+    Choice c;
+    c.without_dnn = !lib_ok || (own_ok && own_s > 0 && lib_s > 0 && own_s * 1.05 < lib_s) ? Pick::own : Pick::lib;
+    if (dnn_s > 0) {
+        const bool lib_wins = lib_ok && lib_s > 0 && lib_s * 1.05 < dnn_s;
+        const Pick best_lib = lib_wins ? Pick::lib : Pick::dnn;
+        const double best_lib_s = lib_wins ? lib_s : dnn_s;
+        c.pick = own_ok && own_s > 0 && own_s * 1.05 < best_lib_s ? Pick::own : best_lib;
+    } else {
+        c.pick = c.without_dnn;
+    }
+    // A failed candidate (including a transient allocation failure) must not become a permanent negative result.
+    if ((own_ok && own_s <= 0) || (lib_ok && lib_s <= 0)) return available(c);
+    const auto [kept, first] =
+        g_own.put_first(dev, key, c, [&](const auto& shape) { return std::get<0>(shape) == (int) k; });
+    if (!dnn_ok || dnn_s > 0) {
+        const core::TuneCache settled(q, scratch_mib);
+        settled.put("gemm.own", disk_key, core::tune_fields({(int) kept.pick, (int) kept.without_dnn}));
+        settled.flush();
+    }
+    const bool traced = own_ok ? (own_s > 0 && (lib_s > 0 || dnn_s > 0)) : (lib_s > 0 && dnn_s > 0);
+    if (traced && (first || strata::env_get("TRACE") != nullptr)) {
         const sycl::backend be = dev.get_backend();
         const char* name = be == sycl::backend::ext_oneapi_hip    ? "rocBLAS"
                            : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
                                                                   : "oneMKL";
-        const double flop = 2.0 * (double) T * (double) N * (double) K;
+        const double flop = 2.0 * (double) trial_rows * (double) N * (double) K;
         static const char* const kName[3] = {"FP16", "BF16", "FP16 (W as it is)"};
-        std::fprintf(stderr, "xestrata: dense %s products, measured a shape at a time (%lld x %lld x %lld: XeStrata's "
-                     "own kernels %.1f TFLOPS, %s %.1f)\n", kName[(int) k], (long long) T, (long long) N,
-                     (long long) K, flop / own_s / 1e12, name, flop / lib_s / 1e12);
+        static const char* const kPick[3] = {"XeStrata's own kernels", "oneMath", "oneDNN"};
+        char detail[128] = "";
+        int n = 0;
+        if (own_s > 0) n += std::snprintf(detail + n, sizeof detail - (size_t) n,
+                                          "XeStrata's own kernels %.1f TFLOPS", flop / own_s / 1e12);
+        if (lib_s > 0) n += std::snprintf(detail + n, sizeof detail - (size_t) n,
+                                          "%s%s %.1f%s", n ? ", " : "", name, flop / lib_s / 1e12, n ? "" : " TFLOPS");
+        if (dnn_s > 0) std::snprintf(detail + n, sizeof detail - (size_t) n,
+                                     "%soneDNN %.1f", n ? ", " : "", flop / dnn_s / 1e12);
+        std::fprintf(stderr, "xestrata: dense %s products, measured a shape at a time (%lld x %lld x %lld: %s: %s)\n",
+                     kName[(int) k], (long long) trial_rows, (long long) N, (long long) K, detail,
+                     kPick[(int) kept.pick]);
     }
-    return pick;
+    return kept.pick;
 }
 
+// Batched / transposed FP16 product choice (Gemm::f16_batch and f16_batch_ex): competes oneMath vs oneDNN on Intel GPUs
+// where both exist, preferring oneDNN on ties (within 5%) and oneMath when 5% faster or more.
+Pick batch_ex_pick(void* stream, bool x_t, bool w_nk, int64_t T, int64_t N, int64_t K, int64_t batch, bool interleaved,
+                   int64_t scratch_mib, bool measure, const std::function<void()>& lib, const std::function<bool()>& dnn) {
+    static const bool library = env_on("BLAS");
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    const sycl::device dev = q.get_device();
+    namespace sx = sycl::ext::oneapi::experimental;
+    const bool recording = q.ext_oneapi_get_state() == sx::queue_state::recording;
+    const bool lib_ok = lib_takes(dev, Own::f16);
+    const bool dnn_ok = !recording && !core::no_onednn_scope() && dnn_candidate(stream);
+    if (lib_ok && library) return Pick::lib;
+    if (library) return dnn_ok ? Pick::dnn : Pick::lib;
+    if (!dnn_ok) return Pick::lib;
+    if (!lib_ok) return Pick::dnn;
+    const int64_t rows = rows_bucket(T);
+    const int kind_bits = ((int) x_t << 1) | (int) w_nk;
+    const auto key = std::make_tuple(kind_bits, rows, N, K, batch, interleaved, scratch_mib);
+    if (const auto found = g_batch_ex.get(dev, key)) return *found;
+    if (!measure || core::timing_depth != 0) return Pick::lib;
+    const core::TuneCache cache(q, scratch_mib);
+    const auto disk_key = core::tune_fields({x_t, w_nk, rows, N, K, batch, interleaved});
+    int64_t saved[1];
+    if (const auto value = cache.get("gemm.batch_ex", disk_key);
+        value && core::parse_tune_fields(*value, saved) && (saved[0] == (int) Pick::lib || saved[0] == (int) Pick::dnn))
+        return g_batch_ex.put(dev, key, (Pick) saved[0]);
+    std::vector<core::TimedCandidate> runs;
+    runs.push_back({[&] { lib(); return true; }});
+    runs.push_back({[&] { return dnn(); }});
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t prev_ns = g_last_trial_ns.load(std::memory_order_relaxed);
+    const double warm_s = (prev_ns == 0 || (now_ns - prev_ns) > 50'000'000LL) ? 0.10 : 0.015;
+    double lib_s = 0, dnn_s = 0;
+    try {
+        const auto measured = core::timed_choice(runs, [&] { q.wait_and_throw(); }, 5, 1.05, warm_s);
+        lib_s = measured.seconds[0];
+        dnn_s = measured.seconds[1];
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xestrata: measuring a batched dense product: %s\n", e.what());
+        lib_s = dnn_s = 0;
+    }
+    g_last_trial_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count(),
+                          std::memory_order_relaxed);
+    const Pick pick = dnn_s > 0 && !(lib_s > 0 && lib_s * 1.05 < dnn_s) ? Pick::dnn : Pick::lib;
+    if (lib_s <= 0) return pick;
+    if (dnn_s <= 0) return g_batch_ex.put(dev, key, pick);
+    const auto [kept, first] =
+        g_batch_ex.put_first(dev, key, pick, [&](const auto& shape) { return std::get<0>(shape) == kind_bits; });
+    const core::TuneCache settled(q, scratch_mib);
+    settled.put("gemm.batch_ex", disk_key, core::tune_fields({(int) kept}));
+    settled.flush();
+    if (first || strata::env_get("TRACE") != nullptr) {
+        const double flop = 2.0 * (double) batch * (double) T * (double) N * (double) K;
+        static const char* const kForm[4] = {"NN", "NT", "TN", "TT"};
+        std::fprintf(stderr,
+                     "xestrata: batched FP16 %s products (%lld x %lld x %lld x %lld%s: oneMKL %.1f TFLOPS, oneDNN %.1f: %s)\n",
+                     kForm[kind_bits], (long long) batch, (long long) T, (long long) N, (long long) K,
+                     interleaved ? " interleaved" : "", flop / lib_s / 1e12, flop / dnn_s / 1e12,
+                     kept == Pick::dnn ? "oneDNN" : "oneMath");
+    }
+    return kept;
+}
+
+#if STRATA_ONEMATH
 // STRATA_DENSE_F32=1 (opt-in, upstream 40ba0cf9): the FP16 products as FP32 ones on FP32 copies of both operands.
 // For FP16 operands with FP32 sums cuBLAS 12.4 has two Maxwell kernels on a Tesla P40 and picks the slow one for most
 // chunk sizes (qkv 10240 x 2560 at 7.6 TFLOPS up to T 7040, 4.3 from T 7041); its SGEMM runs at 8.4-9.8 from T 512,
@@ -300,6 +499,9 @@ bool half_out(const uint16_t* X, const uint16_t* W, uint16_t* Y16, int64_t T, in
               void* stream) {
     sycl::queue& q = core::Runtime::get().stream(stream);
     if (!backend(q.get_device()).blas) return false;
+#if defined(STRATA_CUDA_CUBLASLT)
+    if (strata::kernels::cublaslt_dense_f16(X, W, Y16, T, N, K, ldy, !prefill_fp32_ref_enabled(), stream)) return true;
+#endif
     try {
         namespace om = oneapi::math;
         om::blas::column_major::gemm(q, om::transpose::trans, om::transpose::nontrans, N, T, K, sycl::half(1.0f),
@@ -313,62 +515,24 @@ bool half_out(const uint16_t* X, const uint16_t* W, uint16_t* Y16, int64_t T, in
     return true;
 }
 
-// f16's half_sums: half_out into a half buffer kept per queue and grown to the largest, then widened into Y.
-// The buffer is the queue's own belonging (Runtime::queue_item), freed when its stream is destroyed - keyed by the
-// bare queue address it would outlive the queue and meet the next one there.
-struct HalfBuf {
-    explicit HalfBuf(sycl::queue& q) : q(q) {}
-    ~HalfBuf() {
-        if (p != nullptr) {
-            sycl::free(p, q);
-            core::graph_epoch_bump();   // a recorded step may hold the old one
-        }
-    }
-    sycl::queue q;
-    std::mutex mu;
-    sycl::half* p = nullptr;
-    size_t n = 0;
-};
+// f16's half_sums: half_out into the W0-3 budgeted AuxW8Fp8Scratch slot, then widened into Y.
 bool half_sums(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                void* stream) {
+    if (prefill_fp32_ref_enabled()) return false;
     sycl::queue& q = core::Runtime::get().stream(stream);
     const Backend b = backend(q.get_device());
     if (!b.blas) return false;
-    const size_t need = (size_t) T * (size_t) N;
-    sycl::half* yh = nullptr;
-    {
-        HalfBuf& c = core::Runtime::of_queue(q).queue_item<HalfBuf>(q);
-        std::lock_guard<std::mutex> lock(c.mu);
-        if (c.n < need) {
-            q.wait();
-            if (c.p != nullptr) {
-                sycl::free(c.p, q);
-                core::graph_epoch_bump();   // a recorded step may hold the old one
-            }
-            c.p = sycl::malloc_device<sycl::half>(need, q);
-            c.n = c.p != nullptr ? need : 0;
-        }
-        yh = c.p;
-    }
-    if (yh == nullptr || !half_out(X, W, reinterpret_cast<uint16_t*>(yh), T, N, K, N, stream)) return false;
+    const uint64_t need_bytes = static_cast<uint64_t>(T) * static_cast<uint64_t>(N) * sizeof(sycl::half);
+    const core::BudgetGrant g = core::PrefillVramBudget::for_stream(stream).acquire(
+        core::BudgetSlot::AuxW8Fp8Scratch, need_bytes, need_bytes, 256, stream);
+    if (!g.ok()) return false;
+    auto* yh = static_cast<sycl::half*>(g.ptr);
+    if (!half_out(X, W, reinterpret_cast<uint16_t*>(yh), T, N, K, N, stream)) return false;
     strata::kernels::for_rows_cols(q, T, N, [=](int64_t t, int64_t n) { Y[t * ldy + n] = (float) yh[t * N + n]; });
     return true;
 }
 
-// the X and W copies of dense_f32: the queue's own belonging, as half_sums' buffer
-struct CopiesBuf {
-    explicit CopiesBuf(sycl::queue& q) : q(q) {}
-    ~CopiesBuf() {
-        if (p != nullptr) {
-            sycl::free(p, q);
-            core::graph_epoch_bump();
-        }
-    }
-    sycl::queue q;
-    std::mutex mu;
-    float* p = nullptr;
-    size_t n = 0;
-};
+// the X and W copies of dense_f32: allocated through W0-3 PrefillVramBudget (AuxW8Fp8Scratch).
 bool dense_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                void* stream) {
     static const bool on = env_on("DENSE_F32");
@@ -376,23 +540,11 @@ bool dense_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     sycl::queue& q = core::Runtime::get().stream(stream);
     const Backend b = backend(q.get_device());
     if (!b.blas) return false;
-    const size_t need = (size_t) (T + N) * (size_t) K;
-    float* buf = nullptr;
-    {
-        CopiesBuf& c = core::Runtime::of_queue(q).queue_item<CopiesBuf>(q);
-        std::lock_guard<std::mutex> lock(c.mu);
-        if (c.n < need) {
-            q.wait();
-            if (c.p != nullptr) {
-                sycl::free(c.p, q);
-                core::graph_epoch_bump();
-            }
-            c.p = sycl::malloc_device<float>(need, q);
-            c.n = c.p != nullptr ? need : 0;
-        }
-        buf = c.p;
-    }
-    if (buf == nullptr) return false;
+    const uint64_t need_bytes = static_cast<uint64_t>(T + N) * static_cast<uint64_t>(K) * sizeof(float);
+    const core::BudgetGrant g = core::PrefillVramBudget::for_stream(stream).acquire(
+        core::BudgetSlot::AuxW8Fp8Scratch, need_bytes, need_bytes, 256, stream);
+    if (!g.ok()) return false;
+    auto* buf = static_cast<float*>(g.ptr);
     float* xf = buf;
     float* wf = buf + (size_t) T * (size_t) K;
     const auto* xh = reinterpret_cast<const sycl::half*>(X);
@@ -433,10 +585,10 @@ void Gemm::prepare() {
         Trial t;
         try {
             q.fill<uint16_t>(x, 0, 2 * tile);
-            product<sycl::half>(q, x, x + tile, y, n, n, n, n, false);
+            om_product<sycl::half>(q, x, x + tile, y, n, n, n, n, false);
             q.wait_and_throw();
             try {
-                product<oneapi::math::bfloat16>(q, x, x + tile, y, n, n, n, n, false);
+                om_product<oneapi::math::bfloat16>(q, x, x + tile, y, n, n, n, n, false);
                 q.wait_and_throw();
             } catch (const std::exception&) {
                 t.bf16 = false;
@@ -469,7 +621,7 @@ void Gemm::prepare() {
                     double best_lib = 1e30, best_own = 1e30;
                     for (int r = 0; r < 4; ++r) {   // the first round warms both up
                         auto t0 = std::chrono::steady_clock::now();
-                        product<sycl::half>(q, tx, tx + xe, ty, kTrialT, kTrialN, kTrialK, kTrialN, false);
+                        om_product<sycl::half>(q, tx, tx + xe, ty, kTrialT, kTrialN, kTrialK, kTrialN, false);
                         q.wait_and_throw();
                         const double ml = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                         t0 = std::chrono::steady_clock::now();
@@ -520,19 +672,28 @@ const char* Gemm::path() {
     // the products oneMath does not (the experts' grouped ones), so that form is said beside oneMath
     static thread_local std::string text;
     const std::string own = std::string("XeStrata's own kernels (") + strata::kernels::gemm_path(XmxType::f16) + ")";
+    // oneDNN's said where own_first can take it (asked only there: the question makes its engine)
+    const auto or_dnn = [] { return dnn_candidate(nullptr) ? std::string(" or oneDNN") : std::string(); };
     text = own;
 #if STRATA_ONEMATH
     const sycl::device dev = core::Runtime::get().device();
+    const sycl::backend be = dev.get_backend();
+    const char* lib = be == sycl::backend::ext_oneapi_hip    ? "rocBLAS"
+                      : be == sycl::backend::ext_oneapi_cuda
+                          ? (strata::kernels::cublaslt_usable(nullptr) ? "cuBLASLt/cuBLAS" : "cuBLAS")
+                          : "oneMKL";
     if (backend(dev).blas && strata::kernels::mma_products(XmxType::f16)) {
-        const char* lib = dev.get_backend() == sycl::backend::ext_oneapi_hip ? "rocBLAS" : "the library";
-        text = own + " or oneMath (" + lib + "), the faster a product's shape";
-    } else if (backend(dev).blas) {
-        const sycl::backend be = dev.get_backend();
-        const char* lib = be == sycl::backend::ext_oneapi_hip ? "rocBLAS"
-                          : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
-                                                                 : "oneMKL";
-        text = std::string("oneMath (") + lib + "), " + own + " for the rest";
+        text = own + " or oneMath (" + lib + ")" + or_dnn() + ", the faster a product's shape";
+    } else if (!backend(dev).blas) {
+        if (const std::string d = or_dnn(); !d.empty()) text = own + d + ", the faster a product's shape";
+    } else {
+        const std::string d = or_dnn();
+        text = d.empty()
+                   ? std::string("oneMath (") + lib + "), " + own + " for the rest"
+                   : std::string("oneMath (") + lib + ")" + d + ", the faster a product's shape; " + own + " for the rest";
     }
+#else
+    if (const std::string d = or_dnn(); !d.empty()) text = own + d + ", the faster a product's shape";
 #endif
     return text.c_str();
 }
@@ -557,11 +718,18 @@ Gemm::~Gemm() {
     for (strata::gpu::Event* e : side_free_)
         if (e) strata::gpu::event_destroy(e);
     if (side_stream_) strata::gpu::stream_destroy(side_stream_);
-    if (!external_ && scratch_) strata::gpu::free(scratch_);
-    if (tc_w_) strata::gpu::free(tc_w_);
-    if (tc_x_) strata::gpu::free(tc_x_);
-    for (void* p : {(void*) w8_x_, (void*) w8_sx_, (void*) w8_w_, (void*) w8_sw_})
-        if (p) strata::gpu::free(p);
+    if (!external_ && scratch_) {
+        core::graph_epoch_bump();
+        strata::gpu::free(scratch_);
+    }
+    if (tc_w_) {
+        core::graph_epoch_bump();
+        strata::gpu::free(tc_w_);
+    }
+    if (tc_x_) {
+        core::graph_epoch_bump();
+        strata::gpu::free(tc_x_);
+    }
 }
 
 void Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems) {
@@ -572,6 +740,7 @@ void Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems)
 }
 
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems) {
+    if (scratch_ != nullptr && (scratch_ != scratch || scratch_elems_ != scratch_elems)) core::graph_epoch_bump();
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
 }
@@ -630,8 +799,10 @@ bool Gemm::bf16_through_f16(const uint16_t* X, const uint16_t* W, float* Y, int6
     const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
     const auto grow = [this](uint16_t*& p, int64_t& have, int64_t want) {
         if (have >= want) return true;
+        if (stream_ != nullptr && strata::gpu::is_capturing(stream_)) return false;
         if (p) {
             strata::gpu::stream_sync(stream_);   // the products queued on the old buffer
+            core::graph_epoch_bump();
             strata::gpu::free(p);
         }
         p = static_cast<uint16_t*>(strata::gpu::alloc_device((size_t) want * 2));
@@ -656,15 +827,27 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         training_gemm("bf16", "converted-f16", T, N, K);
         return;
     }
+    std::function<void(int64_t)> lib;
 #if STRATA_ONEMATH
-    const bool own = strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy) &&
-                     own_first(stream_, Own::bf16, T, N, K, !accumulate,
-                               [&] { strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_); },
-                               [&] {
-                                   product<oneapi::math::bfloat16>(core::Runtime::get().stream(stream_), X, W, Y, T,
-                                                                   N, K, ldy, false);
-                               });
-    if (!own && blas<oneapi::math::bfloat16>(X, W, Y, T, N, K, ldy, accumulate, stream_)) {
+    lib = [&](int64_t t) {
+        product<oneapi::math::bfloat16>(core::Runtime::get().stream(stream_), stream_, X, W, Y, t, N, K, ldy, false);
+    };
+#endif
+    const Pick pick =
+        strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy)
+            ? own_first(stream_, Own::bf16, T, N, K, tune_scratch_mib(), !accumulate,
+                        [&](int64_t t) { strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, t, N, K, ldy, stream_); },
+                        lib,
+                        [&](int64_t t) {
+                            return strata::kernels::onednn_dense(true, X, W, Y, t, N, K, ldy, false, stream_);
+                        })
+            : Pick::lib;
+    if (pick == Pick::dnn && strata::kernels::onednn_dense(true, X, W, Y, T, N, K, ldy, accumulate, stream_)) {
+        training_gemm("bf16", "oneDNN", T, N, K);
+        return;
+    }
+#if STRATA_ONEMATH
+    if (pick != Pick::own && blas<oneapi::math::bfloat16>(X, W, Y, T, N, K, ldy, accumulate, stream_)) {
         training_gemm("bf16", "oneMath", T, N, K);
         return;
     }
@@ -676,25 +859,66 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         strata::kernels::gemm_rows(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
 }
 
+bool Gemm::iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, ActView y, ActView x16) {
+    namespace k = strata::kernels;
+    using k::iqr::ScaleKind;
+    if (prefill_fp32_ref_enabled() || x.rows < 32 || w.form.kind != k::iqr::Kind::SignedI8 || w.form.rotated ||
+        (w.form.scale != ScaleKind::Bf16Group128 && w.form.scale != ScaleKind::U8Group256RowBf16) ||
+        x.cols <= 0 || y.cols <= 0 || x.cols != w.cols || y.cols != w.rows || y.rows != x.rows || x16.rows != x.rows || x16.cols != x.cols ||
+        x.ld_elems != x.cols || x16.ld_elems != x.cols || !x.valid() || !y.valid() || !x16.valid() ||
+        !scratch_ || scratch_elems_ / x.cols < 16 || !k::f16_matrix_engines()) return false;
+    x.require_rot(RotState::None);
+    x16.require_rot(RotState::None);
+    auto* out = y.as_f32();
+    auto* in = x16.as_f16();
+    const int64_t fit = scratch_elems_ / x.cols;
+    const int64_t tile = fit >= y.cols ? y.cols : (fit & ~15LL);
+    if (!k::xmx_gemm_ok(in, scratch_, out, tile, x.cols, y.ld_elems) || y.cols % 16 != 0) return false;
+    const float* src = x.as_f32();
+    auto& q = core::Runtime::get().stream(stream_);
+    k::rows16::saturated(q, x.rows * x.cols, in, [=](int64_t i) { return src[i]; });
+    for (int64_t n0 = 0; n0 < y.cols; n0 += tile) {
+        const int64_t nc = std::min(tile, y.cols - n0);
+        k::rad_ops::iqr_dequant_f16(w, n0, nc, scratch_, stream_, /*unrotated=*/true);
+        f16(in, scratch_, out + n0, x.rows, nc, x.cols, y.ld_elems);
+    }
+    // the side stream's next dequant into scratch_ (XESTRATA_DEQUANT_SIDE) waits for these reads and writes of it
+    if (side_scratch_) strata::gpu::event_record(side_free_[0], stream_);
+    return true;
+}
+
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                bool half, bool accumulate) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+    std::function<void(int64_t)> lib;
 #if STRATA_ONEMATH
-    const bool own = strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy) &&
-                     own_first(stream_, Own::f16, T, N, K, !accumulate,
-                               [&] { strata::kernels::xmx_gemm(XmxType::f16, X, W, Y, T, N, K, ldy, stream_); },
-                               [&] {
-                                   product<sycl::half>(core::Runtime::get().stream(stream_), X, W, Y, T, N, K, ldy,
-                                                       false);
-                               });
+    lib = [&](int64_t t) {
+        product<sycl::half>(core::Runtime::get().stream(stream_), stream_, X, W, Y, t, N, K, ldy, false);
+    };
+#endif
+    const Pick pick =
+        strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy)
+            ? own_first(stream_, Own::f16, T, N, K, tune_scratch_mib(), !accumulate,
+                        [&](int64_t t) { strata::kernels::xmx_gemm(XmxType::f16, X, W, Y, t, N, K, ldy, stream_); },
+                        lib,
+                        [&](int64_t t) {
+                            return strata::kernels::onednn_dense(false, X, W, Y, t, N, K, ldy, false, stream_);
+                        })
+            : Pick::lib;
+    if (pick == Pick::dnn && strata::kernels::onednn_dense(false, X, W, Y, T, N, K, ldy, accumulate, stream_)) {
+        training_gemm("f16", "oneDNN", T, N, K);
+        return;
+    }
+#if STRATA_ONEMATH
+    const bool own = pick == Pick::own;
     // the FP32 copies and the half-sum path leave Y unread (or write it whole): an accumulating product keeps the
     // half GEMM's FP32 sums, as the engine's own kernels do
     if (!own && !accumulate && dense_f32(X, W, Y, T, N, K, ldy, stream_)) {
         training_gemm("f16", "oneMath-f32", T, N, K);
         return;
     }
-    if (!own && half && !accumulate && half_sums(X, W, Y, T, N, K, ldy, stream_)) {
+    if (!own && half && !accumulate && !prefill_fp32_ref_enabled() && half_sums(X, W, Y, T, N, K, ldy, stream_)) {
         training_gemm("f16", "oneMath-f16-sums", T, N, K);
         return;
     }
@@ -716,34 +940,17 @@ void Gemm::f16_batch(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, 
                      int64_t sx, int64_t sw, int64_t sy, int64_t ldy) {
     if (T <= 0 || N <= 0 || batch <= 0) return;
     if (ldy <= 0) ldy = N;
-#if STRATA_ONEMATH
-    sycl::queue& q = core::Runtime::get().stream(stream_);
-    // a choice own_first made for single products of this shape (none measured here: the batch's own form is a product
-    // each)
-    if (backend(q.get_device()).blas && !own_first(stream_, Own::f16, T, N, K, false, nullptr, nullptr)) {
-        try {
-            namespace om = oneapi::math;
-            om::blas::column_major::gemm_batch(q, om::transpose::trans, om::transpose::nontrans, N, T, K, 1.0f,
-                                               reinterpret_cast<const sycl::half*>(W), K, sw,
-                                               reinterpret_cast<const sycl::half*>(X), K, sx, 0.0f, Y, ldy, sy, batch);
-            training_gemm("f16-batch", "oneMath", T, N, K, batch);
-            return;
-        } catch (const oneapi::math::exception& e) {
-            platform::downgrade("gemm.onemath_batch", std::string("oneMath (a batch of FP16 products): ") + e.what() +
-                                                      "; one product each");
-        }
-    }
-#endif
+    if (f16_batch_ex(false, true, X, W, Y, T, N, K, batch, sx, sw, sy, K, K, ldy, 0.0f)) return;
     training_gemm("f16-batch", "per-product", T, N, K, batch);
     for (int64_t b = 0; b < batch; ++b) f16(X + b * sx, W + b * sw, Y + b * sy, T, N, K, ldy);
 }
 
 bool Gemm::f16_batch_ex_ok() const {
+    bool ok = dnn_candidate(stream_);
 #if STRATA_ONEMATH
-    return backend(core::Runtime::get().stream(stream_).get_device()).blas;
-#else
-    return false;
+    ok = ok || backend(core::Runtime::get().stream(stream_).get_device()).blas;
 #endif
+    return ok;
 }
 
 bool Gemm::f16_batch_ex(bool x_t, bool w_nk, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
@@ -752,26 +959,65 @@ bool Gemm::f16_batch_ex(bool x_t, bool w_nk, const uint16_t* X, const uint16_t* 
     if (T <= 0 || N <= 0 || batch <= 0) return true;
     const char* kind = x_t ? (w_nk ? "f16-batch-ex-tt" : "f16-batch-ex-tn")
                            : (w_nk ? "f16-batch-ex-nt" : "f16-batch-ex-nn");
+    // X [T][K] and W [K][N] as they are, one product (a training step's dgrad, dY . W): competes XeStrata's own
+    // kernels, oneMath and oneDNN (own_first)
+    if (!x_t && !w_nk && batch == 1 && beta == 0.0f && ldx == K) {
+        std::function<void(int64_t)> lib;
 #if STRATA_ONEMATH
-    // X [T][K] and W [K][N] as they are, one product (a training step's dgrad, dY . W): XeStrata's own kernels where
-    // they are the faster (own_first)
-    if (!x_t && !w_nk && batch == 1 && beta == 0.0f && ldx == K &&
-        own_first(stream_, Own::kn, T, N, K, true,
-                  [&] {
-                      if (!strata::kernels::gemm_kn(X, W, ldw, Y, T, N, K, ldy, stream_))
-                          throw std::runtime_error("gemm_kn does not take this shape");
-                  },
-                  [&] {
-                      namespace om = oneapi::math;
-                      om::blas::column_major::gemm(core::Runtime::get().stream(stream_), om::transpose::nontrans,
-                                                   om::transpose::nontrans, N, T, K, 1.0f,
-                                                   reinterpret_cast<const sycl::half*>(W), ldw,
-                                                   reinterpret_cast<const sycl::half*>(X), K, 0.0f, Y, ldy);
-                  }) &&
-        strata::kernels::gemm_kn(X, W, ldw, Y, T, N, K, ldy, stream_)) {
-        training_gemm(kind, "own", T, N, K, batch);
+        lib = [&](int64_t t) {
+            namespace om = oneapi::math;
+            om::blas::column_major::gemm(core::Runtime::get().stream(stream_), om::transpose::nontrans,
+                                         om::transpose::nontrans, N, t, K, 1.0f,
+                                         reinterpret_cast<const sycl::half*>(W), ldw,
+                                         reinterpret_cast<const sycl::half*>(X), K, 0.0f, Y, ldy);
+        };
+#endif
+        const Pick pick = own_first(
+            stream_, Own::kn, T, N, K, tune_scratch_mib(), true,
+            [&](int64_t t) {
+                if (!strata::kernels::gemm_kn(X, W, ldw, Y, t, N, K, ldy, stream_))
+                    throw std::runtime_error("gemm_kn does not take this shape");
+            },
+            lib,
+            [&](int64_t t) {
+                return strata::kernels::onednn_dense_ex(false, false, false, X, W, Y, t, N, K, 1, 0, 0, 0, K, ldw, ldy,
+                                                        0.0f, stream_);
+            });
+        if (pick == Pick::own && strata::kernels::gemm_kn(X, W, ldw, Y, T, N, K, ldy, stream_)) {
+            training_gemm(kind, "own", T, N, K, batch);
+            return true;
+        }
+        if (pick == Pick::dnn &&
+            strata::kernels::onednn_dense_ex(false, false, false, X, W, Y, T, N, K, 1, 0, 0, 0, K, ldw, ldy, 0.0f,
+                                             stream_)) {
+            training_gemm(kind, "oneDNN", T, N, K, batch);
+            return true;
+        }
+    }
+    const bool interleaved = batch > 1 && (sx < ldx || sw < ldw);
+    std::function<void()> lib_fn;
+#if STRATA_ONEMATH
+    lib_fn = [&] {
+        namespace om = oneapi::math;
+        om::blas::column_major::gemm_batch(core::Runtime::get().stream(stream_),
+                                           w_nk ? om::transpose::trans : om::transpose::nontrans,
+                                           x_t ? om::transpose::trans : om::transpose::nontrans, N, T, K, 1.0f,
+                                           reinterpret_cast<const sycl::half*>(W), ldw, sw,
+                                           reinterpret_cast<const sycl::half*>(X), ldx, sx, beta, Y, ldy, sy, batch);
+    };
+#endif
+    const Pick bpick = batch_ex_pick(
+        stream_, x_t, w_nk, T, N, K, batch, interleaved, tune_scratch_mib(), beta == 0.0f, lib_fn, [&] {
+            return strata::kernels::onednn_dense_ex(false, x_t, w_nk, X, W, Y, T, N, K, batch, sx, sw, sy, ldx, ldw,
+                                                    ldy, beta, stream_);
+        });
+    if (bpick == Pick::dnn &&
+        strata::kernels::onednn_dense_ex(false, x_t, w_nk, X, W, Y, T, N, K, batch, sx, sw, sy, ldx, ldw, ldy, beta,
+                                         stream_)) {
+        training_gemm(kind, "oneDNN", T, N, K, batch);
         return true;
     }
+#if STRATA_ONEMATH
     sycl::queue& q = core::Runtime::get().stream(stream_);
     if (backend(q.get_device()).blas) {
         try {
@@ -790,20 +1036,6 @@ bool Gemm::f16_batch_ex(bool x_t, bool w_nk, const uint16_t* X, const uint16_t* 
             std::fprintf(stderr, "xestrata: oneMath (a batch of transposed FP16 products): %s\n", e.what());
         }
     }
-#else
-    (void) x_t;
-    (void) w_nk;
-    (void) X;
-    (void) W;
-    (void) Y;
-    (void) K;
-    (void) sx;
-    (void) sw;
-    (void) sy;
-    (void) ldx;
-    (void) ldw;
-    (void) ldy;
-    (void) beta;
 #endif
     training_gemm(kind, "caller-fallback", T, N, K, batch);
     return false;
@@ -987,6 +1219,7 @@ bool w8_fused(void* stream) {
 // prompt 3245 -> 5462 tok/s; its KL 0.00411 / 96.88% against the BLAS floor 0.00107 / 100% accepted).
 // XESTRATA_LLM_W8A8=0 fixes the form off (a dense model too), =1 on (a MoE model too, without the timing).
 bool Gemm::llm_w8a8(void* stream, bool dense) {
+    if (prefill_fp32_ref_enabled()) return false;
     static const int fixed = [] {
         const char* e = strata::env_get("LLM_W8A8");
         return e == nullptr ? -1 : std::strtol(e, nullptr, 10) != 0 ? 1 : 0;
@@ -1006,6 +1239,16 @@ bool Gemm::llm_w8a8(void* stream, bool dense) {
     namespace sx = sycl::ext::oneapi::experimental;
     if (core::timing_depth > 0 || q.ext_oneapi_get_state() == sx::queue_state::recording) return false;
     constexpr int64_t T = 4096;
+    (void) lib_takes(q.get_device(), Own::f16);   // settle the library the reference path will use
+    constexpr int64_t scratch_mib = ((10240ll * 2560 * 2) + (1 << 20) - 1) >> 20;
+    const core::TuneCache cache(q, scratch_mib);
+    int64_t saved[2];
+    if (const auto value = cache.get("gemm.llm_w8a8", "dense");
+        value && core::parse_tune_fields(*value, saved) && (saved[0] == 0 || saved[0] == 1) &&
+        ((saved[0] == 0 && saved[1] == 0) || saved[1] == 1024 || saved[1] == 2048 || saved[1] == T)) {
+        kept.of = (int) saved[0];
+        return kept.of == 1;
+    }
     struct Shape { int type; int64_t N, K; size_t blk; };   // blk: a block's bytes (256 values, Q8_0's 32)
     const Shape shapes[] = {{23, 10240, 2560, 136}, {14, 2560, 6144, 210}, {8, 8192, 2048, 272}};
     std::vector<void*> held;
@@ -1017,7 +1260,8 @@ bool Gemm::llm_w8a8(void* stream, bool dense) {
         return p;
     };
     double nat = -1, w8 = -1;
-    int64_t timed_rows = T;
+    int64_t timed_rows = 0;
+    bool persist = false;
     try {
         auto* x16 = static_cast<uint16_t*>(get((size_t) (T * 6144) * 2));
         auto* y = static_cast<float*>(get((size_t) (T * 10240) * 4));
@@ -1066,6 +1310,117 @@ bool Gemm::llm_w8a8(void* stream, bool dense) {
                                  "%.0f ms here (%.1f ms at %lld)\n", (long long) kMinRows,
                          1e3 * probe * (double) kMinRows / (double) kProbe, 1e3 * probe, (long long) kProbe);
             kept.of = 0;
+            persist = true;   // the probe established that even the smallest full trial is too slow
+        } else {
+            const auto measured = core::timed_choice(
+                {{[&] { return pass(rows, false); }}, {[&] { return pass(rows, true); }}},
+                [&] { q.wait_and_throw(); }, 5, 1.10, 0.05);
+            nat = measured.seconds[0];
+            w8 = measured.seconds[1];
+            timed_rows = rows;
+            kept.of = measured.pick == 1 ? 1 : 0;
+            persist = nat > 0 && w8 > 0;
+        }
+    } catch (const std::exception& e) {
+        // native: the form the products took before (a GPU whose memory the timing's buffers do not fit)
+        std::fprintf(stderr, "xestrata: timing the LLMs' dense products: %s\n", e.what());
+        kept.of = 0;
+    }
+    strata::gpu::stream_sync(stream);
+    for (void* p : held) strata::gpu::free(p);
+    if (persist) {
+        const core::TuneCache settled(q, scratch_mib);
+        settled.put("gemm.llm_w8a8", "dense", core::tune_fields({kept.of, timed_rows}));
+        settled.flush();
+    }
+    std::fprintf(stderr, "xestrata: the LLMs' dense prompt products through %s (three shapes at %lld rows: native "
+                         "%.2f ms, W8A8 %.2f)\n", kept.of == 1 ? "W8A8" : "native", (long long) timed_rows,
+                 nat > 0 ? 1e3 * nat : -1.0, w8 > 0 ? 1e3 * w8 : -1.0);
+    return kept.of == 1;
+}
+
+bool Gemm::llm_w8a8_bf16(void* stream, bool dense) {
+    if (prefill_fp32_ref_enabled()) return false;
+    static const int fixed = [] {
+        const char* e = strata::env_get("LLM_W8A8");
+        return e == nullptr ? -1 : std::strtol(e, nullptr, 10) != 0 ? 1 : 0;
+    }();
+    const bool i8_any = strata::kernels::i8_gemm_ok(stream) || Gemm::i8_usable(stream);
+    if (fixed >= 0) return fixed == 1 && i8_any;
+    if (!dense || !i8_any) return false;
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    struct Kept {
+        std::mutex m;
+        int of = -1;
+    };
+    static core::PerDevice<std::shared_ptr<Kept>> per_device;
+    Kept& kept = *per_device.get(q.get_device(), [] { return std::make_shared<Kept>(); });
+    std::lock_guard<std::mutex> lock(kept.m);
+    if (kept.of >= 0) return kept.of == 1;
+    namespace sx = sycl::ext::oneapi::experimental;
+    if (core::timing_depth > 0 || q.ext_oneapi_get_state() == sx::queue_state::recording) return false;
+    // Settle w8_fused outside timing_depth so fused i8_gemm_bf16 is timed accurately inside timed_choice.
+    (void) w8_fused(stream);
+    constexpr int64_t T = 4096;
+    struct Shape { int type; int64_t N, K; size_t blk; };
+    const Shape shapes[] = {{23, 10240, 2560, 136}, {14, 2560, 6144, 210}, {8, 8192, 2048, 272}};
+    std::vector<void*> held;
+    auto get = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (!strata::gpu::alloc_device(&p, bytes)) return nullptr;
+        held.push_back(p);
+        strata::gpu::memset_async(p, 0x11, bytes, stream);
+        return p;
+    };
+    double nat = -1, w8 = -1;
+    int64_t timed_rows = T;
+    const bool use_half_base = Gemm::half_ok(stream);
+    try {
+        auto* x16 = static_cast<uint16_t*>(get((size_t) (T * 6144) * 2));
+        auto* y = static_cast<float*>(get((size_t) (T * 10240) * 4));
+        const void* wb[3];
+        int64_t max_elems = 0;
+        for (int i = 0; i < 3; ++i) {
+            const size_t bytes = (size_t) (shapes[i].N * shapes[i].K) / 256 * shapes[i].blk;
+            wb[i] = get(bytes);
+            max_elems = std::max(max_elems, shapes[i].N * shapes[i].K);
+        }
+        if (x16 == nullptr || y == nullptr || wb[0] == nullptr || wb[1] == nullptr || wb[2] == nullptr)
+            throw std::bad_alloc();
+        Gemm tg;
+        std::string err;
+        if (!tg.init(stream, max_elems, err)) throw std::runtime_error(err);
+        auto pass = [&](int64_t rows, bool w8a8) {
+            for (int i = 0; i < 3; ++i) {
+                if (w8a8) {
+                    if (!tg.native_w8a8_bf16(x16, shapes[i].type, wb[i], reinterpret_cast<uint16_t*>(y), rows,
+                                             shapes[i].N, shapes[i].K, 0))
+                        return false;
+                } else if (use_half_base) {
+                    tg.native_half(x16, shapes[i].type, wb[i], reinterpret_cast<uint16_t*>(y), rows, shapes[i].N,
+                                   shapes[i].K);
+                } else {
+                    tg.native(x16, shapes[i].type, wb[i], y, rows, shapes[i].N, shapes[i].K);
+                }
+            }
+            return true;
+        };
+        constexpr int64_t kProbe = 256, kMinRows = 1024;
+        constexpr double kPass = 0.25;
+        double probe = 0;
+        bool w8_ok = true;
+        for (const bool w8a8 : {false, true}) {
+            if (!pass(kProbe, w8a8)) { w8_ok = false; break; }
+            q.wait_and_throw();
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!pass(kProbe, w8a8)) { w8_ok = false; break; }
+            q.wait_and_throw();
+            probe = std::max(probe, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+        int64_t rows = T;
+        while (rows >= kMinRows && probe * (double) rows / (double) kProbe > kPass) rows /= 2;
+        if (!w8_ok || rows < kMinRows) {
+            kept.of = 0;
         } else {
             const auto measured = core::timed_choice(
                 {{[&] { return pass(rows, false); }}, {[&] { return pass(rows, true); }}},
@@ -1076,15 +1431,146 @@ bool Gemm::llm_w8a8(void* stream, bool dense) {
             kept.of = measured.pick == 1 ? 1 : 0;
         }
     } catch (const std::exception& e) {
-        // native: the form the products took before (a GPU whose memory the timing's buffers do not fit)
-        std::fprintf(stderr, "xestrata: timing the LLMs' dense products: %s\n", e.what());
+        std::fprintf(stderr, "xestrata: timing the LLMs' BF16 W8A8 dense products: %s\n", e.what());
         kept.of = 0;
     }
     strata::gpu::stream_sync(stream);
     for (void* p : held) strata::gpu::free(p);
-    std::fprintf(stderr, "xestrata: the LLMs' dense prompt products through %s (three shapes at %lld rows: native "
-                         "%.2f ms, W8A8 %.2f)\n", kept.of == 1 ? "W8A8" : "native", (long long) timed_rows,
-                 nat > 0 ? 1e3 * nat : -1.0, w8 > 0 ? 1e3 * w8 : -1.0);
+    std::fprintf(stderr,
+                 "xestrata: the LLMs' 16-bit dense prompt products through %s (three shapes at %lld rows: %s %.2f ms, "
+                 "W8A8-BF16 %.2f)\n",
+                 kept.of == 1 ? "W8A8-BF16" : (use_half_base ? "FP16-half" : "native"), (long long) timed_rows,
+                 use_half_base ? "FP16-half" : "native", nat > 0 ? 1e3 * nat : -1.0, w8 > 0 ? 1e3 * w8 : -1.0);
+    return kept.of == 1;
+}
+
+bool Gemm::fp8_usable(void* stream) {
+    if (prefill_fp32_ref_enabled()) return false;
+    return strata::kernels::fp8_gemm_ok(stream);
+}
+
+bool Gemm::fp8(const uint8_t* X, const float* sx, const uint8_t* W, const float* sw, const float* bias, void* Y,
+               int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, void* stream) {
+    if (T <= 0 || N <= 0 || K <= 0) return true;
+    if (prefill_fp32_ref_enabled()) return false;
+    const bool ok = strata::kernels::fp8_gemm(X, sx, W, sw, bias, Y, T, N, K, ldy, bf16_out, stream);
+    if (ok) training_gemm("fp8", bf16_out ? "fp8-bf16" : "fp8-f32", T, N, K);
+    return ok;
+}
+
+bool Gemm::fp8_groups(const uint8_t* X, const float* sx, const uint8_t* W, const float* sw, int64_t w_stride,
+                      int64_t sw_stride, float* Y, const int32_t* bounds, int G, int64_t N, int64_t K, void* stream) {
+    if (G <= 0 || N <= 0 || K <= 0) return true;
+    if (prefill_fp32_ref_enabled()) return false;
+    const bool ok = strata::kernels::fp8_gemm_grouped(X, sx, W, sw, w_stride, sw_stride, Y, bounds, G, N, K, stream);
+    if (ok) training_gemm("fp8-groups", "fp8", bounds[G], N, K, G);
+    return ok;
+}
+
+bool Gemm::llm_fp8(void* stream, bool dense) {
+    if (prefill_fp32_ref_enabled()) return false;
+    static const int fixed = [] {
+        const char* e = strata::env_get("LLM_FP8");
+        return e == nullptr ? -1 : std::strtol(e, nullptr, 10) != 0 ? 1 : 0;
+    }();
+    if (fixed >= 0) return fixed == 1 && Gemm::fp8_usable(stream);
+    // An explicit XESTRATA_LLM_W8A8=1 asks for the W8A8 route; auto FP8 must not hijack it.
+    static const bool explicit_w8a8 = [] {
+        const char* e = strata::env_get("LLM_W8A8");
+        return e != nullptr && std::strtol(e, nullptr, 10) != 0;
+    }();
+    if (explicit_w8a8) return false;
+    if (!dense) return false;
+    if (!Gemm::fp8_usable(stream)) return false;
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    struct Kept {
+        std::mutex m;
+        int of = -1;
+    };
+    static core::PerDevice<std::shared_ptr<Kept>> per_device;
+    Kept& kept = *per_device.get(q.get_device(), [] { return std::make_shared<Kept>(); });
+    std::lock_guard<std::mutex> lock(kept.m);
+    if (kept.of >= 0) return kept.of == 1;
+    namespace sx = sycl::ext::oneapi::experimental;
+    if (core::timing_depth > 0 || q.ext_oneapi_get_state() == sx::queue_state::recording) return false;
+    constexpr int64_t T = 4096;
+    struct Shape { int64_t N, K; };
+    const Shape shapes[] = {{10240, 2560}, {2560, 6144}, {8192, 2048}};
+    std::vector<void*> held;
+    auto get = [&](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (!strata::gpu::alloc_device(&p, bytes)) return nullptr;
+        held.push_back(p);
+        strata::gpu::memset_async(p, 0x3c, bytes, stream);
+        return p;
+    };
+    double base_s = -1, w8_s = -1, fp8_s = -1;
+    int64_t timed_rows = T;
+    const bool cmp_w8a8 = Gemm::i8_usable(stream) && strata::env_auto("LLM_W8A8") != 0;
+    try {
+        auto* x16 = static_cast<uint16_t*>(get((size_t) (T * 6144) * 2));
+        auto* w16 = static_cast<uint16_t*>(get((size_t) (10240 * 6144) * 2));
+        auto* y = static_cast<float*>(get((size_t) (T * 10240) * 4));
+        if (x16 == nullptr || w16 == nullptr || y == nullptr) throw std::bad_alloc();
+        Gemm tg;
+        std::string err;
+        if (!tg.init(stream, int64_t{10240} * 2560, err)) throw std::runtime_error(err);
+        auto pass = [&](int64_t rows, int mode) {
+            for (const Shape& sh : shapes) {
+                if (mode == 2) {
+                    if (!tg.f16_fp8(x16, w16, reinterpret_cast<uint16_t*>(y), true, rows, sh.N, sh.K, 0)) return false;
+                } else if (mode == 1) {
+                    if (!tg.f16_w8a8_bf16(x16, w16, reinterpret_cast<uint16_t*>(y), rows, sh.N, sh.K, 0)) return false;
+                } else {
+                    tg.f16(x16, w16, y, rows, sh.N, sh.K, 0, false);
+                }
+            }
+            return true;
+        };
+        constexpr int64_t kProbe = 256, kMinRows = 512;
+        constexpr double kPass = 0.25;
+        double probe = 0;
+        bool fp8_ok = true;
+        for (const int mode : {0, 2}) {
+            if (!pass(kProbe, mode)) { fp8_ok = false; break; }
+            q.wait_and_throw();
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!pass(kProbe, mode)) { fp8_ok = false; break; }
+            q.wait_and_throw();
+            probe = std::max(probe, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+        int64_t rows = T;
+        while (rows >= kMinRows && probe * (double) rows / (double) kProbe > kPass) rows /= 2;
+        if (!fp8_ok || rows < kMinRows) {
+            kept.of = 0;
+        } else {
+            // Compare FP8 against both FP16 and W8A8-BF16 so auto FP8 never shadows a faster W8A8 route
+            // (measured on NVIDIA L4: W8A8-BF16 5.06 ms vs FP8 5.85 ms vs FP16 6.62 ms).
+            std::vector<core::TimedCandidate> cands = {
+                {[&] { return pass(rows, 0); }},
+                {[&] { return pass(rows, 2); }},
+            };
+            if (cmp_w8a8) cands.push_back({[&] { return pass(rows, 1); }});
+            const auto measured = core::timed_choice(cands, [&] { q.wait_and_throw(); }, 5, 1.10, 0.05);
+            base_s = measured.seconds[0];
+            fp8_s = measured.seconds[1];
+            if (cmp_w8a8 && measured.seconds.size() > 2) w8_s = measured.seconds[2];
+            timed_rows = rows;
+            const bool beats_fp16 = fp8_s > 0 && base_s > 0 && fp8_s * 1.10 < base_s;
+            const bool beats_w8a8 = !cmp_w8a8 || w8_s <= 0 || (fp8_s > 0 && fp8_s * 1.03 < w8_s);
+            kept.of = (beats_fp16 && beats_w8a8) ? 1 : 0;
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xestrata: timing the LLMs' FP8 dense products: %s\n", e.what());
+        kept.of = 0;
+    }
+    strata::gpu::stream_sync(stream);
+    for (void* p : held) strata::gpu::free(p);
+    std::fprintf(stderr,
+                 "xestrata: the LLMs' FP8 E4M3 dense products %s (three shapes at %lld rows: FP16 %.2f ms, W8A8 %.2f, "
+                 "FP8 %.2f)\n",
+                 kept.of == 1 ? "enabled" : "off", (long long) timed_rows, base_s > 0 ? 1e3 * base_s : -1.0,
+                 w8_s > 0 ? 1e3 * w8_s : -1.0, fp8_s > 0 ? 1e3 * fp8_s : -1.0);
     return kept.of == 1;
 }
 
@@ -1117,6 +1603,31 @@ bool Gemm::w8a8(const int8_t* X, const float* sx, const int8_t* W, const float* 
 
 bool Gemm::f16_groups(const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y, const int32_t* bounds, int G,
                       int64_t N, int64_t K, void* stream) {
+    // C4 shared MoE FP8 path: active when FP8 is enabled (timed faster or XESTRATA_LLM_FP8=1) and not under FP32_REF=1.
+    if (!prefill_fp32_ref_enabled() && G > 0 && N >= 16 && K >= 32 && (N % 16) == 0 && (K % 32) == 0 &&
+        w_stride == N * K && llm_fp8(stream, /*dense=*/false)) {
+        const int64_t total_rows = bounds[G];
+        if (total_rows >= kLlmFp8Rows) {
+            const auto align256_b = [](uint64_t v) noexcept { return (v + 255ull) & ~255ull; };
+            const uint64_t xq_b = align256_b(static_cast<uint64_t>(total_rows) * static_cast<uint64_t>(K));
+            const uint64_t sx_b = align256_b(static_cast<uint64_t>(total_rows) * sizeof(float));
+            const uint64_t wq_b = align256_b(static_cast<uint64_t>(G) * static_cast<uint64_t>(N * K));
+            const uint64_t sw_b = align256_b(static_cast<uint64_t>(G) * static_cast<uint64_t>(N) * sizeof(float));
+            const uint64_t need = xq_b + sx_b + wq_b + sw_b;
+            const core::BudgetGrant g = core::PrefillVramBudget::for_stream(stream).acquire(
+                core::BudgetSlot::AuxW8Fp8Scratch, need, need, 256, stream);
+            if (g.ok() && g.bytes >= need) {
+                auto* base = static_cast<uint8_t*>(g.ptr);
+                uint8_t* xq = base;
+                auto* sx = reinterpret_cast<float*>(base + xq_b);
+                uint8_t* wq = base + xq_b + sx_b;
+                auto* sw = reinterpret_cast<float*>(base + xq_b + sx_b + wq_b);
+                strata::kernels::rows_fp8_f16(X, false, total_rows, K, xq, sx, stream);
+                strata::kernels::rows_fp8_f16(W, false, static_cast<int64_t>(G) * N, K, wq, sw, stream);
+                if (fp8_groups(xq, sx, wq, sw, N * K, N, Y, bounds, G, N, K, stream)) return true;
+            }
+        }
+    }
 #if STRATA_ONEMATH
     // Only where the grouped kernel would run on DP4a: with matrix engines it beats a product an expert (on the B70 56
     // and 55 TFLOP/s against oneMKL's 45 and 44).  Without them, a product an expert (dozens to hundreds of rows): a
@@ -1139,7 +1650,7 @@ namespace {
 // the shapes warm on each GPU in the process (Gemm::native_warm)
 struct WarmShapes {
     std::mutex mu;
-    std::set<std::tuple<int, int64_t, int64_t, int64_t>> of;
+    std::set<std::tuple<int, int64_t, int64_t, int64_t, int64_t, int64_t>> of;
 };
 WarmShapes& warm_shapes(void* stream) {
     static core::PerDevice<std::shared_ptr<WarmShapes>> per_device;
@@ -1148,42 +1659,110 @@ WarmShapes& warm_shapes(void* stream) {
 }
 }  // namespace
 
-bool Gemm::native_cold(int ggml_type, int64_t N, int64_t K, int64_t ldy) const {
+bool Gemm::native_cold(int ggml_type, int64_t N, int64_t K, int64_t ldy, int64_t T) const {
     WarmShapes& w = warm_shapes(stream_);
     std::lock_guard<std::mutex> lock(w.mu);
-    return ggml_type != 0 && w.of.count({ggml_type, N, K, ldy}) == 0;
+    if (ggml_type <= 0) return false;
+    for (const int64_t t : {std::min<int64_t>(T, 16), std::min<int64_t>(T, 128), std::min<int64_t>(T, 512), T})
+        if (!w.of.contains({ggml_type, N, K, ldy, rows_bucket(t), tune_scratch_mib()})) return true;
+    return false;
 }
 
-bool Gemm::native_warm(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
+bool Gemm::native_warm(uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
                        int64_t K, int64_t ldy) {
-    if (W_blocks == nullptr || ggml_type == 0) return false;
-    {
+    if (W_blocks == nullptr || ggml_type <= 0) return false;
+    bool warmed = false;
+    for (const int64_t t : {std::min<int64_t>(T, 16), std::min<int64_t>(T, 128), std::min<int64_t>(T, 512), T}) {
         WarmShapes& w = warm_shapes(stream_);
+        const auto key = std::make_tuple(ggml_type, N, K, ldy, rows_bucket(t), tune_scratch_mib());
+        {
+            std::lock_guard<std::mutex> lock(w.mu);
+            if (w.of.contains(key)) continue;
+        }
+        core::Runtime::get().stream(stream_).memset(X, 0, (size_t) (t * K) * 2);
+        native(X, ggml_type, W_blocks, Y, t, N, K, ldy);
         std::lock_guard<std::mutex> lock(w.mu);
-        if (!w.of.insert({ggml_type, N, K, ldy}).second) return false;
+        w.of.insert(key);
+        warmed = true;
     }
-    native(X, ggml_type, W_blocks, Y, T, N, K, ldy);
-    return true;
+    return warmed;
 }
+
+namespace {
+
+inline uint64_t align256(uint64_t v) noexcept { return (v + 255ull) & ~255ull; }
+
+struct QuantWorkspace {
+    uint8_t* x8 = nullptr;
+    float* sx = nullptr;
+    uint8_t* w8 = nullptr;
+    float* sw = nullptr;
+    int32_t* s32 = nullptr;
+    bool ok = false;
+};
+
+QuantWorkspace acquire_quant_ws(void* stream, int64_t T, int64_t N, int64_t K, bool need_s32) {
+    const uint64_t x_b = align256(static_cast<uint64_t>(T) * static_cast<uint64_t>(K));
+    const uint64_t sx_b = align256(static_cast<uint64_t>(T) * sizeof(float));
+    const uint64_t w_b = align256(static_cast<uint64_t>(N) * static_cast<uint64_t>(K));
+    const uint64_t sw_b = align256(static_cast<uint64_t>(N) * sizeof(float));
+    const uint64_t s32_b = need_s32 ? align256(static_cast<uint64_t>(T) * static_cast<uint64_t>(N) * sizeof(int32_t)) : 0;
+    const uint64_t total = x_b + sx_b + w_b + sw_b + s32_b;
+    const core::BudgetGrant g =
+        core::PrefillVramBudget::for_stream(stream).acquire(core::BudgetSlot::AuxW8Fp8Scratch, total, total, 256, stream);
+    QuantWorkspace ws;
+    if (!g.ok() || g.bytes < total) return ws;
+    auto* base = static_cast<uint8_t*>(g.ptr);
+    uint64_t off = 0;
+    ws.x8 = base + off; off += x_b;
+    ws.sx = reinterpret_cast<float*>(base + off); off += sx_b;
+    ws.w8 = base + off; off += w_b;
+    ws.sw = reinterpret_cast<float*>(base + off); off += sw_b;
+    ws.s32 = need_s32 ? reinterpret_cast<int32_t*>(base + off) : nullptr;
+    ws.ok = true;
+    return ws;
+}
+
+}  // namespace
 
 // W's FP16 rows for prod(w16, r0, n) (rows r0 .. r0 + n - 1 of W): as they are for F16 rows, else dequantized into the
-// scratch, at once or in row slices, on the side stream with XESTRATA_DEQUANT_SIDE
+// scratch, at once or in row slices (C1: never calls std::exit(1); falls back to 16-row or budgeted strip), on the
+// side stream with XESTRATA_DEQUANT_SIDE
 template<class F> void Gemm::with_f16(int ggml_type, const void* W_blocks, int64_t N, int64_t K, F prod) {
     if (ggml_type == 1) {   // F16 rows (an F16 GGUF's, Anima's Qwen3-0.6B-Base): the product takes them as they are
         prod(static_cast<const uint16_t*>(W_blocks), 0, N);
         return;
     }
-    if (N * K > scratch_elems_) {
-        // Too large for the scratch at once: in row slices (of 16 rows, so every slice's Y stays 64-byte aligned).
-        const int64_t rows = scratch_elems_ / K / 16 * 16;
-        if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
+    uint16_t* buf = scratch_;
+    int64_t cap_elems = scratch_elems_;
+    if (N * K > cap_elems) {
+        // Too large for the scratch at once: in row slices (of 16 rows when possible, so every slice's Y stays
+        // 64-byte aligned; degrades down to >= 1 row or a budgeted strip before failing gracefully with an exception).
+        int64_t rows = K > 0 ? (cap_elems / K / 16 * 16) : 0;
+        if (rows <= 0 && K > 0) {
+            rows = cap_elems / K;
+        }
+        if (rows <= 0 && K > 0) {
+            const uint64_t want_b = static_cast<uint64_t>(std::min<int64_t>(N, 16)) * static_cast<uint64_t>(K) * 2;
+            const uint64_t min_b = static_cast<uint64_t>(K) * 2;
+            const core::BudgetGrant g = core::PrefillVramBudget::for_stream(stream_).acquire(
+                core::BudgetSlot::GemmScratch, want_b, min_b, 256, stream_);
+            if (g.ok() && static_cast<int64_t>(g.bytes / 2) >= K) {
+                buf = static_cast<uint16_t*>(g.ptr);
+                cap_elems = static_cast<int64_t>(g.bytes / 2);
+                rows = cap_elems / K >= 16 ? (cap_elems / K / 16 * 16) : (cap_elems / K);
+            }
+        }
+        if (rows <= 0) {
+            throw std::runtime_error("prefill gemm: scratch too small for K=" + std::to_string(K));
+        }
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = std::min(rows, N - r0);
             if (ggml_type == 0)
-                strata::kernels::f32_to_f16_bulk(static_cast<const float*>(W_blocks) + r0 * K, scratch_, n * K, stream_);
+                strata::kernels::f32_to_f16_bulk(static_cast<const float*>(W_blocks) + r0 * K, buf, n * K, stream_);
             else
-                strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
-            prod(scratch_, r0, n);
+                strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, buf, stream_);
+            prod(buf, r0, n);
         }
         // the side stream's next dequant into scratch_ waits for these slices' reads and writes of it
         if (side_scratch_) strata::gpu::event_record(side_free_[0], stream_);
@@ -1209,72 +1788,216 @@ template<class F> void Gemm::with_f16(int ggml_type, const void* W_blocks, int64
         return;
     }
     if (ggml_type == 0)
-        strata::kernels::f32_to_f16_bulk(static_cast<const float*>(W_blocks), scratch_, N * K, stream_);
+        strata::kernels::f32_to_f16_bulk(static_cast<const float*>(W_blocks), buf, N * K, stream_);
     else
-        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
-    prod(scratch_, 0, N);
+        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, buf, stream_);
+    prod(buf, 0, N);
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, bool half_sums) {
     if (ldy <= 0) ldy = N;
+    const bool use_half = half_sums && !prefill_fp32_ref_enabled();
     with_f16(ggml_type, W_blocks, N, K, [&](const uint16_t* w, int64_t r0, int64_t n) {
-        f16(X, w, Y + r0, T, n, K, ldy, half_sums);
+        f16(X, w, Y + r0, T, n, K, ldy, use_half);
     });
 }
 
-void Gemm::native_w8a8(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
+bool Gemm::native_w8a8(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
                        int64_t K, int64_t ldy) {
     if (ldy <= 0) ldy = N;
-    const auto grow = [this](auto*& p, int64_t& have, int64_t want) {
-        if (have >= want) return true;
-        if (p) {
-            strata::gpu::stream_sync(stream_);   // the products queued on the old buffer
-            strata::gpu::free(p);
-        }
-        p = static_cast<std::remove_reference_t<decltype(p)>>(strata::gpu::alloc_device((size_t) want * sizeof(*p)));
-        have = p ? want : 0;
-        return p != nullptr;
-    };
-    if (!grow(w8_x_, w8_x_elems_, T * K) || !grow(w8_sx_, w8_sx_elems_, T) || !grow(w8_w_, w8_w_elems_, N * K) ||
-        !grow(w8_sw_, w8_sw_elems_, N))
-        throw std::runtime_error("prefill gemm: no GPU memory for the W8A8 prompt products' scratch");
-    // the weight's int8 rows: straight from the blocks where the quantizer takes their type, else through the FP16
-    // scratch (in row slices where the weight is larger than it, as with_f16)
-    if (!strata::kernels::rows_i8_blocks(ggml_type, W_blocks, N, K, w8_w_, w8_sw_, stream_)) {
-        if (ggml_type == 1) {   // F16 rows: the quantizer takes them as they are
-            strata::kernels::rows_i8(static_cast<const uint16_t*>(W_blocks), false, N, K, w8_w_, w8_sw_, nullptr,
-                                     stream_);
+    const QuantWorkspace ws = acquire_quant_ws(stream_, T, N, K, /*need_s32=*/false);
+    if (!ws.ok) return false;
+    auto* w8_x = reinterpret_cast<int8_t*>(ws.x8);
+    auto* w8_w = reinterpret_cast<int8_t*>(ws.w8);
+    if (!strata::kernels::rows_i8_blocks(ggml_type, W_blocks, N, K, w8_w, ws.sw, stream_)) {
+        if (ggml_type == 1) {
+            strata::kernels::rows_i8(static_cast<const uint16_t*>(W_blocks), false, N, K, w8_w, ws.sw, nullptr, stream_);
         } else {
+            int64_t rows = std::min(N, K > 0 ? (scratch_elems_ / K / 16 * 16) : 0);
+            if (rows <= 0 && K > 0) rows = std::min(N, scratch_elems_ / K);
+            if (rows <= 0) return false;
             // XESTRATA_DEQUANT_SIDE's side stream may be dequantizing into the scratch: wait for it (the serial form)
             if (side_scratch_) strata::gpu::stream_sync(side_stream_);
-            const int64_t rows = std::min(N, scratch_elems_ / K / 16 * 16);
-            if (rows <= 0) throw std::runtime_error("prefill gemm: scratch too small for a W8A8 weight's rows");
             for (int64_t r0 = 0; r0 < N; r0 += rows) {
                 const int64_t n = std::min(rows, N - r0);
                 strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
-                strata::kernels::rows_i8(scratch_, false, n, K, w8_w_ + r0 * K, w8_sw_ + r0, nullptr, stream_);
+                strata::kernels::rows_i8(scratch_, false, n, K, w8_w + r0 * K, ws.sw + r0, nullptr, stream_);
             }
             // the side stream's next dequant into scratch_ waits for these reads and writes of it
             if (side_scratch_) strata::gpu::event_record(side_free_[0], stream_);
         }
     }
-    strata::kernels::rows_i8(X, false, T, K, w8_x_, w8_sx_, nullptr, stream_);
-    w8a8(w8_x_, w8_sx_, w8_w_, w8_sw_, nullptr, Y, T, N, K, ldy, false, stream_);
-    strata::kernels::i8_scale(Y, T, N, ldy, w8_sx_, w8_sw_, nullptr, nullptr, stream_);
+    strata::kernels::rows_i8(X, false, T, K, w8_x, ws.sx, nullptr, stream_);
+    w8a8(w8_x, ws.sx, w8_w, ws.sw, nullptr, Y, T, N, K, ldy, false, stream_);
+    strata::kernels::i8_scale(Y, T, N, ldy, ws.sx, ws.sw, nullptr, nullptr, stream_);
+    return true;
+}
+
+bool Gemm::native_w8a8_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y_bf16, int64_t T,
+                            int64_t N, int64_t K, int64_t ldy) {
+    if (ldy <= 0) ldy = N;
+    const bool try_fused = w8_fused(stream_);
+    const bool can_fallback = i8_usable(stream_);
+    if (!try_fused && !can_fallback) return false;
+    // Allocate int32 fallback buffer inside the same AuxW8Fp8Scratch grant only when needed so Y_bf16 is never
+    // overwritten past its 2-byte/elem extent.
+    const bool need_s32 = !try_fused;
+    QuantWorkspace ws = acquire_quant_ws(stream_, T, N, K, need_s32);
+    if (!ws.ok) return false;
+    auto* w8_x = reinterpret_cast<int8_t*>(ws.x8);
+    auto* w8_w = reinterpret_cast<int8_t*>(ws.w8);
+    if (!strata::kernels::rows_i8_blocks(ggml_type, W_blocks, N, K, w8_w, ws.sw, stream_)) {
+        if (ggml_type == 1) {
+            strata::kernels::rows_i8(static_cast<const uint16_t*>(W_blocks), false, N, K, w8_w, ws.sw, nullptr, stream_);
+        } else {
+            int64_t rows = std::min(N, K > 0 ? (scratch_elems_ / K / 16 * 16) : 0);
+            if (rows <= 0 && K > 0) rows = std::min(N, scratch_elems_ / K);
+            if (rows <= 0) return false;
+            for (int64_t r0 = 0; r0 < N; r0 += rows) {
+                const int64_t n = std::min(rows, N - r0);
+                strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+                strata::kernels::rows_i8(scratch_, false, n, K, w8_w + r0 * K, ws.sw + r0, nullptr, stream_);
+            }
+            // the side stream's next dequant into scratch_ (XESTRATA_DEQUANT_SIDE) waits for these reads and writes
+            if (side_scratch_) strata::gpu::event_record(side_free_[0], stream_);
+        }
+    }
+    strata::kernels::rows_i8(X, false, T, K, w8_x, ws.sx, nullptr, stream_);
+    if (try_fused && strata::kernels::i8_gemm_bf16(w8_x, ws.sx, w8_w, ws.sw, nullptr, Y_bf16, T, N, K, ldy, stream_)) {
+        training_gemm("w8a8-bf16", "fused", T, N, K);
+        return true;
+    }
+    if (!can_fallback) return false;
+    if (ws.s32 == nullptr) {
+        // Fused kernel declined this shape: re-acquire with room for int32 sums and re-quantize into the new buffer.
+        ws = acquire_quant_ws(stream_, T, N, K, /*need_s32=*/true);
+        if (!ws.ok || ws.s32 == nullptr) return false;
+        w8_x = reinterpret_cast<int8_t*>(ws.x8);
+        w8_w = reinterpret_cast<int8_t*>(ws.w8);
+        if (!strata::kernels::rows_i8_blocks(ggml_type, W_blocks, N, K, w8_w, ws.sw, stream_)) {
+            if (ggml_type == 1) {
+                strata::kernels::rows_i8(static_cast<const uint16_t*>(W_blocks), false, N, K, w8_w, ws.sw, nullptr,
+                                         stream_);
+            } else {
+                int64_t rows = std::min(N, K > 0 ? (scratch_elems_ / K / 16 * 16) : 0);
+                if (rows <= 0 && K > 0) rows = std::min(N, scratch_elems_ / K);
+                if (rows <= 0) return false;
+                for (int64_t r0 = 0; r0 < N; r0 += rows) {
+                    const int64_t n = std::min(rows, N - r0);
+                    strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+                    strata::kernels::rows_i8(scratch_, false, n, K, w8_w + r0 * K, ws.sw + r0, nullptr, stream_);
+                }
+                if (side_scratch_) strata::gpu::event_record(side_free_[0], stream_);
+            }
+        }
+        strata::kernels::rows_i8(X, false, T, K, w8_x, ws.sx, nullptr, stream_);
+    }
+    i8(w8_x, w8_w, ws.s32, T, N, K, N, stream_);
+    strata::kernels::i8_scale_to_bf16(ws.s32, Y_bf16, T, N, N, ldy, ws.sx, ws.sw, nullptr, stream_);
+    training_gemm("w8a8-bf16", "i8-scale", T, N, K);
+    return true;
+}
+
+bool Gemm::f16_w8a8_bf16(const uint16_t* X, const uint16_t* W, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K,
+                         int64_t ldy) {
+    return native_w8a8_bf16(X, /*ggml_type=F16*/ 1, W, Y_bf16, T, N, K, ldy);
+}
+
+bool Gemm::native_fp8(const uint16_t* X, int ggml_type, const void* W_blocks, void* Y, bool bf16_out, int64_t T,
+                      int64_t N, int64_t K, int64_t ldy) {
+    if (ldy <= 0) ldy = N;
+    if (!fp8_usable(stream_)) return false;
+    const QuantWorkspace ws = acquire_quant_ws(stream_, T, N, K, /*need_s32=*/false);
+    if (!ws.ok) return false;
+    if (ggml_type == 1) {
+        strata::kernels::rows_fp8_f16(static_cast<const uint16_t*>(W_blocks), false, N, K, ws.w8, ws.sw, stream_);
+    } else {
+        int64_t rows = std::min(N, K > 0 ? (scratch_elems_ / K / 16 * 16) : 0);
+        if (rows <= 0 && K > 0) rows = std::min(N, scratch_elems_ / K);
+        if (rows <= 0) return false;
+        for (int64_t r0 = 0; r0 < N; r0 += rows) {
+            const int64_t n = std::min(rows, N - r0);
+            strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+            strata::kernels::rows_fp8_f16(scratch_, false, n, K, ws.w8 + r0 * K, ws.sw + r0, stream_);
+        }
+        // the side stream's next dequant into scratch_ (XESTRATA_DEQUANT_SIDE) waits for these reads and writes of it
+        if (side_scratch_) strata::gpu::event_record(side_free_[0], stream_);
+    }
+    strata::kernels::rows_fp8_f16(X, false, T, K, ws.x8, ws.sx, stream_);
+    return fp8(ws.x8, ws.sx, ws.w8, ws.sw, nullptr, Y, T, N, K, ldy, bf16_out, stream_);
+}
+
+bool Gemm::f16_fp8(const uint16_t* X, const uint16_t* W, void* Y, bool bf16_out, int64_t T, int64_t N, int64_t K,
+                   int64_t ldy) {
+    return native_fp8(X, /*ggml_type=F16*/ 1, W, Y, bf16_out, T, N, K, ldy);
 }
 
 void Gemm::native_llm(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
                       int64_t K, bool dense, int64_t ldy, bool half_sums) {
-    // the shapes the W8A8 form was measured faster for (the comment at w8a8): wide products of many rows, K in whole
-    // rotation groups.  The rest stay native: the narrow shared experts (N 512, 640) slower from 4096 rows on the
-    // B70, the weight's conversion outweighing the product below 1024 rows
-    if (T >= kLlmW8a8Rows && N >= 1024 && K % strata::kernels::kI8Rotate == 0 && ggml_type != 0 && W_blocks != nullptr &&
-        llm_w8a8(stream_, dense)) {
-        native_w8a8(X, ggml_type, W_blocks, Y, T, N, K, ldy);
+    if (!prefill_fp32_ref_enabled() && ggml_type != 0 && W_blocks != nullptr) {
+        const int64_t ld = ldy > 0 ? ldy : N;
+        if (T >= kLlmFp8Rows && N >= 1024 && K % 32 == 0 && N % 16 == 0 && ld % 16 == 0 && llm_fp8(stream_, dense) &&
+            native_fp8(X, ggml_type, W_blocks, Y, false, T, N, K, ld)) {
+            return;
+        }
+        if (T >= kLlmW8a8Rows && N >= 1024 && K % strata::kernels::kI8Rotate == 0 && llm_w8a8(stream_, dense) &&
+            native_w8a8(X, ggml_type, W_blocks, Y, T, N, K, ld)) {
+            return;
+        }
+    }
+    native(X, ggml_type, W_blocks, Y, T, N, K, ldy, !prefill_fp32_ref_enabled() && half_sums);
+}
+
+ActDtype Gemm::native_llm_16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y16, int64_t T,
+                             int64_t N, int64_t K, bool dense, int64_t ldy, bool allow_half) {
+    if (prefill_fp32_ref_enabled() || T <= 0 || N <= 0) return ActDtype::None;
+    const int64_t ld = ldy > 0 ? ldy : N;
+    if (ggml_type != 0 && W_blocks != nullptr) {
+        if (T >= kLlmFp8Rows && N >= 1024 && K % 32 == 0 && N % 16 == 0 && ld % 16 == 0 && llm_fp8(stream_, dense) &&
+            native_fp8(X, ggml_type, W_blocks, Y16, true, T, N, K, ld)) {
+            return ActDtype::BF16;
+        }
+        if (T >= kLlmW8a8Rows && N >= 1024 && K % strata::kernels::kI8Rotate == 0 && llm_w8a8_bf16(stream_, dense) &&
+            native_w8a8_bf16(X, ggml_type, W_blocks, Y16, T, N, K, ld)) {
+            return ActDtype::BF16;
+        }
+    }
+    if (allow_half && half_ok(stream_)) {
+        native_half(X, ggml_type, W_blocks, Y16, T, N, K, ld);
+        return ActDtype::FP16;
+    }
+    return ActDtype::None;
+}
+
+ActDtype Gemm::f16_llm_16(const uint16_t* X, const uint16_t* W, uint16_t* Y16, int64_t T, int64_t N, int64_t K,
+                          bool dense, int64_t ldy, bool allow_half) {
+    if (prefill_fp32_ref_enabled() || T <= 0 || N <= 0) return ActDtype::None;
+    const int64_t ld = ldy > 0 ? ldy : N;
+    if (T >= kLlmFp8Rows && N >= 1024 && K % 32 == 0 && N % 16 == 0 && ld % 16 == 0 && llm_fp8(stream_, dense) &&
+        f16_fp8(X, W, Y16, true, T, N, K, ld)) {
+        return ActDtype::BF16;
+    }
+    if (T >= kLlmW8a8Rows && N >= 1024 && K % strata::kernels::kI8Rotate == 0 && llm_w8a8_bf16(stream_, dense) &&
+        f16_w8a8_bf16(X, W, Y16, T, N, K, ld)) {
+        return ActDtype::BF16;
+    }
+#if STRATA_ONEMATH
+    if (allow_half && half_out(X, W, Y16, T, N, K, ld, stream_)) return ActDtype::FP16;
+#else
+    (void) allow_half;
+#endif
+    return ActDtype::None;
+}
+
+void Gemm::f16_llm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, bool dense,
+                   int64_t ldy, bool half_sums, bool accumulate) {
+    const int64_t ld = ldy > 0 ? ldy : N;
+    if (!prefill_fp32_ref_enabled() && !accumulate && T >= kLlmFp8Rows && N >= 1024 && K % 32 == 0 && N % 16 == 0 &&
+        ld % 16 == 0 && llm_fp8(stream_, dense) && f16_fp8(X, W, Y, false, T, N, K, ld)) {
         return;
     }
-    native(X, ggml_type, W_blocks, Y, T, N, K, ldy, half_sums);
+    f16(X, W, Y, T, N, K, ld, !prefill_fp32_ref_enabled() && half_sums, accumulate);
 }
 
 bool Gemm::half_ok(void* stream) {
@@ -1286,23 +2009,6 @@ bool Gemm::half_ok(void* stream) {
 #endif
 }
 
-// the FP32 sums' buffer of native_half: the queue's own belonging (Runtime::queue_item), as half_sums' buffer
-namespace {
-struct F32Buf {
-    explicit F32Buf(sycl::queue& q) : q(q) {}
-    ~F32Buf() {
-        if (p != nullptr) {
-            sycl::free(p, q);
-            core::graph_epoch_bump();   // a recorded step may hold the old one
-        }
-    }
-    sycl::queue q;
-    std::mutex mu;
-    float* p = nullptr;
-    size_t n = 0;
-};
-}  // namespace
-
 void Gemm::native_half(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y16, int64_t T, int64_t N,
                        int64_t K, int64_t ldy) {
     if (ldy <= 0) ldy = N;
@@ -1310,25 +2016,14 @@ void Gemm::native_half(const uint16_t* X, int ggml_type, const void* W_blocks, u
 #if STRATA_ONEMATH
         if (half_out(X, w, Y16 + r0, T, n, K, ldy, stream_)) return;
 #endif
-        // no half product for the GPU: the FP32 product into a buffer kept per queue (grown to the largest), narrowed
+        // No half product for the GPU: FP32 product into budgeted AuxW8Fp8Scratch, narrowed into Y16.
         sycl::queue& q = core::Runtime::get().stream(stream_);
-        const size_t need = (size_t) T * (size_t) n;
-        float* y = nullptr;
-        {
-            F32Buf& c = core::Runtime::of_queue(q).queue_item<F32Buf>(q);
-            std::lock_guard<std::mutex> lock(c.mu);
-            if (c.n < need) {
-                q.wait();
-                if (c.p != nullptr) {
-                    sycl::free(c.p, q);
-                    core::graph_epoch_bump();
-                }
-                c.p = sycl::malloc_device<float>(need, q);
-                c.n = c.p != nullptr ? need : 0;
-            }
-            y = c.p;
-        }
-        if (y == nullptr) throw std::runtime_error("prefill gemm: no GPU memory for an FP16 product's FP32 sums");
+        const uint64_t need_b = static_cast<uint64_t>(T) * static_cast<uint64_t>(n) * sizeof(float);
+        const core::BudgetGrant g = core::PrefillVramBudget::for_stream(stream_).acquire(
+            core::BudgetSlot::AuxW8Fp8Scratch, need_b, need_b, 256, stream_);
+        if (!g.ok() || g.bytes < need_b)
+            throw std::runtime_error("prefill gemm: no GPU memory for an FP16 product's FP32 sums");
+        auto* y = static_cast<float*>(g.ptr);
         f16(X, w, y, T, n, K, n);
         uint16_t* out = Y16 + r0;
         const int64_t nn = n, ld = ldy;

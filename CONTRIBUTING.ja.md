@@ -97,7 +97,7 @@ GPU の要らない検査（serve と tools のテスト、shellcheck、`reuse l
 ## 報告の仕方
 
 [issue](https://github.com/ruc1j/XeStrata-890M/issues) に書いてください。
-どの報告でも、XeStrata の版、入れ方（ソース版か deb/rpm 版か）、ビルドの方式、GPU と CPU を書いてください。
+どの報告でも、XeStrata の版、入れ方（ソース版・GitHub Releases の rpm・Podman のどれか）、ビルドの方式、GPU と CPU を書いてください。
 ユーザー名、個人のパス、ホスト名、IP アドレス、キーは消してから貼ってください。
 
 ### 不具合

@@ -36,7 +36,12 @@ import launcher_notices
 # not use).  ze_loader.dll comes with Intel's driver, nvcuda.dll and nvml.dll with NVIDIA's, amdhip64_7.dll with AMD's.
 SYCL_DLLS = ("sycl9.dll", "ur_win_proxy_loader.dll", "ur_adapter_cuda.dll", "ur_adapter_hip.dll",
              "ur_adapter_level_zero.dll", "ur_adapter_level_zero_v2.dll", "xptifw.dll")
-ENGINE_EXES = ("xestrata-engine.exe", "xestrata-device.exe", "xestrata-image.exe", "xestrata-vision.exe")
+DEVICE_DLLS = "xestrata_dev_*.dll"
+ENGINE_EXES = (
+    "xestrata-engine.exe", "xestrata-device.exe", "xestrata-image.exe", "xestrata-vision.exe",
+    "xestrata-image-qi-train.exe", "xestrata-image-mf-train.exe", "xestrata-image-mf-pre.exe",
+    "xestrata-image-moss-train.exe", "xestrata-image-anima-train.exe", "xestrata-image-p-h3-image-train.exe",
+)
 # oneMath and its oneMKL backend (the engine's build folder's bin/), which loads oneMKL where the user installed it
 ONEMATH_DLLS = ("onemath.dll", "onemath_blas_mklgpu.dll", "onemath_blas_cublas.dll", "onemath_blas_rocblas.dll")
 # AMD GPUs' image attention: the engine's module that opens aotriton (on an AMD GPU only), aotriton's library (built
@@ -66,7 +71,7 @@ ENGINE_ROWS = engine_notices.rows_for(WIN_PARTS, linux=False)
 COMPONENTS = [
     ("XeStrata", "version", "LGPL-3.0-or-later (with MIT parts: NOTICE)", "https://github.com/ruc1j/XeStrata-890M",
      [], [*launcher_notices.own_files("win-x64"), *(f"app/engine/{e}" for e in ENGINE_EXES),
-          f"app/engine/{AOTRITON_DLLS[0]}"]),
+          f"app/engine/{DEVICE_DLLS}", f"app/engine/{AOTRITON_DLLS[0]}"]),
     *((r["name"], r["version"], r["license"], r["source"], r["texts"],
        r.get("win", []) + ([f"app/engine/{d}" for d in SYCL_DLLS] if r["version"] == "intel-llvm" else []))
       for r in ENGINE_ROWS if r.get("bundled", True)),
@@ -82,7 +87,8 @@ COMPONENTS = [
 # the program's files from the source tree (as cmake/packaging.cmake installs them on Linux)
 APP_FILES = ("setup.py", "chat.py", "requirements.txt")
 APP_DIRS = ("serve", "tools", "ref", "data", "third_party/main/outfit", "third_party/main/katex",
-            "third_party/main/mermaid", "third_party/main/quantscope", "third_party/main/py3langid")
+            "third_party/main/mermaid", "third_party/main/quantscope", "third_party/main/py3langid",
+            "third_party/main/gguf-radar", "third_party/main/ernie-5.5")
 APP_SKIP = ("__pycache__", "test_*", "mcp_fake_server.py", "lint", "vision", "package")
 
 
@@ -132,6 +138,7 @@ def main() -> None:
         ap.add_argument(f"--{name}", type=Path, required=True)
     ap.add_argument("--python-zip", type=Path, required=True)
     ap.add_argument("--version", required=True)
+    ap.add_argument("--commit", default="", help="the git commit the archive is built from (BUILD.json's commit)")
     ap.add_argument("--cuda-archs", required=True, help="the engine's NVIDIA architectures, sm_60;sm_61;...")
     ap.add_argument("--hip-archs", required=True, help="the engine's AMD architectures, gfx1030;gfx1100;...")
     ap.add_argument("--mkl-version", required=True, help="the oneMKL the engine was built with, 2026.2.0")
@@ -166,6 +173,12 @@ def main() -> None:
     eng.mkdir()
     for e in ENGINE_EXES:
         shutil.copy2(a.engine / e, eng / e)
+    devices = (a.engine / "device-libraries.txt").read_text().splitlines()
+    if not devices or len(set(devices)) != len(devices) or any(
+            not re.fullmatch(r"xestrata_dev_[A-Za-z0-9_.-]+\.dll", d) for d in devices):
+        fail("invalid device DLL inventory in the engine build")
+    for d in devices:
+        shutil.copy2(a.engine / d, eng / d)
     for d in SYCL_DLLS:
         shutil.copy2(a.sycl / "bin" / d, eng / d)
     for d in ONEMATH_DLLS:
@@ -180,7 +193,8 @@ def main() -> None:
     shutil.copytree(aot / "lib" / "aotriton.images", eng / "aotriton.images")
     archs = [x for x in a.cuda_archs.split(";") if x]
     (eng / "BUILD.json").write_text(json.dumps({
-        "source": "package", "backend": "xe", "package": top_name, "version": a.version, "license": "contrib",
+        "source": "package", "backend": "xe", "package": top_name, "version": a.version, "commit": a.commit,
+        "license": "contrib",
         "cuda_archs": archs, "hip_archs": [x for x in a.hip_archs.split(";") if x],
         # oneMKL's pip packages for the Python the 7z carries (setup names them), the version the engine was built with,
         # without the SYCL runtime they depend on (the 7z's)
@@ -214,6 +228,7 @@ def main() -> None:
     lic.mkdir()
     versions = {"version": a.version, "dotnet": "10", "llama.cpp": "the commit setup.py pins",
                 "outfit": "third_party/main/outfit", "quantscope": "bfdf205", "py3langid": "0.4.0",
+                "gguf-radar": "0.1.3", "ernie-5.5": "ace1100d",
                 "python": a.python_zip.stem.split("-")[1],
                 "jxl": a.jxl.parent.name.removeprefix("jxl-"),   # windows.sh's jxl-<version>/x64-windows-static
                 "rocm": "ROCm 7.1 (Ubuntu 26.04's)"}             # tools/package/win_rocm.sh's

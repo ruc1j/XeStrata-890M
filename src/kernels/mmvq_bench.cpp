@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// src/kernels/mmvq_bench.cpp - the dense decode products' time on this GPU: native_iq4_xs_mmvq on the model's shapes
+// src/kernels/mmvq_bench.cpp - the dense decode products' time on this GPU: native_mmvq (IQ4_XS) on the model's shapes
 // (2560 -> 10240 attn_qkv, 2560 -> 6144 attn_gate, 2560 -> 640 the shared expert) for 1..8 columns, with the bytes
 // read per call and the rate.  Random weights from a fixed seed: `mmvq_bench --save F` writes every output, and
 // `mmvq_bench --check F` compares a changed kernel's outputs to them (bitwise, then the largest relative difference).
@@ -66,14 +66,14 @@ int main(int argc, char** argv) {
         strata::gpu::copy(dw, w.data(), wbytes);
         strata::gpu::copy(dx, x.data(), x.size());
         for (int nc = 1; nc <= 8; ++nc) {
-            strata::kernels::native_iq4_xs_mmvq(dw, dx, dy, sh.n_in, sh.n_out, nc, s);
+            strata::kernels::native_mmvq(23, dw, dx, dy, sh.n_in, sh.n_out, nc, s);
             strata::gpu::stream_sync(s);
             std::vector<float> y((size_t) nc * sh.n_out);
             strata::gpu::copy(y.data(), dy, y.size() * 4);
             all.insert(all.end(), y.begin(), y.end());
             const int reps = 200;
             const auto t0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < reps; ++r) strata::kernels::native_iq4_xs_mmvq(dw, dx, dy, sh.n_in, sh.n_out, nc, s);
+            for (int r = 0; r < reps; ++r) strata::kernels::native_mmvq(23, dw, dx, dy, sh.n_in, sh.n_out, nc, s);
             strata::gpu::stream_sync(s);
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
             std::printf("%-8s %5d -> %5d  cols %d  %8.1f us  %6.1f GB/s\n", sh.name, sh.n_in, sh.n_out, nc, us,

@@ -257,12 +257,12 @@ void rows_i8_of(const Src& src, int64_t rows, int64_t K, int8_t* q, float* s, vo
 }
 
 /// The operands of a W8A8 product (prefill::Gemm::w8a8): rows of K FP16 (or with bf16 BF16) values (K up to 32768 on a
-/// GPU of 1024-item work-groups), each group of kI8Rotate times the normalized Hadamard matrix (orthogonal, so the
-/// product of two rotated operands is that of the originals; it spreads a channel's outliers over the group), then as
-/// int8 with a scale for the row: q [rows][K], s [rows], times rs [rows] where given (rows the caller scaled down).
-/// The weights' rows and the activations' tokens alike.
+/// GPU of 1024-item work-groups), each group of kI8Rotate times the normalized Hadamard matrix (Sylvester's, or with
+/// `regular` the regular Hadamard kron(H4, H4, H4, H4) / 16 of Comfy-Org's int8_convrot / asym_w4a8_int8 weights),
+/// then as int8 with a scale for the row: q [rows][K], s [rows], times rs [rows] where given (rows the caller scaled
+/// down).  The weights' rows and the activations' tokens alike.
 void rows_i8(const uint16_t* src, bool bf16, int64_t rows, int64_t K, int8_t* q, float* s, const float* rs,
-             void* stream);
+             void* stream, bool regular = false);
 
 /// rows_i8 of a matrix of GGUF blocks (`type`: Q4_K, Q5_K or Q6_K; K a multiple of 256) straight from the blocks,
 /// the int8 rows rows_i8 makes of kernels::dequant_f16's output; false for another type (nothing is written).
@@ -273,5 +273,9 @@ bool rows_i8_blocks(int type, const void* blocks, int64_t rows, int64_t K, int8_
 /// the bias not scaled.
 void i8_scale(float* y, int64_t T, int64_t N, int64_t ldy, const float* sx, const float* sw, const float* bias,
               const float* col, void* stream);
+/// Scales int32 sums `y_s32 [T][N]` (row stride ldy_in) by `sx[t] * sw[n]` (+ optional bias) into BF16 `y_bf16 [T][N]`
+/// (row stride ldy_out). Must not alias `y_s32` and `y_bf16`.
+void i8_scale_to_bf16(const int32_t* y_s32, uint16_t* y_bf16, int64_t T, int64_t N, int64_t ldy_in, int64_t ldy_out,
+                      const float* sx, const float* sw, const float* bias, void* stream);
 
 }  // namespace strata::kernels

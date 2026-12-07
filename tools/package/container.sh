@@ -16,11 +16,17 @@ esac
 cuda_ver=${variant#cuda}
 pkgname=xestrata-$variant
 [ "$license" = free ] || pkgname=xestrata-contrib-$variant
-# the NVIDIA architectures SYCL names (intel/llvm 7.1.1's nvidia_gpu_sm_*; a newer GPU runs the newest one's PTX,
-# which its driver compiles): what each CUDA version builds, from Pascal on (CUDA 13 dropped Pascal and Volta)
+# the NVIDIA architectures SYCL names (intel/llvm's nvidia_gpu_sm_*): what each CUDA version builds, from Pascal on
+# (CUDA 13 dropped Pascal and Volta).  A GPU takes the code of the highest one at or below its own (the CUDA adapter's
+# cuda-select-binary-2): a cubin of its major version (an sm_80 cubin runs on an sm_86 or sm_89 GPU), else the PTX,
+# which its driver compiles.  So the list keeps the oldest, one for each line the device code branches on
+# (STRATA_NV_ARCH: dp4a from 610, 700, the int8 tensor cores from 720, sm_80's mma from 800; src/kernels/xe), sm_80 for
+# CUTLASS's int8 product (its cubin serves major 8) and sm_90, the newest, whose PTX the newer GPUs compile: the RTX 30
+# and 40 series run sm_80's cubin, which ran the RTX 4070's answers and speeds as its own sm_89 code did (2026-11-27).
+# A source build for this PC (STRATA_CUDA_ARCHS=auto, setup.py) still builds this PC's own architecture.
 case "$cuda_ver" in
-  12.4) archs="sm_60;sm_61;sm_70;sm_75;sm_80;sm_86;sm_89;sm_90" ;;
-  13.*) archs="sm_75;sm_80;sm_86;sm_89;sm_90" ;;
+  12.4) archs="sm_60;sm_61;sm_70;sm_75;sm_80;sm_90" ;;
+  13.*) archs="sm_75;sm_80;sm_90" ;;
 esac
 
 # the rpm's Release carries its Fedora's dist tag (fc44, fc45): nothing else tells a fedora44 rpm from a fedora45 one
@@ -175,13 +181,17 @@ set -- -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
   -DSTRATA_LICENSE="$license" -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
   -DSTRATA_PORTABLE=ON -DSTRATA_GGML_DIR="$llama" -DSTRATA_PACKAGE=ON -DSTRATA_PACKAGE_NAME="$pkgname" \
   -DSTRATA_HIP_ARCHS=rocblas
+# the device links' outputs, kept across variants of the same distribution (keyed per target family and toolchain)
+if [ "$reuse" = 1 ]; then
+  set -- "$@" -DSTRATA_DEVICE_LINK_CACHE="/cache/devlink/common"
+fi
 if [ "$license" = contrib ]; then
   # the PTX version: the toolkit's (empty); the driver must support this CUDA version
   set -- "$@" -DSTRATA_CUDA_ARCHS="$archs" -DSTRATA_ONEMKL=ON -DMKL_ROOT=/opt/intel/oneapi/mkl/latest \
     -DSTRATA_CUDA_PATH="$cuda_path" -DSTRATA_CUDA_PTX= ${cudnn_root:+-DSTRATA_CUDNN_ROOT=$cudnn_root}
 fi
 cmake -G Ninja -S "$src" -B /build/engine "$@"
-targets="strata strata-image strata-vision onemath_backend_libs"   # upstream's CMake target names; oneMath's
+targets="strata strata-device strata-image strata-vision strata-image-qi-train strata-image-mf-train strata-image-mf-pre strata-image-moss-train strata-image-anima-train strata-image-p-h3-image-train onemath_backend_libs"   # upstream's CMake target names; oneMath's
 # backends: rocBLAS (AMD GPUs) in every package; strata-vision: the picture reader (the engine's own vision
 # encoder, on the GPU or the CPU)
 # shellcheck disable=SC2086
@@ -252,7 +262,10 @@ case "$distro" in
     : > /stage/debian/control
     # its own assignment, so that set -e stops on a failure (in a pipe the last command's status would hide it)
     # shellcheck disable=SC2046
-    substvars=$(cd /stage && dpkg-shlibdeps -O --ignore-missing-info -l"$eng/lib" "$eng"/xestrata-engine "$eng"/xestrata-image "$eng"/xestrata-vision \
+    substvars=$(cd /stage && dpkg-shlibdeps -O --ignore-missing-info -l"$eng/lib" \
+      "$eng"/xestrata-engine "$eng"/xestrata-device "$eng"/xestrata-image "$eng"/xestrata-vision \
+      "$eng"/xestrata-image-qi-train "$eng"/xestrata-image-mf-train "$eng"/xestrata-image-mf-pre \
+      "$eng"/xestrata-image-moss-train "$eng"/xestrata-image-anima-train "$eng"/xestrata-image-p-h3-image-train \
       $(find "$eng/lib" -type f \( -name 'libsycl.so*' -o -name 'libumf.so*' \
         -o -name 'libur_adapter_level_zero*' -o -name 'libonemath.so*' \)))
     shlibs=$(echo "$substvars" | sed -n 's/^shlibs:Depends=//p')
@@ -267,7 +280,7 @@ case "$distro" in
 esac
 cmake -DSTRATA_PACKAGE_DEPENDS="$depends" -DSTRATA_PACKAGE_RECOMMENDS="$recommends" \
   -DSTRATA_PACKAGE_SUGGESTS="$suggests" -DSTRATA_PACKAGE_RUNTIME="$runtime" \
-  -DSTRATA_PACKAGE_RELEASE_SUFFIX="$rel_suffix" /build/engine
+  -DSTRATA_PACKAGE_RELEASE_SUFFIX="$rel_suffix" -DSTRATA_PACKAGE_COMMIT="${XESTRATA_COMMIT:-}" /build/engine
 cd /build/engine
 cpack -G "$generator"
 find . -maxdepth 1 \( -name '*.deb' -o -name '*.rpm' \) -exec cp {} /out/ \;

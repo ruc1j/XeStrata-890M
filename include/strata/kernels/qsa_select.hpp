@@ -25,6 +25,41 @@
 
 namespace strata::kernels {
 
+/// Exactness bound for QSA block top-k selection: `idx_top_k + idx_block - 1` (standard: 2048 + 4 - 1 = 2051).
+/// When every query row has `pos + 1 <= qsa_exact_bound(s)`, there are at most `idx_top_k / idx_block` complete
+/// blocks plus the incomplete tail, so both `qsa_block_topk` and `qsa_block_topk_with_current` select the identity
+/// `0 .. pos` independent of block scores.
+inline int64_t qsa_exact_bound(const QsaShapes& s) {
+    return s.idx_top_k + s.idx_block - 1;
+}
+
+/// Whether `XESTRATA_QSA_EAGER=1` disables the below-exactness-bound selection skip/share path (forcing full
+/// per-layer indexer query, block scoring, and top-k selection for bit-for-bit verification).
+bool qsa_eager_enabled();
+
+/// Whether a step whose furthest query has `max_n_kv = max(pos + 1)` lies entirely at or below `qsa_exact_bound(s)`
+/// and `XESTRATA_QSA_EAGER` is not set.
+inline bool qsa_below_exact_bound(int64_t max_n_kv, const QsaShapes& s) {
+    return max_n_kv > 0 && s.idx_top_k > 0 && s.idx_block > 0 &&
+           max_n_kv <= qsa_exact_bound(s) && !qsa_eager_enabled();
+}
+
+/// Array form of `qsa_below_exact_bound` for batch windows with independent per-row positions `pos[0..nq)`.
+inline bool qsa_rows_below_exact_bound(const int64_t* pos, int nq, const QsaShapes& s) {
+    if (nq <= 0 || pos == nullptr || s.idx_top_k <= 0 || s.idx_block <= 0 || qsa_eager_enabled()) return false;
+    const int64_t bound = qsa_exact_bound(s);
+    for (int i = 0; i < nq; ++i) {
+        if (pos[i] < 0 || pos[i] + 1 > bound) return false;
+    }
+    return true;
+}
+
+/// Fill `ids[qi, 0 .. min(n_kv, cap)) = 0, 1, ..., n_kv - 1` from device `steps` (`n_kv = steps[qi][kStepNKv]`).
+/// Bit-exact with `qsa_block_topk` and `qsa_block_topk_with_current` when every row satisfies
+/// `n_kv <= qsa_exact_bound(s)`, so a pass below the bound launches this once and shares `ids` across every QSA
+/// layer. Capturable in a command graph (reads `n_kv` from device `steps`).
+void qsa_fill_exact_sel(const int32_t* steps, int64_t nq, int64_t cap, int32_t* ids, void* stream);
+
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
@@ -58,10 +93,16 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 
 /// The same scores on WMMA on a gfx1150 GPU (after Strata-rdna3: each operand split into bf16 pieces, not
 /// bitwise any other scorer's).  False (nothing launched) on another device or for another geometry.  With
-/// STRATA_SELECT_WMMA=1 (opt-in) qsa_block_scores_tc tries it first.
+/// STRATA_SELECT_WMMA=1 (opt-in) qsa_block_scores_tc and qsa_select_prefill try it first.
 bool qsa_block_scores_wmma(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                            int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
                            int64_t active_blocks = 0);
+
+/// Prefill scorer and exact weighted selection for one contiguous batch of rows. `active_blocks` is the
+/// largest n_bid + 1. The diagnostic bypass uses the same scorer and top-k dispatch as before.
+void qsa_select_prefill(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                        int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
+                        float* scores, int32_t* ids, void* stream);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -75,5 +116,35 @@ void qsa_block_topk_with_current(const float* scores, int32_t* steps, int64_t nq
 /// The original kernel (keys read from memory on every radix pass), for tests: the same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
+
+// ---- U4: shared pre-projection pooling & head-weighted NoPE QSA indexer helpers ----
+
+/// Mean-pool `idx_block` key inputs into FP16 `[n_new][n_embd]` before the indexer key projection (`src >= 0`: batch
+/// row in `in_k`; `src < 0`: tail entry `-1 - src` in `tail[slot][n_full][idx_block][n_embd]`).
+void qsa_pool_preproj_f16(const float* in_k, const float* tail, const int32_t* new_src, uint16_t* kmean16,
+                          int n_new, int n_embd, int n_full, int full_idx, int idx_block, void* stream);
+
+/// Scatter incomplete-block key inputs from batch rows `tail_row[j]` into `tail[slot][n_full][q][n_embd]`.
+void qsa_tail_scatter(const float* in_k, const int32_t* tail_row, const int32_t* tail_dst, float* tail,
+                      int n_tail, int n_embd, int n_full, int full_idx, int idx_block, void* stream);
+
+/// RMSNorm projected indexer keys `[n_new][d_idx]` with `k_norm[d_idx]` and scatter to `k_comp[slot][n_full][max_blocks][d_idx]`.
+void qsa_rmsnorm_scatter_blocks(const float* kraw, const float* k_norm, const int32_t* new_dst, float* k_comp,
+                                int n_new, int d_idx, int n_full, int full_idx, int max_blocks, float eps,
+                                void* stream);
+
+/// RMSNorm projected indexer queries `[n_rows][d_idx]` in-place with `q_norm[d_idx]`.
+/// When `w_head != nullptr && h_idx > 0`, also scales head `row % h_idx` by `w_head[row % h_idx] * extra_scale`
+/// (absorbing positive per-head QSA weights and `1 / sqrt(d_idx)` into queries for Twindex).
+void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int d_idx, float eps, void* stream,
+                               const float* w_head = nullptr, int h_idx = 0, float extra_scale = 1.0f);
+
+/// Head-weighted NoPE block scores `[M][max_blocks]` over `k_comp[slot][n_full][max_blocks][d_idx]` and
+/// `q_idx[M][h_idx][d_idx]`: `b < sink_blocks || b >= n_bid - local_blocks` -> `1e6f`; else
+/// `sum_h (w_head ? w_head[h] : 1) * max(0, dot(q, k) / sqrt(d_idx))`.  Feeds directly into `qsa_block_topk_with_current`.
+void qsa_weighted_block_scores(const float* k_comp, const float* q_idx, const float* w_head, const int32_t* steps,
+                               const int32_t* q_slot, const uint8_t* use, int M, int n_full, int full_idx,
+                               int max_blocks, int h_idx, int d_idx, int idx_block, int sink_blocks, int local_blocks,
+                               float* scores, void* stream);
 
 }  // namespace strata::kernels

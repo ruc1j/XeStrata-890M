@@ -20,6 +20,8 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace strata::kernels {
 
@@ -119,8 +121,8 @@ void gdn_pending_flush(float* state, int64_t state_stride, int conv_channels, in
                        const GdnPending& pend, void* stream);
 /// *pn = 0 where *pn >= write_at (a window has run the pending rows and written the state; GdnPending::write_at).
 void gdn_pending_clear(int32_t* pn, int write_at, void* stream);
-/// (`y_q8_1`: the outputs from t_out_begin on also as native_quantize_q8_1 writes them, value_dim per token - the same
-/// bytes, a launch fewer; upstream 22abb92d's QFUSE.)
+/// (`y_q8_1`: the outputs from t_out_begin on also as quantize_q8_1 (Decode) writes them, value_dim per token - the
+/// same bytes, a launch fewer; upstream 22abb92d's QFUSE.)
 /// Times gdn_step_norm_multi's forms (the same bits) on the stream's device for every window size and keeps the
 /// fastest; call it before any graph is recorded (once a device; later calls return at once).  Untuned, the
 /// one-work-group-a-head form runs.  STRATA_GDN_STEP=0|1|2 fixes the form.
@@ -160,9 +162,15 @@ struct ResidentTail {
     bool mark = false;
     unsigned long long* stats = nullptr;
 };
+/// Publish the host table before the next window, in one dispatch for sparse changes, or one copy for a full table.
+/// `shadow` belongs to this device table and is updated only after the upload completes.
+bool refresh_verify_residency(int32_t* dst, const std::vector<int32_t>& res, std::vector<int32_t>& shadow,
+                              std::string& err);
 /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's
 /// layout (counts | start | dst | tok | pad | ptr | ptr2 | start2, `capx` entries) and order (distinct experts in
-/// routing order, their entries ascending), no PCIe groups.  *skip = ring when it did, else 0.
+/// routing order, their entries ascending), no PCIe groups.  *skip = ring when it did, else 0.  An expert outside the
+/// cache whose mirror table entry is set (resident_plan_set_mirror) is planned at its mirrored address; a CED-MoE
+/// deferred slot (id -1) joins no group.
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, int keep = 0, float* w = nullptr,
@@ -170,8 +178,8 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
 /// native_router_top10_multi(logits, ids, w, n_tok) and resident_plan(ids, n_tok * 10, 10, ..., keep, w, ser_kmin,
 /// ser_t, tail) in one launch: the same ids, weights, plan and *skip (XeStrata-890M: a launch a layer less in the window
 /// graph).  resident_plan_top10_takes: 1..8 tokens, the native router's shapes (256 or 512 experts, top 10).
-/// With q_x: quantize_q8_1_rows(q_x, q_rows, q_cols, q_y) as more work-groups of the same launch (q_cols a multiple of
-/// 256): the experts' q8_1 image of the layer's input, that launch's bytes.
+/// With q_x: quantize_q8_1(q_x, q_y, q_cols, q_rows, Q81Rule::Canon) as more work-groups of the same launch (q_cols a
+/// multiple of 256; q8_1_rows_item.hpp's work-items): the experts' q8_1 image of the layer's input.
 bool resident_plan_top10_takes(int n_tok, int n_expert, int k);
 void resident_plan_top10(const float* logits, int32_t* ids, float* w, int n_tok, const int32_t* res_layer,
                          int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
@@ -207,9 +215,10 @@ void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* i
 void route_marginal_stats(const int32_t* ids, int n, int k, unsigned long long* acc, void* stream);
 
 /// Plan v0.3 P6: copy *n (device memory) blobs of `blob_bytes` from mapped host memory (src[k], device aliases)
-/// into dst + k * blob_bytes with coalesced 16-byte loads - the PCIe share of a layer's missed experts, staged
-/// into VRAM before the grouped expert kernel reads them.  Launched for a capacity of `cap` blobs.
-void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream);
+/// into `dst_slots[k]` when `dst_slots != nullptr && dst_slots[k] != 0`, else dst + k * blob_bytes with coalesced
+/// 16-byte loads - the PCIe share of a layer's missed experts, staged or admitted straight into VRAM.
+void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
+                 const unsigned long long* dst_slots = nullptr);
 /// R1Q2: copy each expert's exact size, derived from its K pair, into slots stride bytes apart.
 void fetch_r1q2_blobs(const unsigned long long* src, const int32_t* count, uint8_t* dst, int64_t stride, int cap,
                       const int32_t* starts, const int32_t* entries, const int32_t* route_ids, const uint8_t* k_pairs,
@@ -217,8 +226,9 @@ void fetch_r1q2_blobs(const unsigned long long* src, const int32_t* count, uint8
 /// Measures once per device how many work-groups fetch_blobs needs to fill the link (the fewest within 2% of the
 /// fastest), so the VRAM hits beside it keep the rest of the GPU.  Before it fetch_blobs runs two a compute unit.
 void fetch_blobs_tune(void* stream);
-/// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
-void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
+/// ptr[k] = dst_slots[k] (when non-zero), else base + k * blob_bytes for k < *n (the staged/admitted copies).
+void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
+                 const unsigned long long* dst_slots = nullptr);
 
 // ---- the MTP draft layer (src/core/mtp.cpp)
 /// R[t][c][:] = h[t][c][:] + e[t][:]  (the embedding branch added to every stream).
@@ -261,7 +271,8 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
 /// NaN or an infinity, else 0, for n_rows rows.  Every word is written on every launch (nothing to clear between
 /// windows), so `flags` can be mapped host memory read after the window's own sync.  Graph-capturable.
 inline constexpr int kNonfiniteBlocks = 16;
-void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
+// With sticky=true, flags is one word, only set on a failure and cleared by the caller after draining the stream.
+void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream, bool sticky = false);
 /// Dense-attention step records for `n` cells: [cell, cell+1, (cell+1)/4, cell+1] from cells[i] (device memory).
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the

@@ -474,7 +474,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->threaded = io_thread;
     if (io_thread) {
         try {
-            impl_->worker = std::thread([this] { strata::aux_cpus::pin_current_thread(); impl_->worker_loop(); });
+            impl_->worker = std::thread([this] { strata::aux_cpus::pin_io_thread(); impl_->worker_loop(); });
         } catch (const std::exception& e) {
             err = std::string("PleReader: cannot create I/O worker: ") + e.what();
             close();
@@ -715,7 +715,7 @@ void PleReader::set_keepalive(double period_ms, double window_s) {
             k.end_page = (m.table_offset + m.n_rows * (uint64_t) m.row_bytes) / PAGE;
             k.rng = m.rng;
             try {
-                k.th = std::thread([&k] { strata::aux_cpus::pin_current_thread(); k.loop(); });
+                k.th = std::thread([&k] { strata::aux_cpus::pin_io_thread(); k.loop(); });   // an I/O thread, as the worker
             } catch (...) {
                 k.shut();
                 return;

@@ -3,7 +3,8 @@
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/native_mmvq_kernels.hpp - the native MMVQ's kernels and its formats' dot-product traits, shared
-// by native_mmvq.cpp (1..8 columns) and native_mmvq_wide.cpp (9..16), the Xe port of Strata's native_mmvq.cu.
+// by native_mmvq.cpp (1..8 columns) and native_mmvq_wide.cpp and native_mmvq_wide2.cpp (9..16), the Xe port of
+// Strata's native_mmvq.cu.
 //
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // ggml/src/ggml-cuda/{quantize.cu,vecdotq.cuh,mmvq.cu,common.cuh}
@@ -37,19 +38,23 @@
 
 #include "strata/kernels/verify_kernels.hpp"
 #include "cuda_intrinsics.hpp"
-#include "device_target.hpp"
+#include "iq_bits.hpp"
 #include "xe_shuffle.hpp"
 
 #include <sycl/sycl.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace strata::kernels::mmvq_xe {
 /// Columns 9..16 of a wide window for the format numbered `fmt` (kWideFmt), as native_mmvq.cpp's launch_n takes 1..8
 /// (`row`: a sub-group a row; `exact`: the exact layouts, native_mmvq_set_multi_exact): native_mmvq_wide.cpp.
 void mmvq_wide(int fmt, sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
                int ncols, bool row, bool exact);
+/// The formats mmvq_wide hands on: native_mmvq_wide2.cpp.
+void mmvq_wide2(int fmt, sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                int ncols, bool row, bool exact);
 }  // namespace strata::kernels::mmvq_xe
 
 // Internal to each source that includes this (as they were in native_mmvq.cpp alone): the device compiler keeps a
@@ -74,6 +79,7 @@ using half2 = sycl::half2;
 struct Q5KBlock { half2 dm; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; };
 struct Q81Block { half2 ds; int8_t qs[32]; };
 struct Q20Block { half d; uint8_t qs[16]; };
+struct PQ20Block { half d; uint8_t qs[32]; };
 struct Q3KBlock { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales[12]; half d; };
 struct Q2KBlock { uint8_t scales[16]; uint8_t qs[64]; half2 dm; };
 struct IQ4XSBlock { half d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; };
@@ -86,6 +92,7 @@ struct IQ4NLBlock { half d; uint8_t qs[16]; };
 static_assert(sizeof(Q5KBlock) == 176 && alignof(Q5KBlock) == 4);
 static_assert(sizeof(Q81Block) == 36 && alignof(Q81Block) == 4);
 static_assert(sizeof(Q20Block) == 18 && alignof(Q20Block) == 2 && offsetof(Q20Block, qs) == 2);
+static_assert(sizeof(PQ20Block) == 34 && alignof(PQ20Block) == 2 && offsetof(PQ20Block, qs) == 2);
 static_assert(sizeof(Q3KBlock) == 110 && alignof(Q3KBlock) == 2 && offsetof(Q3KBlock, qs) == 32 &&
               offsetof(Q3KBlock, scales) == 96 && offsetof(Q3KBlock, d) == 108);
 static_assert(sizeof(Q2KBlock) == 84 && alignof(Q2KBlock) == 4 && offsetof(Q2KBlock, qs) == 16 &&
@@ -111,20 +118,36 @@ inline int byte_perm(uint32_t x, uint32_t y, uint32_t s) { return (int) xe::byte
 using xe::vsubss4;
 inline float low(const half2& v) { return (float) v[0]; }
 inline float high(const half2& v) { return (float) v[1]; }
+struct Int2 { int x, y; };
+
 inline int load_int(const void* p, int i) { return static_cast<const int*>(p)[i]; }
 
-// Q3_K's 110-byte stride gives alternate blocks only two-byte alignment.
-// Preserve the pinned helper's pair of 16-bit loads and little-endian combine.
+// Unaligned 32-bit load from a 2-byte aligned address (Q3_K 110 B, Q6_K 210 B, Q4_0 18 B, Q8_0 34 B):
+// two 16-bit loads so NVPTX/SPIR-V never decompose memcpy(void*) into four 1-byte loads, while RDNA/Xe merge them.
 inline int load_int_b2(const void* ptr, int i32) {
-    const auto* x = static_cast<const uint16_t*>(ptr);
-    return (int) ((uint32_t) x[(size_t) 2 * i32] | ((uint32_t) x[2 * i32 + 1] << 16));
+    const auto* p = static_cast<const uint16_t*>(ptr) + (size_t) 2 * i32;
+    return (int) ((uint32_t) p[0] | ((uint32_t) p[1] << 16));
+}
+
+// 4-byte aligned 64-bit load (Q4_K, Q5_K, IQ4_XS, Q8_1, Q6_K_ROWS, Q8_0_ROWS): emits two 32-bit loads instead of
+// eight 1-byte loads from std::memcpy(void*) on NVPTX/SPIR-V.
+inline Int2 ld64_a4(const void* ptr) {
+    const auto* p = static_cast<const int*>(ptr);
+    return {p[0], p[1]};
+}
+
+// 2-byte aligned 64-bit load (Q6_K 210 B, Q8_0 34 B): four 16-bit loads on strict-alignment targets instead of eight
+// 1-byte loads from std::memcpy(void*).
+inline Int2 ld64_a2(const void* ptr) {
+    const auto* p = static_cast<const uint16_t*>(ptr);
+    return {(int) ((uint32_t) p[0] | ((uint32_t) p[1] << 16)),
+            (int) ((uint32_t) p[2] | ((uint32_t) p[3] << 16))};
 }
 
 // The pinned nonlinear IQ4 codebook and its CUDA two-stage byte lookup.
 alignas(4) const int8_t iq4nl_values[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
-struct Int2 { int x, y; };
 inline Int2 iq4_table_lookup(int q4) {
 #if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
     // XeStrata-890M: AMD's v_perm_b32 takes byte selectors, so the CUDA form above (nibble selectors, through
@@ -153,42 +176,6 @@ inline Int2 iq4_table_lookup(int q4) {
 }
 
 // ---------------------------------------------------------------- the pinned dot expressions
-// Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
-inline float q5_q8_dot_impl(const int* vl, const int* vh, const int* u, const uint8_t* sc, const uint8_t* m,
-                            const half2& dm5, const float* d8) {
-    float sumf_d = 0.0f;
-    float sumf_m = 0.0f;
-    for (int i = 0; i < 2; ++i) {
-        const int vl0i = (vl[0] >> (4 * i)) & 0x0f0f0f0f;
-        const int vl1i = (vl[1] >> (4 * i)) & 0x0f0f0f0f;
-        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
-        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
-        const int v0i = vl0i | vh0i;
-        const int v1i = vl1i | vh1i;
-        const int dot1 = dp4a(v0i, u[(size_t) 2 * i], dp4a(v1i, u[2 * i + 1], 0));
-        const int dot2 = dp4a(0x01010101, u[(size_t) 2 * i], dp4a(0x01010101, u[2 * i + 1], 0));
-        sumf_d += d8[i] * (float) (dot1 * sc[i]);
-        sumf_m += d8[i] * (float) (dot2 * m[i]);
-    }
-    return low(dm5) * sumf_d - high(dm5) * sumf_m;
-}
-
-// Exact pinned vec_dot_q4_K_q8_1_impl_vmmq expression and integer dot order.
-inline float q4_q8_dot_impl(const int* v, const int* u, const uint8_t* sc, const uint8_t* m, const half2& dm4,
-                            const float* d8) {
-    float sumf_d = 0.0f;
-    float sumf_m = 0.0f;
-    for (int i = 0; i < 2; ++i) {
-        const int v0i = (v[0] >> (4 * i)) & 0x0f0f0f0f;
-        const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
-        const int dot1 = dp4a(v1i, u[2 * i + 1], dp4a(v0i, u[(size_t) 2 * i], 0));
-        const int dot2 = dp4a(0x01010101, u[2 * i + 1], dp4a(0x01010101, u[(size_t) 2 * i], 0));
-        sumf_d += d8[i] * (float) (dot1 * sc[i]);
-        sumf_m += d8[i] * (float) (dot2 * m[i]);
-    }
-    return low(dm4) * sumf_d - high(dm4) * sumf_m;
-}
-
 // vec_dot_q2_K_q8_1_impl_mmvq: a 4-bit scale and a 4-bit min a 16 values, the min against the Q8_1 values' sum by
 // DP4A with the min in every byte
 inline float q2_q8_dot_impl(int v, const int* u, const uint8_t* scales, const half2& dm2, const float* d8) {
@@ -206,37 +193,26 @@ inline float q2_q8_dot_impl(int v, const int* u, const uint8_t* scales, const ha
     return low(dm2) * sumf_d - high(dm2) * sumf_m;
 }
 
-// Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
-// signed-byte subtraction, DP4A order, and the float accumulation sequence.
-inline float q6_q8_dot_impl(int vl, int vh, const int* u, const int8_t* scales, float d, const float* d8) {
-    float sumf = 0.0f;
-    for (int i = 0; i < 2; ++i) {
-        const int sc = scales[(size_t) 4 * i];  // NOLINT(bugprone-signed-char-misuse): Q6_K scales are signed
-        const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
-        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (float) (dp4a(vi, u[i], 0) * sc);
-    }
-    return d * sumf;
-}
-
-// The four 32-element formats use native two-byte loads and VDR=2. The affine
-// Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
-// as the pinned CUDA dot does; a signed-integer code substitution would differ.
+// The four 32-element formats use native two-byte loads and VDR=2.  Q4_0 and Q5_0 take their offset (8, 16) from the
+// activations' own int8 codes, as iq_kernels.cpp's vec_dot_q4_0_q8_1 / vec_dot_q5_0_q8_1 and ggml-cpu do: each call's
+// sum is exact.  llama.cpp's CUDA chain (uncentred codes minus the offset times the q8_1 block's fp16 sum of the
+// float inputs, `ds.y`) was 1.3e-2 / 2.0e-2 against the product of the quantized activations on the B70 and the
+// RTX 4070, the integer form 9e-8 (KERNEL-STAGE1, mmvq_duel --parity).  Q4_0 takes sum((q - 8) u) as
+// sum(q u) - 8 sum(u), the activations' sum a dp4a with ones: the same integer as iq_kernels.cpp's centred codes, and
+// on the B70 as fast as the CUDA chain at one column (centring each word was 2.5% slower there, -1.6% in the decode).
 inline float small_q8_dot(const Q40Block* w, const Q81Block* x, int iqs) {
-    int sumi = 0;
+    int sumi = 0, sumu = 0;
     for (int i = 0; i < 2; ++i) {
         const int v = load_int_b2(w->qs, iqs + i);
-        const int vi0 = (v >> 0) & 0x0f0f0f0f;
-        const int vi1 = (v >> 4) & 0x0f0f0f0f;
-        sumi = dp4a(vi0, load_int(x->qs, iqs + i), sumi);
-        sumi = dp4a(vi1, load_int(x->qs, iqs + i + 4), sumi);
+        const int u0 = load_int(x->qs, iqs + i), u1 = load_int(x->qs, iqs + i + 4);
+        sumi = dp4a((v >> 0) & 0x0f0f0f0f, u0, sumi);
+        sumi = dp4a((v >> 4) & 0x0f0f0f0f, u1, sumi);
+        sumu = dp4a(0x01010101, u1, dp4a(0x01010101, u0, sumu));
     }
-    const float d = (float) w->d;
-    return d * ((float) sumi * low(x->ds) - 4 * high(x->ds));
+    return (float) w->d * low(x->ds) * (float) (sumi - 8 * sumu);
 }
 inline float small_q8_dot(const Q50Block* w, const Q81Block* x, int iqs) {
-    int sumi = 0;
+    int sumi = 0, sumu = 0;
     for (int i = 0; i < 2; ++i) {
         const int vl = load_int_b2(w->qs, iqs + i);
         const int vh = load_int_b2(w->qh, 0) >> (4 * (iqs + i));
@@ -252,9 +228,9 @@ inline float small_q8_dot(const Q50Block* w, const Q81Block* x, int iqs) {
         vi1 |= (vh << 2) & 0x00100000;
         vi1 |= (vh << 9) & 0x10000000;
         sumi = dp4a(vi1, load_int(x->qs, iqs + i + 4), sumi);
+        sumu = dp4a(0x01010101, load_int(x->qs, iqs + i + 4), dp4a(0x01010101, load_int(x->qs, iqs + i), sumu));
     }
-    const float d = (float) w->d;
-    return d * ((float) sumi * low(x->ds) - 8 * high(x->ds));
+    return (float) w->d * low(x->ds) * (float) (sumi - 16 * sumu);
 }
 inline float small_q8_dot(const Q80Block* w, const Q81Block* x, int iqs) {
     int sumi = 0;
@@ -289,69 +265,120 @@ inline void unpack_k_scales(const uint8_t* scales8, int bq8_offset, uint16_t aux
     aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
 }
 
+// Shared activation bundle for Q4_K / Q5_K (8 lanes/block, 64-bit loads): activation codes u0/u1, scales d8, and
+// the min-term activation sums s2 are computed once per (block, column) and reused across 2 rows in launch_row2.
+struct Q45KX {
+    Int2 u0[2], u1[2];
+    int s2[2];
+    float d8[2];
+};
+inline Q45KX load_q45k_x(const Q81Block* bq8, int iqs) {
+    Q45KX xv;
+    const int bq8_offset = 2 * (iqs / 2);
+    const int sub = iqs & 1;
+    for (int i = 0; i < 2; ++i) {
+        const Q81Block* bq8i = bq8 + bq8_offset + i;
+        xv.d8[i] = low(bq8i->ds);
+        xv.u0[i] = ld64_a4(bq8i->qs + (size_t) 8 * sub);
+        xv.u1[i] = ld64_a4(bq8i->qs + 16 + (size_t) 8 * sub);
+        int s2 = dp4a(0x01010101, xv.u0[i].x, 0);
+        s2 = dp4a(0x01010101, xv.u0[i].y, s2);
+        s2 = dp4a(0x01010101, xv.u1[i].x, s2);
+        xv.s2[i] = dp4a(0x01010101, xv.u1[i].y, s2);
+    }
+    return xv;
+}
+
 struct Q5KTraits {
     using Block = Q5KBlock;
-    static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * WARP / QI;
-    static int kqs(int tid) { return VDR * (tid % (QI / VDR)); }
-    struct W { int vl[2], vh[2]; uint8_t sc[4]; half2 dm; int bq8_offset; };
+    using X = Q45KX;
+    static constexpr int DIV = QK, T = 8, KBY = QK / Q8K, BPI = WARPS * WARP / 8;
+    static int kqs(int tid) { return tid % 8; }
+    struct W { Int2 vl0, vl1, vh0, vh1; uint8_t sc[4]; half2 dm; };
     static W load(const Block* bq5, int iqs) {
         W r;
-        r.bq8_offset = 2 * ((iqs / 2) / 4);
-        const uint8_t* ql = bq5->qs + (size_t) 16 * r.bq8_offset + (size_t) 4 * ((iqs / 2) % 4);
-        const uint8_t* qh = bq5->qh + (size_t) 4 * ((iqs / 2) % 4);
-        r.vl[0] = load_int(ql, 0);
-        r.vl[1] = load_int(ql, 4);
-        r.vh[0] = load_int(qh, 0) >> r.bq8_offset;
-        r.vh[1] = load_int(qh, 4) >> r.bq8_offset;
+        const int bq8_offset = 2 * (iqs / 2);
+        const int sub = iqs & 1;
+        const uint8_t* ql = bq5->qs + (size_t) 16 * bq8_offset + (size_t) 8 * sub;
+        const uint8_t* qh = bq5->qh + (size_t) 8 * sub;
+        r.vl0 = ld64_a4(ql);
+        r.vl1 = ld64_a4(ql + 16);
+        const Int2 h0 = ld64_a4(qh);
+        const Int2 h1 = ld64_a4(qh + 16);
+        r.vh0 = {static_cast<int>(static_cast<uint32_t>(h0.x) >> bq8_offset),
+                 static_cast<int>(static_cast<uint32_t>(h0.y) >> bq8_offset)};
+        r.vh1 = {static_cast<int>(static_cast<uint32_t>(h1.x) >> bq8_offset),
+                 static_cast<int>(static_cast<uint32_t>(h1.y) >> bq8_offset)};
         uint16_t aux[2];
-        unpack_k_scales(bq5->scales, r.bq8_offset, aux);
+        unpack_k_scales(bq5->scales, bq8_offset, aux);
         for (int k = 0; k < 4; ++k) r.sc[k] = (uint8_t) (aux[k / 2] >> (8 * (k % 2)));
         r.dm = bq5->dm;
         return r;
     }
-    static float apply(const W& r, const Q81Block* bq8, int iqs) {
-        int u[4];
-        float d8[2];
+    static X load_x(const Q81Block* bq8, int iqs) { return load_q45k_x(bq8, iqs); }
+    static float apply_x(const W& r, const X& xv) {
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
         for (int i = 0; i < 2; ++i) {
-            const Q81Block* bq8i = bq8 + r.bq8_offset + i;
-            d8[i] = low(bq8i->ds);
-            u[(size_t) 2 * i] = load_int(bq8i->qs, (iqs / 2) % 4);
-            u[2 * i + 1] = load_int(bq8i->qs, (iqs / 2) % 4 + 4);
+            const int v00 = ((r.vl0.x >> (4 * i)) & 0x0f0f0f0f) | (((r.vh0.x >> i) << 4) & 0x10101010);
+            const int v01 = ((r.vl0.y >> (4 * i)) & 0x0f0f0f0f) | (((r.vh0.y >> i) << 4) & 0x10101010);
+            const int v10 = ((r.vl1.x >> (4 * i)) & 0x0f0f0f0f) | (((r.vh1.x >> i) << 4) & 0x10101010);
+            const int v11 = ((r.vl1.y >> (4 * i)) & 0x0f0f0f0f) | (((r.vh1.y >> i) << 4) & 0x10101010);
+            int dot1 = dp4a(v00, xv.u0[i].x, 0);
+            dot1 = dp4a(v01, xv.u0[i].y, dot1);
+            dot1 = dp4a(v10, xv.u1[i].x, dot1);
+            dot1 = dp4a(v11, xv.u1[i].y, dot1);
+            sumf_d += xv.d8[i] * (float) (dot1 * r.sc[i]);
+            sumf_m += xv.d8[i] * (float) (xv.s2[i] * r.sc[i + 2]);
         }
-        return q5_q8_dot_impl(r.vl, r.vh, u, r.sc, r.sc + 2, r.dm, d8);
+        return low(r.dm) * sumf_d - high(r.dm) * sumf_m;
     }
+    static float apply(const W& r, const Q81Block* bq8, int iqs) { return apply_x(r, load_x(bq8, iqs)); }
 };
 struct Q4KTraits {
     using Block = Q4KBlock;
-    static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * WARP / QI;
-    static int kqs(int tid) { return VDR * (tid % (QI / VDR)); }
-    struct W { int v[2]; uint8_t sc[4]; half2 dm; int bq8_offset; };
+    using X = Q45KX;
+    static constexpr int DIV = QK, T = 8, KBY = QK / Q8K, BPI = WARPS * WARP / 8;
+    static int kqs(int tid) { return tid % 8; }
+    struct W { Int2 v0, v1; uint8_t sc[4]; half2 dm; };
     static W load(const Block* bq4, int iqs) {
         W r;
-        r.bq8_offset = 2 * ((iqs / 2) / 4);
-        const uint8_t* ql = bq4->qs + (size_t) 16 * r.bq8_offset + (size_t) 4 * ((iqs / 2) % 4);
-        r.v[0] = load_int(ql, 0);
-        r.v[1] = load_int(ql, 4);
+        const int bq8_offset = 2 * (iqs / 2);
+        const int sub = iqs & 1;
+        const uint8_t* ql = bq4->qs + (size_t) 16 * bq8_offset + (size_t) 8 * sub;
+        r.v0 = ld64_a4(ql);
+        r.v1 = ld64_a4(ql + 16);
         uint16_t aux[2];
-        unpack_k_scales(bq4->scales, r.bq8_offset, aux);
+        unpack_k_scales(bq4->scales, bq8_offset, aux);
         for (int k = 0; k < 4; ++k) r.sc[k] = (uint8_t) (aux[k / 2] >> (8 * (k % 2)));
         r.dm = bq4->dm;
         return r;
     }
-    static float apply(const W& r, const Q81Block* bq8, int iqs) {
-        int u[4];
-        float d8[2];
+    static X load_x(const Q81Block* bq8, int iqs) { return load_q45k_x(bq8, iqs); }
+    static float apply_x(const W& r, const X& xv) {
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
         for (int i = 0; i < 2; ++i) {
-            const Q81Block* bq8i = bq8 + r.bq8_offset + i;
-            d8[i] = low(bq8i->ds);
-            u[(size_t) 2 * i] = load_int(bq8i->qs, (iqs / 2) % 4);
-            u[2 * i + 1] = load_int(bq8i->qs, (iqs / 2) % 4 + 4);
+            const int v00 = (r.v0.x >> (4 * i)) & 0x0f0f0f0f;
+            const int v01 = (r.v0.y >> (4 * i)) & 0x0f0f0f0f;
+            const int v10 = (r.v1.x >> (4 * i)) & 0x0f0f0f0f;
+            const int v11 = (r.v1.y >> (4 * i)) & 0x0f0f0f0f;
+            int dot1 = dp4a(v00, xv.u0[i].x, 0);
+            dot1 = dp4a(v01, xv.u0[i].y, dot1);
+            dot1 = dp4a(v10, xv.u1[i].x, dot1);
+            dot1 = dp4a(v11, xv.u1[i].y, dot1);
+            sumf_d += xv.d8[i] * (float) (dot1 * r.sc[i]);
+            sumf_m += xv.d8[i] * (float) (xv.s2[i] * r.sc[i + 2]);
         }
-        return q4_q8_dot_impl(r.v, u, r.sc, r.sc + 2, r.dm, d8);
+        return low(r.dm) * sumf_d - high(r.dm) * sumf_m;
     }
+    static float apply(const W& r, const Q81Block* bq8, int iqs) { return apply_x(r, load_x(bq8, iqs)); }
 };
 // Exact pinned vec_dot_q2_0_q8_1: each thread handles one 32-element chunk.  The weight block is only 2-byte
-// aligned, so qs is loaded as int16_t, unlike the naturally 4-byte aligned activation codes.
+// aligned, so qs is loaded as uint16_t, unlike the naturally 4-byte aligned activation codes.  The codes are spread
+// to bytes by iq_bits.hpp's q2_0_bytes (the same bytes as the pinned __byte_perm table 0x020100ff): on Xe a
+// __byte_perm is about 30 integer instructions, and the B70's decode of Q2_0 rows was 15% slower than iq_kernels.cpp's
+// body with q2_0_bytes (KERNEL-STAGE1, DUEL.md).
 struct Q20Traits {
     using Block = Q20Block;
     static constexpr int DIV = 64, T = 2, KBY = 2, BPI = WARPS * WARP / 2;
@@ -360,13 +387,39 @@ struct Q20Traits {
     static W load(const Block* w, int iqs) {
         W r;
         r.d2 = (float) w->d;
-        const int16_t* qs = reinterpret_cast<const int16_t*>(w->qs) + (size_t) iqs * 4;
+        const uint16_t* qs = reinterpret_cast<const uint16_t*>(w->qs) + (size_t) iqs * 4;
+        for (int j = 0; j < 4; ++j) {   // eight codes, the lowest bits first: codes 0..3 to qx, 4..7 to qy
+            const uint32_t q = qs[j];
+            r.qx[j] = (int) iq_bits::q2_0_bytes(q & 0xFFu);
+            r.qy[j] = (int) iq_bits::q2_0_bytes(q >> 8);
+        }
+        return r;
+    }
+    static float apply(const W& r, const Q81Block* x, int iqs) {
+        const Q81Block* chunk = x + iqs;
+        int sumi = 0;
         for (int j = 0; j < 4; ++j) {
-            const int q = qs[j];
-            const uint32_t qe = (uint32_t) byte_perm(0x020100ff, 0x020100ff, (uint32_t) (q >> 0));
-            const uint32_t qo = (uint32_t) byte_perm(0x020100ff, 0x020100ff, (uint32_t) (q >> 2));
-            r.qx[j] = byte_perm(qe, qo, 0x5140);
-            r.qy[j] = byte_perm(qe, qo, 0x7362);
+            sumi = dp4a(load_int(chunk->qs, j * 2), r.qx[j], sumi);
+            sumi = dp4a(load_int(chunk->qs, j * 2 + 1), r.qy[j], sumi);
+        }
+        return r.d2 * low(chunk->ds) * (float) sumi;
+    }
+};
+// Prism PQ2_0 (GGML type 142, group size 128): same 2-bit encoding as Q2_0 (code - 1), 4 lanes per 128-element block
+// (each lane handles one 32-element chunk against one Q8_1 block).
+struct PQ20Traits {
+    using Block = PQ20Block;
+    static constexpr int DIV = 128, T = 4, KBY = 4, BPI = WARPS * WARP / 4;
+    static int kqs(int tid) { return tid % 4; }
+    struct W { int qx[4], qy[4]; float d2; };
+    static W load(const Block* w, int iqs) {
+        W r;
+        r.d2 = (float) w->d;
+        const uint16_t* qs = reinterpret_cast<const uint16_t*>(w->qs) + (size_t) iqs * 4;
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q = qs[j];
+            r.qx[j] = (int) iq_bits::q2_0_bytes(q & 0xFFu);
+            r.qy[j] = (int) iq_bits::q2_0_bytes(q >> 8);
         }
         return r;
     }
@@ -437,33 +490,58 @@ struct Q2KTraits {
         return q2_q8_dot_impl(r.v, u, r.scales, r.dm, d8);
     }
 };
+// Q6_K (16 lanes/block, 64-bit loads for ql, qh, and Q8_1 qs): each lane consumes two consecutive 32-bit slices
+// sharing identical scales, d, and Q8_1 block scales, cutting scale/activation loads in half and sharing X across 2
+// rows in launch_row2.
 struct Q6KTraits {
     using Block = Q6KBlock;
-    static constexpr int DIV = 256, T = 32, KBY = 8, BPI = WARPS * WARP / 32;
-    static int kqs(int tid) { return tid % 32; }
-    struct W { int vl, vh; float d; const int8_t* scales; int bq8_offset; };
+    static constexpr int DIV = 256, T = 16, KBY = 8, BPI = WARPS * WARP / 16;
+    static int kqs(int tid) { return tid % 16; }
+    struct W { Int2 vl, vh; float d; int8_t sc[2]; };
+    struct X { Int2 u[2]; float d8[2]; };
     static W load(const Block* w, int iqs) {
         W r;
-        r.bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
-        const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
-        const int vh_shift = 2 * ((iqs % 16) / 8);
-        r.vl = load_int_b2(w->ql, iqs);
-        r.vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
-        r.scales = w->scales + scale_offset;
+        const int scale_offset = 8 * (iqs / 8) + (iqs % 8) / 2;
+        const int vh_shift = 2 * ((iqs % 8) / 4);
+        r.vl = ld64_a2(w->ql + (size_t) 8 * iqs);
+        const Int2 qh = ld64_a2(w->qh + (size_t) 32 * (iqs / 8) + (size_t) 8 * (iqs % 4));
+        r.vh = {static_cast<int>(static_cast<uint32_t>(qh.x) >> vh_shift),
+                static_cast<int>(static_cast<uint32_t>(qh.y) >> vh_shift)};
+        const int8_t* sp = w->scales + scale_offset;
+        r.sc[0] = sp[0];
+        r.sc[1] = sp[4];
         r.d = (float) w->d;
         return r;
     }
-    static float apply(const W& r, const Q81Block* x, int iqs) {
-        int u[2];
-        float d8[2];
+    static X load_x(const Q81Block* x, int iqs) {
+        X xv;
+        const int bq8_offset = 4 * (iqs / 8) + (iqs % 8) / 4;
+        const int q8_byte = 8 * (iqs % 4);
         for (int i = 0; i < 2; ++i) {
-            u[i] = load_int(x[r.bq8_offset + 2 * i].qs, iqs % 8);
-            d8[i] = low(x[r.bq8_offset + 2 * i].ds);
+            const Q81Block& bx = x[bq8_offset + 2 * i];
+            xv.u[i] = ld64_a4(bx.qs + q8_byte);
+            xv.d8[i] = low(bx.ds);
         }
-        return q6_q8_dot_impl(r.vl, r.vh, u, r.scales, r.d, d8);
+        return xv;
     }
+    static float apply_x(const W& r, const X& xv) {
+        float sumf = 0.0f;
+        for (int i = 0; i < 2; ++i) {
+            const int s = r.sc[i];  // NOLINT(bugprone-signed-char-misuse): Q6_K scales are signed
+            const int vil0 = (r.vl.x >> (4 * i)) & 0x0f0f0f0f;
+            const int vih0 = ((r.vh.x >> (4 * i)) << 4) & 0x30303030;
+            const int vi0 = vsubss4(vil0 | vih0, 0x20202020);
+            const int vil1 = (r.vl.y >> (4 * i)) & 0x0f0f0f0f;
+            const int vih1 = ((r.vh.y >> (4 * i)) << 4) & 0x30303030;
+            const int vi1 = vsubss4(vil1 | vih1, 0x20202020);
+            const int dot = dp4a(vi1, xv.u[i].y, dp4a(vi0, xv.u[i].x, 0));
+            sumf += xv.d8[i] * (float) (dot * s);
+        }
+        return r.d * sumf;
+    }
+    static float apply(const W& r, const Q81Block* x, int iqs) { return apply_x(r, load_x(x, iqs)); }
 };
-// kNativeQ6KRows: Q6KTraits' loads from the row's split arrays, every 32-bit load aligned; the same values reach
+// kNativeQ6KRows: Q6KTraits' loads from the row's split arrays, every 64-bit load aligned; the same values reach
 // the same dot, so the results are Q6KTraits' bit for bit.
 struct Q6KRowTraits : Q6KTraits {
     static W load_row(const uint8_t* weights, int row, int kbx, int bpr, int iqs) {
@@ -471,39 +549,65 @@ struct Q6KRowTraits : Q6KTraits {
         const uint8_t* ql = base + std::size_t(kbx) * 128;
         const uint8_t* qh = base + std::size_t(bpr) * 128 + std::size_t(kbx) * 64;
         W r;
-        r.bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
-        const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
-        const int vh_shift = 2 * ((iqs % 16) / 8);
-        r.vl = load_int(ql, iqs);
-        r.vh = load_int(qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
-        r.scales = reinterpret_cast<const int8_t*>(base + std::size_t(bpr) * 192 + std::size_t(kbx) * 16) + scale_offset;
+        const int scale_offset = 8 * (iqs / 8) + (iqs % 8) / 2;
+        const int vh_shift = 2 * ((iqs % 8) / 4);
+        r.vl = ld64_a4(ql + (size_t) 8 * iqs);
+        const Int2 qhv = ld64_a4(qh + (size_t) 32 * (iqs / 8) + (size_t) 8 * (iqs % 4));
+        r.vh = {static_cast<int>(static_cast<uint32_t>(qhv.x) >> vh_shift),
+                static_cast<int>(static_cast<uint32_t>(qhv.y) >> vh_shift)};
+        const int8_t* sp = reinterpret_cast<const int8_t*>(base + std::size_t(bpr) * 192 + std::size_t(kbx) * 16) + scale_offset;
+        r.sc[0] = sp[0];
+        r.sc[1] = sp[4];
         r.d = (float) *reinterpret_cast<const half*>(base + std::size_t(bpr) * 208 + std::size_t(kbx) * 2);
         return r;
     }
 };
-// Exact pinned vec_dot_iq4_xs_q8_1: a lane consumes one 32-element subblock, computes integer dot products, applies
-// the signed scale in the integer domain, then multiplies the two half scales and integer sum in the original order.
+// Exact pinned vec_dot_iq4_xs_q8_1: a lane consumes one 32-element subblock with 64-bit weight/activation loads,
+// computes integer dot products, applies the signed scale in the integer domain, then multiplies the two half scales
+// and integer sum in the original order.
 struct IQ4XSTraits {
     using Block = IQ4XSBlock;
     static constexpr int DIV = 256, T = 8, KBY = 8, BPI = 4 * WARPS * WARP / 32;
     static int kqs(int tid) { return 4 * (tid % 8); }
     struct W { Int2 v[4]; int ls; float dw; };
+    struct X { Int2 u0[2], u1[2]; float d8; };
     static W load(const Block* w, int iqs) {
         W r;
-        for (int j = 0; j < 4; ++j) r.v[j] = iq4_table_lookup(load_int(w->qs, iqs + j));
+        const uint8_t* qp = w->qs + (size_t) 4 * iqs;
+        const Int2 q0 = ld64_a4(qp);
+        const Int2 q1 = ld64_a4(qp + 8);
+        r.v[0] = iq4_table_lookup(q0.x);
+        r.v[1] = iq4_table_lookup(q0.y);
+        r.v[2] = iq4_table_lookup(q1.x);
+        r.v[3] = iq4_table_lookup(q1.y);
         r.ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) | (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
         r.dw = (float) w->d;
         return r;
     }
-    static float apply(const W& r, const Q81Block* x, int iqs) {
-        int sumi = 0;
-        for (int j = 0; j < 4; ++j) {
-            sumi = dp4a(r.v[j].x, load_int(x[iqs / 4].qs, j), sumi);
-            sumi = dp4a(r.v[j].y, load_int(x[iqs / 4].qs, j + 4), sumi);
-        }
-        sumi *= r.ls - 32;
-        return r.dw * low(x[iqs / 4].ds) * (float) sumi;
+    static X load_x(const Q81Block* x, int iqs) {
+        X xv;
+        const Q81Block& bx = x[iqs / 4];
+        xv.u0[0] = ld64_a4(bx.qs);
+        xv.u0[1] = ld64_a4(bx.qs + 8);
+        xv.u1[0] = ld64_a4(bx.qs + 16);
+        xv.u1[1] = ld64_a4(bx.qs + 24);
+        xv.d8 = low(bx.ds);
+        return xv;
     }
+    static float apply_x(const W& r, const X& xv) {
+        int sumi = 0;
+        sumi = dp4a(r.v[0].x, xv.u0[0].x, sumi);
+        sumi = dp4a(r.v[0].y, xv.u1[0].x, sumi);
+        sumi = dp4a(r.v[1].x, xv.u0[0].y, sumi);
+        sumi = dp4a(r.v[1].y, xv.u1[0].y, sumi);
+        sumi = dp4a(r.v[2].x, xv.u0[1].x, sumi);
+        sumi = dp4a(r.v[2].y, xv.u1[1].x, sumi);
+        sumi = dp4a(r.v[3].x, xv.u0[1].y, sumi);
+        sumi = dp4a(r.v[3].y, xv.u1[1].y, sumi);
+        sumi *= r.ls - 32;
+        return r.dw * xv.d8 * (float) sumi;
+    }
+    static float apply(const W& r, const Q81Block* x, int iqs) { return apply_x(r, load_x(x, iqs)); }
 };
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves the pinned 64/32-block iteration and
 // 2048/1024-element small-K thresholds.
@@ -515,6 +619,28 @@ struct SmallTraits {
     struct W { const Weight* w; };
     static W load(const Block* w, int) { return W{w}; }
     static float apply(const W& r, const Q81Block* x, int k) { return small_q8_dot(r.w, x, k); }
+};
+// Preload Q8_0 weights once per block in load() instead of reloading per column in apply():
+// identical dot arithmetic with fewer live pointers across NCOLS.
+template<>
+struct SmallTraits<Q80Block, 8> {
+    using Block = Q80Block;
+    static constexpr int DIV = 32, T = 4, KBY = 1, BPI = 2 * WARPS * WARP / 8;
+    static int kqs(int tid) { return 2 * (tid % 4); }
+    struct W { Int2 q; float d; };
+    struct X { Int2 u; float d1; };
+    static W load(const Block* w, int iqs) {
+        return W{ld64_a2(w->qs + (size_t) 4 * iqs), (float) w->d};
+    }
+    static X load_x(const Q81Block* x, int iqs) {
+        return X{ld64_a4(x->qs + (size_t) 4 * iqs), low(x->ds)};
+    }
+    static float apply_x(const W& r, const X& xv) {
+        int sumi = dp4a(r.q.x, xv.u.x, 0);
+        sumi = dp4a(r.q.y, xv.u.y, sumi);
+        return r.d * xv.d1 * float(sumi);
+    }
+    static float apply(const W& r, const Q81Block* x, int iqs) { return apply_x(r, load_x(x, iqs)); }
 };
 
 // ---------------------------------------------------------------- the kernel
@@ -529,10 +655,14 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     constexpr int PW = NW - 1 > 0 ? NW - 1 : 1;
+    constexpr bool SPLIT_ROWS = (ROWS > 1) && (NCOLS >= 9) && !(ROWS == 2 && NCOLS == 9) &&
+                                !(ROWS == 2 && NCOLS <= 12 && std::is_same_v<F, IQ4XSTraits>) &&
+                                !(std::is_same_v<typename F::Block, IQ4NLBlock> && NCOLS >= 15);
+    constexpr int PARTIAL_ROWS = SPLIT_ROWS ? 1 : ROWS;
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> partial(sycl::range<1>(PW * NCOLS * ROWS * WARP), h);
+        sycl::local_accessor<float, 1> partial(sycl::range<1>(PW * NCOLS * PARTIAL_ROWS * WARP), h);
         h.parallel_for(sycl::nd_range<1>(groups * NW * WARP, (size_t) NW * WARP),
-                       [=](sycl::nd_item<1> it) STRATA_AMD_REQD_WG(NW * WARP) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(NW * WARP), sycl::reqd_sub_group_size(WARP)]] {
             constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
             const sycl::sub_group sg = it.get_sub_group();
             const int ty = (int) sg.get_group_linear_id(), tx = (int) sg.get_local_linear_id();
@@ -540,44 +670,83 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
             const int row0 = ROWS * (int) it.get_group(0);
             const int blocks_per_row = n_in / F::DIV;
             const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
-            float tmp[NCOLS][ROWS] = {};
-            for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
-                const int kby = kbx * F::KBY;
-                const int kqs = F::kqs(tid);
+            if constexpr (!SPLIT_ROWS) {
+                float tmp[NCOLS][ROWS] = {};
+                for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
+                    const int kby = kbx * F::KBY;
+                    const int kqs = F::kqs(tid);
+                    #pragma unroll
+                    for (int i = 0; i < ROWS; ++i) {
+                        if (row0 + i < n_out) {
+                            typename F::W wv;
+                            if constexpr (requires { F::load_row; })
+                                wv = F::load_row(static_cast<const uint8_t*>(weights), row0 + i, kbx, blocks_per_row, kqs);
+                            else
+                                wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+                            #pragma unroll
+                            for (int j = 0; j < NCOLS; ++j)
+                                tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                        }
+                    }
+                }
+                auto at = [&](int l, int j, int i, int lane) -> float& {
+                    return partial[((l * NCOLS + j) * ROWS + i) * WARP + lane];
+                };
+                if (ty > 0) {
+                    #pragma unroll
+                    for (int j = 0; j < NCOLS; ++j)
+                        #pragma unroll
+                        for (int i = 0; i < ROWS; ++i) at(ty - 1, j, i, tx) = tmp[j][i];
+                }
+                sycl::group_barrier(it.get_group());
+                if (ty > 0) return;
                 #pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    #pragma unroll
+                    for (int i = 0; i < ROWS; ++i) {
+                        for (int l = 0; l < NW - 1; ++l) tmp[j][i] += at(l, j, i, tx);
+                        tmp[j][i] = warp_sum(sg, tmp[j][i]);
+                        if (tx == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+                    }
+                }
+            } else {
+                auto at = [&](int l, int j, int lane) -> float& {
+                    return partial[(l * NCOLS + j) * WARP + lane];
+                };
+                // Process one output row at a time so only NCOLS accumulators and one weight block are live
+                // (cuts register pressure and local memory by ROWS x with identical per-row arithmetic).
+#pragma clang loop unroll(disable)
                 for (int i = 0; i < ROWS; ++i) {
-                    // The source assumes allocator padding for partial row groups. This
-                    // guard preserves every valid row's math without an out-of-bounds read.
-                    if (row0 + i < n_out) {
+                    if (row0 + i >= n_out) break;              // uniform across the work-group
+                    float tmp[NCOLS] = {};
+                    const int kqs = F::kqs(tid);
+                    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
+                        const int kby = kbx * F::KBY;
                         typename F::W wv;
                         if constexpr (requires { F::load_row; })
                             wv = F::load_row(static_cast<const uint8_t*>(weights), row0 + i, kbx, blocks_per_row, kqs);
                         else
                             wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+                        const Q81Block* xk = x + kby;
                         #pragma unroll
-                        for (int j = 0; j < NCOLS; ++j)
-                            tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                        for (int j = 0; j < NCOLS; ++j, xk += x_stride)
+                            tmp[j] += F::apply(wv, xk, kqs);
                     }
-                }
-            }
-            auto at = [&](int l, int j, int i, int lane) -> float& {
-                return partial[((l * NCOLS + j) * ROWS + i) * WARP + lane];
-            };
-            if (ty > 0) {
-                #pragma unroll
-                for (int j = 0; j < NCOLS; ++j)
-                    #pragma unroll
-                    for (int i = 0; i < ROWS; ++i) at(ty - 1, j, i, tx) = tmp[j][i];
-            }
-            sycl::group_barrier(it.get_group());
-            if (ty > 0) return;
-            #pragma unroll
-            for (int j = 0; j < NCOLS; ++j) {
-                #pragma unroll
-                for (int i = 0; i < ROWS; ++i) {
-                    for (int l = 0; l < NW - 1; ++l) tmp[j][i] += at(l, j, i, tx);
-                    tmp[j][i] = warp_sum(sg, tmp[j][i]);
-                    if (tx == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+                    if (ty > 0) {
+                        #pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) at(ty - 1, j, tx) = tmp[j];
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (ty == 0) {
+                        float* yk = y + row0 + i;
+                        #pragma unroll
+                        for (int j = 0; j < NCOLS; ++j, yk += n_out) {
+                            for (int l = 0; l < NW - 1; ++l) tmp[j] += at(l, j, tx);
+                            tmp[j] = warp_sum(sg, tmp[j]);
+                            if (tx == 0) *yk = tmp[j];
+                        }
+                    }
+                    if (i + 1 < ROWS) sycl::group_barrier(it.get_group());
                 }
             }
         });
@@ -599,7 +768,7 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
     const int rows_all = weights2 ? 2 * n_out : n_out;
     const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
     return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
-                          [=](sycl::nd_item<1> it) STRATA_AMD_REQD_WG(RPG * WARP) [[sycl::reqd_sub_group_size(WARP)]] {
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_linear_id();
         int row = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
@@ -622,12 +791,112 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
                 wv = F::load_row(static_cast<const uint8_t*>(wsrc), row, kbx, blocks_per_row, kqs);
             else
                 wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+            #pragma unroll
             for (int j = 0; j < NCOLS; ++j)
                 tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
         }
+        #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
             const float s = warp_sum(sg, tmp[j]);
             if (lane == 0) ydst[std::size_t(j) * n_out + row] = s;
+        }
+    });
+}
+
+// Interleaved 2-row per sub-group layout (G1): each sub-group computes two consecutive output rows in a single K
+// pass, loading the activation x (and Q4_K/Q5_K min-term sum s2) once per block and sharing it across both rows.
+// Each row accumulates the exact same block sequence and xor reduction as launch_row (bit-exact with 1-row/SG).
+template<typename F, int NCOLS, int RPG>
+sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out) {
+    static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int sg_total = (n_out + 1) / 2;
+    const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
+    return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) sg.get_local_linear_id();
+        const int row0 = ((int) it.get_group(0) * RPG + (int) sg.get_group_linear_id()) * 2;
+        if (row0 >= n_out) return;
+        const bool has1 = (row0 + 1) < n_out;
+        const int blocks_per_row = n_in / F::DIV;
+        const int x_stride = n_in / Q8K;
+        const int kqs = F::kqs(lane);
+        float tmp0[NCOLS] = {};
+        float tmp1[NCOLS] = {};
+        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+            typename F::W w0{}, w1{};
+            if constexpr (requires { F::load_row; }) {
+                w0 = F::load_row(static_cast<const uint8_t*>(weights), row0, kbx, blocks_per_row, kqs);
+                if (has1) w1 = F::load_row(static_cast<const uint8_t*>(weights), row0 + 1, kbx, blocks_per_row, kqs);
+            } else {
+                w0 = F::load(w + std::size_t(row0) * blocks_per_row + kbx, kqs);
+                if (has1) w1 = F::load(w + std::size_t(row0 + 1) * blocks_per_row + kbx, kqs);
+            }
+            #pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xj = x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY;
+                if constexpr (requires { F::load_x; }) {
+                    const typename F::X xv = F::load_x(xj, kqs);
+                    tmp0[j] += F::apply_x(w0, xv);
+                    if (has1) tmp1[j] += F::apply_x(w1, xv);
+                } else {
+                    tmp0[j] += F::apply(w0, xj, kqs);
+                    if (has1) tmp1[j] += F::apply(w1, xj, kqs);
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const float s0 = warp_sum(sg, tmp0[j]);
+            const float s1 = warp_sum(sg, tmp1[j]);
+            if (lane == 0) {
+                y[std::size_t(j) * n_out + row0] = s0;
+                if (has1) y[std::size_t(j) * n_out + row0 + 1] = s1;
+            }
+        }
+    });
+}
+
+// Multi-row sub-group layout (kept distinct from launch_row so the 1-row/SG hot loop retains zero extra live state):
+// each sub-group processes `rows_per_sg` consecutive output rows with identical per-row arithmetic (bitwise equal to
+// launch_row), reducing tail-wave underutilization on large GPUs when selected by the out-of-cache autotuner.
+template<typename F, int NCOLS, int RPG>
+sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                             int rows_per_sg) {
+    static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int sg_total = (n_out + rows_per_sg - 1) / rows_per_sg;
+    const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
+    return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(RPG * WARP), sycl::reqd_sub_group_size(WARP)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) sg.get_local_linear_id();
+        const int row_base = ((int) it.get_group(0) * RPG + (int) sg.get_group_linear_id()) * rows_per_sg;
+        if (row_base >= n_out) return;
+        const int row_end = row_base + rows_per_sg < n_out ? row_base + rows_per_sg : n_out;
+        const int blocks_per_row = n_in / F::DIV;
+        const int x_stride = n_in / Q8K;
+        const int kqs = F::kqs(lane);
+        for (int row = row_base; row < row_end; ++row) {
+            float tmp[NCOLS] = {};
+            for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+                typename F::W wv;
+                if constexpr (requires { F::load_row; })
+                    wv = F::load_row(static_cast<const uint8_t*>(weights), row, kbx, blocks_per_row, kqs);
+                else
+                    wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+                #pragma unroll
+                for (int j = 0; j < NCOLS; ++j)
+                    tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
+            }
+            #pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const float s = warp_sum(sg, tmp[j]);
+                if (lane == 0) y[std::size_t(j) * n_out + row] = s;
+            }
         }
     });
 }
@@ -650,18 +919,21 @@ struct Q80RowTraits {
     using Block = Q80Block;
     static constexpr int DIV = Q80Traits::DIV, T = Q80Traits::T, KBY = Q80Traits::KBY, BPI = Q80Traits::BPI;
     static int kqs(int tid) { return Q80Traits::kqs(tid); }
-    struct W { const uint8_t* qs; float d; };
-    static W load_row(const uint8_t* weights, int row, int kbx, int bpr, int) {
+    struct W { Int2 q; float d; };
+    using X = Q80Traits::X;
+    static W load_row(const uint8_t* weights, int row, int kbx, int bpr, int iqs) {
         const uint8_t* base = weights + std::size_t(row) * bpr * sizeof(Q80Block);
-        return W{base + std::size_t(kbx) * 32,
+        const uint8_t* qs = base + std::size_t(kbx) * 32;
+        return W{ld64_a4(qs + (size_t) 4 * iqs),
                  (float) *reinterpret_cast<const half*>(base + std::size_t(bpr) * 32 + std::size_t(kbx) * 2)};
     }
-    static float apply(const W& r, const Q81Block* x, int iqs) {
-        int sumi = 0;
-        for (int i = 0; i < 2; ++i) sumi = dp4a(load_int(r.qs, iqs + i), load_int(x->qs, iqs + i), sumi);
-        const float d1 = low(x->ds);
-        return r.d * d1 * float(sumi);
+    static X load_x(const Q81Block* x, int iqs) { return Q80Traits::load_x(x, iqs); }
+    static float apply_x(const W& r, const X& xv) {
+        int sumi = dp4a(r.q.x, xv.u.x, 0);
+        sumi = dp4a(r.q.y, xv.u.y, sumi);
+        return r.d * xv.d1 * float(sumi);
     }
+    static float apply(const W& r, const Q81Block* x, int iqs) { return apply_x(r, load_x(x, iqs)); }
 };
 using IQ4NLTraits = SmallTraits<IQ4NLBlock, 4>;
 
@@ -680,6 +952,7 @@ template <> inline constexpr int kWideFmt<Q50Traits> = 9;
 template <> inline constexpr int kWideFmt<Q80Traits> = 10;
 template <> inline constexpr int kWideFmt<Q80RowTraits> = 11;
 template <> inline constexpr int kWideFmt<IQ4NLTraits> = 12;
+template <> inline constexpr int kWideFmt<PQ20Traits> = 13;
 
 }  // namespace
 }  // namespace strata::kernels

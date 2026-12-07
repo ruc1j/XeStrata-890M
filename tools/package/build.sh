@@ -28,9 +28,10 @@
 # Ubuntu packages' compiler cache.
 #
 # Kept between builds: the compiler cache, build/pkg-ccache/<distro>/ (ccache, one per distribution as their
-# compilers differ; at most XESTRATA_CCACHE_MAX, default 30G), from which a package built after another of the same
+# compilers differ; at most XESTRATA_CCACHE_MAX, default 40G), from which a package built after another of the same
 # distribution takes most of intel/llvm's and the engine's objects; and in build/pkg-cache/<distro>/, the packages apt
-# and dnf fetched and intel/llvm's finished toolchains, one per variant and what decides it (tools/package/reuse.sh).
+# and dnf fetched, intel/llvm's finished toolchains, one per variant and what decides it, and the engine's device links'
+# outputs (devlink/common/, shared across variants and keyed per target family and toolchain) (tools/package/reuse.sh).
 # Every build uses the second too, a release's builds (.claude/skills/release/scripts/build-packages.sh) included:
 # the reuse is keyed per distribution and toolchain (tools/package/reuse.sh).  XESTRATA_PKG_CLEAN=1 is an explicit
 # opt-out that leaves it out, so the build tools are fetched and intel/llvm is built again.  Deleting a folder
@@ -94,7 +95,7 @@ mkdir -p "$cache" "$downloads"
 echo "building $distro $variant from $rev in $image ..."
 git archive --format=tar "$rev" | podman run --rm -i --pull=missing \
   -v "$PWD/$out:/out:Z" -v "$cache:/ccache:Z" -v "$PWD/$downloads:/cache:Z" -e CCACHE_DIR=/ccache \
-  -e CCACHE_MAXSIZE="${XESTRATA_CCACHE_MAX:-30G}" \
+  -e CCACHE_MAXSIZE="${XESTRATA_CCACHE_MAX:-40G}" \
   -e CCACHE_COMPILERCHECK="${XESTRATA_CCACHE_COMPILERCHECK:-content}" \
   -e CCACHE_BASEDIR="${XESTRATA_CCACHE_BASEDIR:-/src}" \
   -e CCACHE_NOHASHDIR="${XESTRATA_CCACHE_NOHASHDIR:-1}" \

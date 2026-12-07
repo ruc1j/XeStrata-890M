@@ -22,11 +22,7 @@ bool embed_type_supported(int ggml_type) noexcept;
 /// Bytes of one row of `n` values of `ggml_type` (n a multiple of the type's block).
 size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 
-/// q8_1 blocks for `n_rows` rows of `n_cols` floats (n_cols a multiple of 32): y is n_rows * n_cols/32 blocks.
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
 
-/// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
-void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
 /// One R1Q2 matrix: `codes` has n_out rows, each row_bytes apart; scales have one FP16 row base per row, one FP16
 /// column scale per 128 values, and packed two-bit scale indices in row-major order. All pointers are device pointers.
@@ -129,9 +125,13 @@ void iq_dequant_gu_f16(int ggml_type, const void* gate, const void* up, int64_t 
 void iq_dequant_expert_f16(int gu_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
                            int d_type, const void* down, uint16_t* d_dst, void* stream);
 
-/// Whether iq_gemm_grouped_f16 takes weights of `ggml_type` in [N, K] matrices: N and K multiples of 128.  Q3_K is
-/// not taken.
+/// Whether iq_gemm_grouped_f16 takes weights of `ggml_type` in [N, K] matrices: N and K multiples of 128.  The
+/// i-quants, Q2_0 and the trellis types, and the legacy and K-quant formats dequant_f16 takes (Q4_0, Q5_0, Q5_1, Q8_0,
+/// Q2_K to Q6_K).
 bool iq_gemm_grouped_ok(int ggml_type, int64_t N, int64_t K) noexcept;
+/// Whether iq_gemm_grouped_f16 decodes `ggml_type` as one of the legacy and K-quant formats (dequant_f16's values):
+/// formats it took only from 2026-12-03, without a bound measured before.
+bool iq_gemm_k_quant(int ggml_type) noexcept;
 /// The most experts one iq_gemm_grouped_f16 takes.
 constexpr int kIqGemmGroup = 32;
 /// The rows of X one work-group of iq_gemm_grouped_f16 takes: each one dequantizes its slice of the weights again, so
@@ -173,12 +173,18 @@ struct NativeExpertLayout {
     // quantizing it (hadamard_rows).  had_block 0 = none; d_signs is a DEVICE vector of n_ff signs or nullptr.
     int had_block = 0;
     const float* d_signs = nullptr;
+    /// Gate/up activation: expert_act.hpp's kActSwiglu (0), kActSitu (1, with situ_beta and situ_linear_beta), or kActRelu2 (2).
+    int act = 0;
+    bool has_gate = true;               // false for 2-projection experts (up + down only; up_off == 0)
+    float situ_beta = 4.0f;
+    float situ_linear_beta = 25.0f;
 };
 /// Whether `native_expert_grouped` has kernels for this gate/up and down type pair at these dimensions, and the
 /// prompt path's dequantizer takes both (checked for every layer at startup, before anything is allocated).
 /// `up_type` (-1: the gate's): the up rows' type where it differs.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1) noexcept;
-NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1);
+NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1,
+                                        bool has_gate = true);
 
 /// Time the latent A gate/up's LPR / entries-a-pass candidates for this layout and keep the faster per device
 /// (the current GU_LPR / kEntriesPass are candidates).  Call at the window's init; XESTRATA_LATENT_A_LPR /
@@ -206,6 +212,10 @@ bool native_expert_canon_rows(void* stream);
 /// hadamard_rotate.  The f16 form rotates FP16 rows in place, computing in float.
 void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, int block, const float* signs, void* stream);
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, const float* signs, void* stream);
+/// Permute each row from tiled GDN value-head order [hd, nk, rep] to grouped order [hd, rep, nk]
+/// (prism.hadamard.gdn_v_grouped): out[(k * rep + r) * hd + d] = in[(r * nk + k) * hd + d].
+void gdn_v_tiled_to_grouped(const float* in, float* out, int64_t rows, int hd, int nk, int rep, void* stream);
+void gdn_v_tiled_to_grouped_f16(const uint16_t* in, uint16_t* out, int64_t rows, int hd, int nk, int rep, void* stream);
 /// The current engine device's copy of a host sign vector (hadamard_signs), made once and kept; nullptr for nullptr.
 const float* hadamard_device_signs(const float* host, int width);
 /// The same for BF16 experts (gate/up and down both BF16: qwen35moe's and qwen3moe's BF16 files), against the tokens'

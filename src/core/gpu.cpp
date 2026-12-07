@@ -3,8 +3,10 @@
 // src/core/gpu.cpp - see include/strata/core/gpu.hpp.
 #include "strata/core/gpu.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/hip_arena.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/watchdog.hpp"
 #include "strata/platform/memory.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU core_gpu
 #include "strata/kernels/device_arch_tag.hpp"
@@ -89,16 +91,31 @@ std::string refusal_state() {
            std::to_string(n) + " blocks" + ram;
 }
 
+bool is_ur_device_lost(const std::exception& e) {
+    if (const auto* se = dynamic_cast<const sycl::exception*>(&e))
+        return sycl::detail::get_ur_error(*se) == UR_RESULT_ERROR_DEVICE_LOST;
+    return false;
+}
+
 bool fail(const char* what, const std::exception& e) {
     g_error = std::string(what) + ": " + e.what();
+    if (is_ur_device_lost(e))
+        core::gpu_fatal(core::kExitGpuFatal, "device_lost", g_error.c_str(), core::current_device());
     return false;
 }
 
 // a failed poll, with the Unified Runtime result: the device's error, which the adapter prints on its own lines
 Status fail_query(const char* what, const std::exception& e) {
     g_error = std::string(what) + ": " + e.what();
-    if (const auto* se = dynamic_cast<const sycl::exception*>(&e))
-        g_error += " [UR result " + std::to_string((int) sycl::detail::get_ur_error(*se)) + "]";
+    if (const auto* se = dynamic_cast<const sycl::exception*>(&e)) {
+        const int32_t ur = sycl::detail::get_ur_error(*se);
+        g_error += " [UR result " + std::to_string((int) ur) + "]";
+        if (ur == UR_RESULT_ERROR_DEVICE_LOST) {
+            std::fprintf(stderr, "xestrata gpu-failsafe: %s\n", g_error.c_str());
+            core::dump_launch_ring(stderr, 32);
+            std::fflush(stderr);
+        }
+    }
     return Status::Failed;
 }
 
@@ -147,6 +164,7 @@ std::string failure_report(const std::exception& e) {
     try {
         auto& runtime = rt();
         const std::string status = runtime.device_status();
+        if (status == "lost") core::dump_launch_ring(stderr, 32);
         // with more than one GPU, which one (the logs' CUDA<n>)
         r += (core::Runtime::count() > 1 ? "; GPU " + std::to_string(runtime.ordinal()) : std::string("; the GPU")) +
              ": " + status;
@@ -190,8 +208,11 @@ void stream_destroy(Stream s) {
 }
 
 bool stream_sync(Stream s) {
-    try { rt_of(s).finish(q(s)); return true; }
-    catch (const std::exception& e) { return fail("stream_sync", e); }
+    try {
+        auto& queue = q(s);
+        rt_of(s).wait_short(queue, queue.ext_oneapi_submit_barrier(), "engine stream drain");
+        return true;
+    } catch (const std::exception& e) { return fail("stream_sync", e); }
 }
 
 Status stream_status(Stream s) {
@@ -492,6 +513,7 @@ void pin_reserve_release() {
 }
 
 void free(const void* p) {
+    if (core::hip_arena::free_if_owned(p)) return;
     {
         std::lock_guard<std::mutex> lock(g_nc_mu);
         if (auto it = g_nc.find(p); it != g_nc.end()) {
@@ -593,6 +615,11 @@ std::mutex g_vmem_mu;
 std::map<int, bool> g_vmem_ok;   // per engine device: vmem_usable's answer, found once
 
 }  // namespace
+
+bool vmem_hip_backend() {
+    try { return rt().device().get_backend() == sycl::backend::ext_oneapi_hip; }
+    catch (const std::exception&) { return false; }
+}
 
 bool vmem_supported() {
     try { return rt().device().has(sycl::aspect::ext_oneapi_virtual_mem); }
@@ -699,6 +726,7 @@ void vmem_delete(VmemSegment* seg) { delete seg; }
 
 bool is_host_usm(const void* p) {
     if (!p) return false;
+    if (core::hip_arena::contains(p, nullptr)) return true;
     try {
         const core::Runtime* owner = core::Runtime::owner(p);
         return owner && sycl::get_pointer_type(p, owner->context()) == sycl::usm::alloc::host;
@@ -708,6 +736,8 @@ bool is_host_usm(const void* p) {
 
 bool kernels_read_host(const void* p) {
     if (!p) return false;
+    int hip_owner = -1;
+    if (core::hip_arena::contains(p, &hip_owner)) return hip_owner == rt().ordinal();
     try { return core::Runtime::owner(p) == &rt() && sycl::get_pointer_type(p, rt().context()) == sycl::usm::alloc::host; }
     catch (const std::exception&) { return false; }
 }
@@ -757,6 +787,9 @@ bool copy2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size
     // the drafter record this copy
     try {
         auto& queue = q(s);
+        core::record_gpu_launch("copy2d_async", -1, static_cast<int32_t>(std::min<size_t>(height, INT32_MAX)),
+                                static_cast<uint32_t>(height), static_cast<uint32_t>(width), 1,
+                                0, 0, 0, rt_of(s).ordinal());
         const bool words = ((uintptr_t) dst | (uintptr_t) src | dpitch | spitch | width) % 4 == 0;
         if (words) {
             const size_t w = width / 4, dp = dpitch / 4, sp = spitch / 4;
@@ -775,13 +808,23 @@ bool copy2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size
 
 bool memset(void* dst, int value, size_t bytes) {
     if (bytes == 0) return true;
-    try { rt().wait(memset_pieces(rt().compute(), dst, value, bytes), "synchronous memset"); return true; }
+    try {
+        core::record_gpu_launch("memset", -1, static_cast<int32_t>(std::min<size_t>(bytes, INT32_MAX)),
+                                0, 0, 0, 0, 0, 0, rt().ordinal());
+        rt().wait(memset_pieces(rt().compute(), dst, value, bytes), "synchronous memset");
+        return true;
+    }
     catch (const std::exception& e) { return fail("memset", e); }
 }
 
 bool memset_async(void* dst, int value, size_t bytes, Stream s) {
     if (bytes == 0) return true;
-    try { memset_pieces(q(s), dst, value, bytes); return true; }
+    try {
+        core::record_gpu_launch("memset_async", -1, static_cast<int32_t>(std::min<size_t>(bytes, INT32_MAX)),
+                                0, 0, 0, 0, 0, 0, rt_of(s).ordinal());
+        memset_pieces(q(s), dst, value, bytes);
+        return true;
+    }
     catch (const std::exception& e) { return fail("memset_async", e); }
 }
 
@@ -1030,7 +1073,12 @@ bool is_capturing(Stream s) {
 
 bool graph_launch(const Graph* g, Stream s) {
     if (!g) { g_error = "graph_launch: null graph"; return false; }
-    try { q(s).ext_oneapi_graph(g->exec); return true; }
+    try {
+        core::record_gpu_launch("graph_launch", -1, static_cast<int32_t>(std::min<size_t>(g->nodes, INT32_MAX)),
+                                static_cast<uint32_t>(g->nodes), 1, 1, 0, 0, 0, rt_of(s).ordinal());
+        q(s).ext_oneapi_graph(g->exec);
+        return true;
+    }
     catch (const std::exception& e) { return fail("graph_launch", e); }
 }
 

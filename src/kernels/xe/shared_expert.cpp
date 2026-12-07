@@ -9,6 +9,7 @@
 // precise division and exp.  The scalar gate's warp sums are xor butterflies whose lane 0 adds in the order of
 // CUDA's shuffle-down tree and is then broadcast, as CUDA broadcast lane 0.
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/flash_loop_adapter.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -68,13 +69,17 @@ void sigmoid_scale_rows(sycl::queue& q, float* out, const float* g, int n, int n
 
 bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, bool gate_later, bool g_ready, const void* x_q8_1) {
+                         int64_t n_ff, void* stream, bool gate_later, bool g_ready, const void* x_q8_1, int loop_pass,
+                         int64_t loop_layer) {
     if (n_tok < 1 || n_tok > kWindowMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..16 tokens, native weights, scratch and a stream");
+    namespace fl = strata::kernels::flash_loop;
+    const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && fl::adapter().has_sh_lora(loop_pass, loop_layer);
+    const bool has_down_lora = has_sh_lora && fl::adapter().has_lora(loop_pass, loop_layer, fl::Target::ShDown);
     auto& q = queue_for(stream);
     const void* xq = x_q8_1;
     if (xq == nullptr) {
-        native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+        quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, Q81Rule::Decode, stream);
         xq = nw.q8_1;
     }
     // gate and up in one launch where the layout allows (upstream b08cf3e1; STRATA_LFUSE_PAIR=0: two)
@@ -88,18 +93,25 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
-    // the SwiGLU and its q8_1 image in one launch (upstream be7889ed); STRATA_VERIFY_QDEDUP=0: two
+    if (has_sh_lora) {
+        fl::lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, fl::Target::ShGate, n_tok, stream);
+        fl::lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, fl::Target::ShUp, n_tok, stream);
+    }
+    // the SwiGLU and its q8_1 image in one launch (upstream be7889ed); STRATA_VERIFY_QDEDUP=0: two.
+    // The down LoRA reads the SwiGLU output in FP32, so its presence keeps the two-launch form.
     static const bool fused_q8 = [] {
         const char* v = strata::env_get("VERIFY_QDEDUP");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    if (fused_q8) {
+    if (fused_q8 && !has_down_lora) {
         native_swiglu_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         native_swiglu(q, gate, up, gate, (int) (n_ff * n_tok));
-        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, Q81Rule::Decode, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (has_down_lora)   // gate holds the SwiGLU output (h) in FP32; the delta is scaled by the scalar gate below
+        fl::lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, fl::Target::ShDown, n_tok, stream);
     static const bool batch = [] { const char* v = strata::env_get("DEC_BATCH"); return v == nullptr || std::strtol(v, nullptr, 10) != 0; }();
     if (g_ready) {
         // the router's launch computed the raw gates
@@ -169,7 +181,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
         else s_gemv_q8_0_split(act80, codes, scales, off, y, nin, nout, f, s);
     };
 
-    if (native_gate || native_up) native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, s);
+    if (native_gate || native_up) quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, Q81Rule::Decode, s);
     if (native_gate)
         native_mmvq(native->gate_type, native->gate_data, native->q8_1, gate, (int) n_embd, (int) n_ff, 1, s);
     else
@@ -182,7 +194,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 
     // down, with the intermediate quantized to the down weight's own activation contract
     if (native_down) {
-        native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, s);
+        quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, Q81Rule::Decode, s);
         native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, s);
     } else if (down_form.act_kind == 1) {
         quantize_q8_K(gate, h_q8k, n_ff, s);

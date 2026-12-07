@@ -92,6 +92,9 @@ public:
     void set_prepare(std::function<void(int, uint8_t*)> prepare) { prepare_ = std::move(prepare); }
     /// Frees every layer's device region and the slots (the budget stays, the layers come back on use).
     void drop();
+    /// Frees at least `bytes` of device memory (slots first, then loaded resident layers from the back) without
+    /// allocating; the next configure() restores the slots and keeps untrimmed resident layers loaded.
+    void trim(uint64_t bytes);
     /// Frees the streamed layers' homes (the engine's cache let go: their RAM back for the other engines); taken again
     /// as the layers stream.
     void drop_homes();
@@ -108,9 +111,13 @@ private:
         std::vector<Span> spans;
         uint64_t bytes = 0;
         uint8_t* d = nullptr;      // resident copy
+        bool resident = false;     // selected to stay resident by configure()
         bool loaded = false;
+        bool res_queued = false;   // resident prefetch queued in worker (under mu_)
+        bool res_issued = false;   // resident copy queued on copy_ (under mu_)
+        int res_relay = 0;         // relay index whose relay_free_ marks resident copy done
         uint8_t* home = nullptr;   // page-locked copy of a streamed layer (set under mu_ by homes_thread_)
-        bool homed = false;        // `home` filled from the file (the worker's)
+        bool homed = false;        // `home` filled from the file (under mu_)
         bool prepped = false;      // `home` holds the layer as prepare_ left it (under mu_)
     };
     struct Slot {
@@ -121,10 +128,19 @@ private:
         bool issued = false;                // `ready` recorded for `layer`
         bool prepared = false;              // prepare_ queued on `layer`'s copy
     };
-    void load_resident(int i);
+    struct Job {
+        int layer = -1;
+        bool resident = false;
+    };
+    bool try_alloc_resident(Layer& l);
+    void demote_to_stream(int i);
+    bool load_resident(int i);
+    void prefetch_resident(int i);
+    void fill_resident(int i);
     void fill(Slot& s, int i);              // the worker: host -> (home or relay ->) slot
     void worker();
     int slot_of(int i) const;
+    int next_streamed(int after) const;
     void request(int i);
     void choose_source(Slot& s);            // measured on the largest streamed layer, into the process's choice
     void start_homes();                     // the streamed layers' homes taken on homes_thread_
@@ -133,7 +149,7 @@ private:
     void free_homes(int lo, int hi);        // the homes of layers lo .. hi - 1
 
     std::vector<Layer> layers_;
-    uint64_t budget_ = 0, max_bytes_ = 0, allocation_extra_ = 0;
+    uint64_t budget_ = 0, max_bytes_ = 0, slot_bytes_ = 0, allocation_extra_ = 0;
     int resident_ = 0;
     int min_slots_ = 2, slot_count_ = 0;
     bool streaming_ = false, allocation_measured_ = false;
@@ -142,19 +158,19 @@ private:
     bool homes_full_ = false;               // a home was refused: the rest of this streaming go through the relay
     std::thread homes_thread_;
     bool homes_stop_ = false;               // under mu_
-    bool homes_pending_ = false;            // start_homes at the next streamed begin (the caller's thread)
+    bool homes_pending_ = false;            // start_homes at the first begin() (the caller's thread)
     gpu::Stream compute_ = nullptr, copy_ = nullptr;
     Slot slots_[2];
     int next_slot_ = 0;
     int in_use_ = -1;   // the streamed layer begun last: its slot is not the one a request takes
-    uint8_t* relay_[2] = {};                // slot k's (relay 0 also the resident loads')
+    uint8_t* relay_[2] = {};                // slot k's (both also ping-pong resident loads)
     gpu::Event* relay_free_[2] = {};
     std::mutex relay_mu_[2];                // a relay: the worker's fills and the resident loads
     // the worker thread and its queue of layers to fill
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<int> queue_;
+    std::deque<Job> queue_;
     bool stop_ = false;
     std::string error_;   // a fill's failure, thrown where its layer is begun
     std::function<void(int, uint8_t*)> prepare_;

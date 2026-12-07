@@ -80,12 +80,12 @@ inline Int2 grid_pair(const uint64_t* grid, int index) {
     return {(int) (uint32_t) g, (int) (uint32_t) (g >> 32)};
 }
 // four sign bits as a 0x01 byte each
-inline uint32_t sign_ones(uint32_t nib) { return ((nib & 0xF) * 0x00204081u) & 0x01010101u; }
+inline constexpr uint32_t sign_ones(uint32_t nib) { return ((nib & 0xF) * 0x00204081u) & 0x01010101u; }
 // four sign bits as a 0xFF byte mask each.  (t << 8) - t is t * 0xFF, and the compiler writes it as that multiply: on
 // gfx11 a quarter-rate 32-bit one (t's bit 24 can be set, so not the 24-bit multiply), 8 a step of an IQ2_S row
 // (the gfx1150 ISA, 2026-11-17).  There each byte is taken from 0x80 instead (0x80 or 0x7F, no borrow across the
 // bytes) and its high bit flipped: a subtract and an xor.
-inline uint32_t sign_mask(uint32_t nib) {
+inline constexpr uint32_t sign_mask(uint32_t nib) {
     const uint32_t t = sign_ones(nib);
 #if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
     return (0x80808080u - t) ^ 0x80808080u;
@@ -93,8 +93,8 @@ inline uint32_t sign_mask(uint32_t nib) {
     return (t << 8) - t;
 #endif
 }
-// The grid bytes g with the sign bits of nib applied (-g where a bit is set): dot_masked's operand, (g ^ m) + t, for a
-// decode that keeps the signed bytes instead of the mask (dot_masked then gets the mask 0).
+// The grid bytes g with the sign bits of nib applied (-g where a bit is set): signed_bytes(g, sign_mask(nib)) of
+// iq_kernels.cpp, (g ^ m) + t, without the mask's own register (the APU rows' IQ2_S and IQ2_XXS decode).
 inline uint32_t signed_grid(uint32_t g, uint32_t nib) {
     const uint32_t t = sign_ones(nib);
 #if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
@@ -103,6 +103,14 @@ inline uint32_t signed_grid(uint32_t g, uint32_t nib) {
     return (g ^ ((t << 8) - t)) + t;
 #endif
 }
+
+// Each nibble of an IQ2_S sign byte addresses the same table.
+inline constexpr uint32_t iq2s_sign_masks[16] = {
+    sign_mask(0), sign_mask(1), sign_mask(2), sign_mask(3),
+    sign_mask(4), sign_mask(5), sign_mask(6), sign_mask(7),
+    sign_mask(8), sign_mask(9), sign_mask(10), sign_mask(11),
+    sign_mask(12), sign_mask(13), sign_mask(14), sign_mask(15),
+};
 
 // Q2_0's four 2-bit codes of a byte (the lowest first) as four signed bytes code - 1: the bytes CUDA's __byte_perm
 // table 0x020100FF gives.  The codes are spread to the low bits of the four bytes with two shift-and-mask steps, and

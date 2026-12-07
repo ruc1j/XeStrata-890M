@@ -25,6 +25,18 @@ A GPU without matrix engines uses the DP4a paths instead.
 The experts' products in int8 (their quantized blocks as they are, iq_mmq) run on Intel's XMX (Xe2, Xe-HPG), NVIDIA's tensor cores (Turing on) and the WMMA of RDNA3 and RDNA4, and take DP4a only on a GPU without matrix engines.
 Volta, whose matrix engines have no int8, takes the FP16 path.
 Qwen3.8's prompt keeps the FP16 path on a GPU that runs xmx_gemm (faster there on the B70).
+The startup log reports the chosen path together with its tile shape (`XMX 8x16x16/16`, `joint_matrix 8x8x16/8`, `WMMA 16x16x16/32`, `DP4a`, etc.).
+
+Dense matrix product timings on Arc A series (Alchemist / DG2: Arc A380, 128 CU, compute-runtime 26.05, IGC 2.28.4; reports `joint_matrix 8x8x16/8` for both FP16 and BF16):
+
+| Shape (T × N × K) | Type | DP4a (`XESTRATA_NO_XMX=1`) | Own `mma_gemm` (`joint_matrix 8x8x16/8`, free) | oneMKL (contrib default) |
+| --- | --- | --- | --- | --- |
+| 4096 × 2560 × 2560 | FP16 | 20.08 ms (2.67 TFLOPS) | 12.23 ms (4.39 TFLOPS) | 5.20 ms (10.33 TFLOPS) |
+| 4096 × 2560 × 2560 | BF16 | 20.91 ms (2.57 TFLOPS) | 12.23 ms (4.39 TFLOPS) | 5.16 ms (10.40 TFLOPS) |
+| 4096 × 10240 × 2560 | FP16 | 84.32 ms (2.55 TFLOPS) | 48.37 ms (4.44 TFLOPS) | 13.77 ms (15.60 TFLOPS) |
+| 4096 × 10240 × 2560 | BF16 | 88.23 ms (2.43 TFLOPS) | 48.36 ms (4.44 TFLOPS) | 13.72 ms (15.65 TFLOPS) |
+
+In `iq_mmq_parity --bench` (16 experts × 256 rows), `llmjp-q4_k_m` ran at 24.21 ms on int8 XMX vs 40.22 ms on DP4a and 30.79 ms on FP16 `joint_matrix 8x8x16/8` vs 33.38 ms on DP4a; `ornith-q4_k_m` ran at 13.23 ms on int8 XMX vs 18.55 ms on DP4a.
 
 A smaller card is checked by making the B70 look like one.
 `XESTRATA_VRAM_LIMIT_MIB` caps the VRAM the engine sees, `XESTRATA_MAX_ALLOC_MIB` the largest allocation it assumes, and
@@ -183,6 +195,85 @@ Not ported:
 - 16-byte loads and stores in the hc write: about 0.4% expected.
 - The experts' prefill unpacked to FP16: the 890M model's quantisation types need codebooks of their own, and the 780M showed no difference.
 - The finer decode kernel switches: the 890M's decode is bound by bandwidth, and little was expected.
+
+## Integration of upstream XeStrata through xe0.2.23-1
+
+The original XeStrata's main (MistVVK/XeStrata) was merged from the commit after aadd4f9fe, the last merge, up to
+e6dc3f07f of 2026-12-04 (xe0.2.23-1), on 2026-12-07.
+Upstream's own commits number 1,142.
+Upstream carries Strata up to 0.2.23, and this fork had brought in up to 0.2.25 itself.
+99 files conflicted.
+
+The main things that came in:
+
+- prefill: a tune cache that keeps timed choices on disk (`XESTRATA_TUNE_CACHE=0` turns it off), asynchronous saving
+  of the conversation checkpoints, a long prefill giving way to short requests, the fused DeltaNet preparation, the
+  prefill's VRAM budget, a new body for the experts' int8 products on RDNA's WMMA (double-buffered local memory), and
+  a staggered K start in the dense products.
+- decode: speculative trees (`XESTRATA_OMEGA`), drafts combined with copies, the MTP drafter's steps chained on the
+  device, coupled draft sampling by default, and the rotated 6-bit KV cache (i6r) as the default.
+- models and features: the Looped adapter for Qwen3.8-Flash-Next (`--loop-ckpt`), PQ2_0, more models in PlainModel
+  (ERNIE 5.5, GigaChat 4 and others), Qwen3.8-27B, the P-H3-Image and Nemotron-Labs-Image image models, a tool that
+  turns a picture into SVG, a control vector that removes the refusal direction (on in setup by default), and the GPU
+  fail-safe (a hang marker and `--clear-hang`).
+- the build: each GPU target's device code is in shared libraries of its own (`libxestrata_dev_*.so`); the experts'
+  int8 products are split over 15 translation units.
+- Upstream removed `src/inkling2`; Inkling-2-Mini runs on the plain engine.
+
+Where the fork kept its own shape (an integrated GPU on the HIP backend is decided from what the device reports):
+
+- speculative trees: not used by default on an integrated GPU on the HIP backend (`XESTRATA_OMEGA=2` turns them on).
+  On the 890M's 6 chats the decode ran 34.2 tok/s with the trees and 41.8 without. A tree's branch rows widen the
+  window and cost a row each; the fork's cost rule kept rows that do not pay out of the window.
+- the HC up product's integer arm (`XESTRATA_GR_UP_DP4A`): only with `=1` on an integrated GPU on the HIP backend.
+  Upstream picks the arm by timing while the engine runs, and the 890M's 6 chats changed from start to start; the
+  speed was within the run-to-run spread.
+- the BF16 GEMV at one row: the work-group form on an integrated GPU on the HIP backend (`XESTRATA_MMVF_T1` picks
+  another). With the vec2 form upstream picks by timing, a token's row had other bits in a window of one row than in
+  one of several, so the 890M's answers followed the windows' sizes and changed from start to start.
+- KV: the engine's default on an integrated GPU on the HIP backend stays FP16; on an integrated AMD GPU setup passes
+  int8 above an 8K context. Upstream's default is i6r. The fork's prompt attention (`PA_FAST`) reads FP16, int8 and
+  q4_0 only; with i6r the 3,378-token prefill ran 324.3 tok/s, with int8 327.7, the decode at the same speed.
+- the QSA decode attention: the gate and q8_1 as the merge launch's tail, whole chunks, no per-cell scores, and AMD's
+  shuffles stay. The MTP draft layer's attention takes the fork's `qsa_decode_attn_gate_q8_batch` by default, and
+  upstream's `qsa_dense_attn_batch` with `XESTRATA_QSA_MERGE_FUSE=0` or rotated K/V (`XESTRATA_KV_ROT`, i4r).
+- the draft penalties (`XESTRATA_DRAFT_PENALTY`): unset, the device is asked, and they are on for an integrated GPU on
+  the HIP backend. Upstream made coupled draft sampling the default on every GPU.
+- the router's top-10: upstream's CED-MoE is in, with AMD's shuffles kept.
+- the prefill's dense projections: upstream's new body and its choice of tiles. With the fork's 128-row tile on
+  upstream's body, a 2,048-row product ran twice as long (272 bytes of stack). The FP16 down rows (`PF_DM16`) and one
+  call of the body on gfx1150 stay. Upstream's E1 Fast Path 1 runs on an integrated GPU on the HIP backend only with
+  `XESTRATA_GPU_ROUTER_GROUP=1`.
+- the DeltaNet recurrence of the state-only (KVA) layers: token by token on an integrated GPU on the HIP backend.
+  Upstream's timed chunked scan took its generic form on the 890M and left the state 3.7e-4 from the reference (token
+  by token 3.6e-6, the test's bound 1e-4). `XESTRATA_GDN_CHUNKED=1` takes the scan.
+- the route tail skip: off when unset; `XESTRATA_ROUTE_TAIL_SKIP=auto` takes upstream's weight-capped rule (rank 8,
+  a 0.15 weight cap, the 4 layers at each end not skipped). Upstream made unset mean `auto`.
+- the GPU fail-safe: on an integrated GPU on the HIP backend a stall the serve watchdog stops and a wait past
+  `XESTRATA_GPU_WAIT_LIMIT_S` leave no hang marker, and serve starts the engine again. A lost device stops as
+  upstream's does, with a marker (no start until a reboot or `--clear-hang`).
+- the experts' RAM tier: upstream makes none on an integrated GPU; the fork refuses it only beside the GPU's cache.
+- setup: on an integrated AMD GPU it does not add the Looped adapter to Qwen3.8-Flash-Next by default (`--loop on`
+  adds it). Its two passes run the looped layers twice for each token and grow the KV cache by about half; it has not
+  been measured on the 890M.
+- DFlash2: the fork's kernels for products whose matrices are all Q4_0 and of up to 16 columns, upstream's fused launch
+  for the others.
+
+On the 890M against the build before the merge (0a732cb2c; IQ2_XS, `--spec 4`, KV int8; before, then after):
+
+- decode: the 6 chats greedy, 42.46 against 41.08 tok/s on the mean of three rounds. All 6 answers are worded
+  differently from before the merge, and the same in the three rounds after it. With `--deterministic`, whose fixed
+  table sets the windows' sizes, windows of the same size took the same time (73.0 against 72.4 ms at a mean of 4.44
+  rows); the difference is the drafts a window accepts on the changed text.
+- prefill: 344.5, 330.5 against 324.5, 325.0 tok/s at 3,378 tokens, and 335.5, 334.9 against 321.9, 321.6 tok/s at
+  14,456 tokens. Most of the difference is the IQ2_XS experts' int8 product: on upstream's new body the fork's grid
+  table in local memory is gone (`iq_mmq_parity --bench`, 8 rows: 542 against 753 us).
+- the answers after a long prompt: the 64 tokens after the 3,378- and 14,456-token prompts are the same as before.
+
+Checked: the free and contrib-llvm builds, CTest (14 of 274 skipped, the others pass), the serve Python tests (1,957,
+28 skipped), the tools tests (799, 30 skipped), and no lint findings the merge added. CTest skipped one test for
+Windows only, one because an integrated GPU has no experts' RAM tier, one that needs a second GPU, and 11 that need
+a model, a pack, torch or test material this machine lacks.
 
 ## Integration of upstream XeStrata through its main of 2026-11-25
 
@@ -707,7 +798,7 @@ The changes of upstream Strata v0.2.8 through v0.2.20 (`a34979fc94f3d126b9bb8210
 - Serve handles tool-call closing tags, code fences, namespaces and Anthropic tool search. It also fixes request stopping, cleanup after errors and CPU fallback when the image reader cannot run.
 - Setup and tools retry the download range probe and verify pinned files by hash. They check free space at the pack's destination and read GGUF integer tensors.
 - The engine returns freed RAM when evicting conversation cache entries and fixes the shared expert arena and PLE locking. Batch sampling, drafting windows and long contexts gain support as well.
-- XeStrata's shared parts add trellis-coded K/V, fixed-point products, per-layer VRAM budgets and streaming. The DeltaNet chunk scan is selected with `XESTRATA_GDN_CHUNKED=1`.
+- XeStrata's shared parts add trellis-coded K/V, fixed-point products, per-layer VRAM budgets and streaming, XeFlash shared-KV multi-query decode, register-only subgroup Walsh-Hadamard transforms, wave-occupancy-driven `native_mmvq`/`iq_gemv` row selection, 64-row adaptive Copy+Hybrid speculation, and 3-vendor `--spill-scan` / GPU failsafe (`--clear-hang`). The DeltaNet chunk scan is selected with `XESTRATA_GDN_CHUNKED=1`.
 - Upstream's app, terminal, Mac and Metal are outside XeStrata's targets and are not taken. Its CUDA and HIP kernels are not carried over as they stand: shared SYCL parts are used instead.
 
 Edge0-120B-NVFP4 prefill / decode (tok/s). Small configurations use a VRAM limit. “Before” marks a measurement before the temporary-region change. The RX equivalent to 8192 MiB uses serve with matching cache sizes before and after; the others use the CLI.
@@ -1182,7 +1273,7 @@ What the engine requires of the GPU and the host, and the rules it keeps.
 
 - BIOS: a discrete card needs Above 4G Decoding and Re-Size BAR enabled and CSM disabled.
   Otherwise the B70's BARs stayed unassigned and the xe driver did not bind.
-- Choosing the GPU: the runtime drives one GPU (several with a layer split, [MULTIGPU](MULTIGPU.md#gpu-numbers)): an Intel GPU through Level Zero, an NVIDIA GPU through the CUDA backend (not OpenCL, which lists the same Intel GPUs again).
+- Choosing the GPU: the runtime drives one GPU (several with a layer split, [MULTIGPU](MULTIGPU.md#layer-split-and-helper-cache)): an Intel GPU through Level Zero, an NVIDIA GPU through the CUDA backend (not OpenCL, which lists the same Intel GPUs again).
   It is chosen by what it reports, never by its maker or device ID.
   It needs 32-wide sub-groups, FP16, and device and host USM, and the executable must carry code for it (an NVIDIA GPU with a build without `STRATA_CUDA_ARCHS` is refused).
   `XESTRATA_GPU_PCI` (setup writes it) names the card by PCI address.
@@ -1210,6 +1301,7 @@ What the engine requires of the GPU and the host, and the rules it keeps.
   The registration needs no memlock limit (the B70 registered a 47.46 GiB arena under an 8 MiB limit).
   Level Zero's registration (an xe or i915 userptr) follows the pages instead of pinning them, so when memory compaction moves one page, the driver maps the whole registration again for the GPU at the next copy (#42).
   The filled arena is therefore locked with `mlock` (`locked_bytes`) where `vm.compact_unevictable_allowed` is 0, else pinned with io_uring's fixed buffers.
+  Because the default seccomp profiles of Docker (`EPERM`) and plain `podman run` (`ENOSYS`) block io_uring, in containers use the official Podman compose setup (which applies the bundled `seccomp-io_uring.json`) or Incus/LXC (allowed by default), or set `vm.compact_unevictable_allowed=0` on the host with `--ulimit memlock=-1` (the engine and setup warn without stopping when blocked).
   A shared arena (memfd) is moved even when pinned, so only `mlock` with `vm.compact_unevictable_allowed=0` holds it. Both need a memlock limit as large as the arena.
 - **Following the device**: kernels take what the device reports.
   A work-group of 1024 work-items only where the device takes one (the UHD 770 takes 512).

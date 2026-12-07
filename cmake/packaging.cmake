@@ -25,6 +25,8 @@ set(STRATA_PACKAGE_RUNTIME "{}" CACHE STRING
     "the GPU makers' packages by maker, as a JSON object, for setup to tell what a PC lacks (BUILD.json's runtime)")
 set(STRATA_PACKAGE_RELEASE_SUFFIX "" CACHE STRING
     "the rpm Release's dist tag (fc44, fc45): it tells the two Fedoras' gui and free packages apart in a release")
+set(STRATA_PACKAGE_COMMIT "" CACHE STRING
+    "the git commit the package is built from (recorded in BUILD.json's commit)")
 if(NOT STRATA_PACKAGE_NAME)
   message(FATAL_ERROR "STRATA_PACKAGE needs STRATA_PACKAGE_NAME (tools/package/build.sh sets it)")
 endif()
@@ -50,8 +52,35 @@ set(_pkg_engine ${CMAKE_INSTALL_LIBDIR}/xestrata/engine)
 set(_pkg_engine_abs ${CMAKE_INSTALL_FULL_LIBDIR}/xestrata/engine)
 
 # ---- the engine
-set_target_properties(strata strata-image strata-vision PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
-install(TARGETS strata strata-image strata-vision RUNTIME DESTINATION ${_pkg_engine})
+set(_pkg_programs strata strata-device strata-image strata-vision
+                  strata-image-qi-train strata-image-mf-train strata-image-mf-pre
+                  strata-image-moss-train strata-image-anima-train strata-image-p-h3-image-train)
+set_target_properties(${_pkg_programs} PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
+install(TARGETS ${_pkg_programs} RUNTIME DESTINATION ${_pkg_engine})
+# The device targets are declared after this file is included. Give them their installed RUNPATH here,
+# as this deferred rule runs after the other libraries' patchelf install rule.
+function(strata_install_device_libraries)
+  get_property(libraries GLOBAL PROPERTY STRATA_DEVICE_LIBRARIES)
+  set_target_properties(${libraries} PROPERTIES INSTALL_RPATH "$ORIGIN")
+  install(TARGETS ${libraries} LIBRARY DESTINATION ${_pkg_engine}/lib)
+endfunction()
+cmake_language(DEFER CALL strata_install_device_libraries)
+# The bundler adds a .tgtsym section to each program's device images: the kernel names of every target, for
+# clang-offload-deps.  Nothing reads it at run time - the SYCL runtime finds a kernel through the wrapper's descriptor
+# - or in the package (tools/package/check_device_code.py extracts the images through .tgtimg): it is 98,032,640 B of
+# the three programs together, and the installed ones do not carry it (the size audit's D: .tgtsym tidy).
+if(NOT CMAKE_OBJCOPY)
+  message(FATAL_ERROR "STRATA_PACKAGE: no objcopy (CMAKE_OBJCOPY) to remove the programs' .tgtsym")
+endif()
+foreach(program ${_pkg_programs})
+  install(CODE "
+    execute_process(COMMAND \"${CMAKE_OBJCOPY}\" --remove-section=.tgtsym
+                    \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_pkg_engine}/$<TARGET_FILE_NAME:${program}>\"
+                    RESULT_VARIABLE _tgtsym_result)
+    if(NOT _tgtsym_result EQUAL 0)
+      message(FATAL_ERROR \"objcopy could not remove .tgtsym from $<TARGET_FILE_NAME:${program}>\")
+    endif()")
+endforeach()
 # the SYCL runtime the engine was built with: what libsycl loads for Level Zero and HIP (and CUDA in the contrib mode).
 # (tools/intel_llvm_build.py builds no libsycl-jit: libsycl opens it only to compile kernels from source.)
 get_filename_component(_pkg_sycl_lib "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -121,6 +150,7 @@ file(WRITE ${CMAKE_BINARY_DIR}/package/BUILD.json
  \"backend\": \"xe\",
  \"package\": \"${STRATA_PACKAGE_NAME}\",
  \"version\": \"${XESTRATA_VERSION}\",
+ \"commit\": \"${STRATA_PACKAGE_COMMIT}\",
  \"license\": \"${STRATA_LICENSE}\",
  \"cuda_archs\": [${_pkg_archs}],
  \"hip_archs\": [${_pkg_hip_archs}],
@@ -200,6 +230,10 @@ install(DIRECTORY third_party/main/mermaid DESTINATION ${_pkg_share}/third_party
 install(DIRECTORY third_party/main/quantscope DESTINATION ${_pkg_share}/third_party/main PATTERN "__pycache__" EXCLUDE)
 # the translation APIs' language detection
 install(DIRECTORY third_party/main/py3langid DESTINATION ${_pkg_share}/third_party/main PATTERN "__pycache__" EXCLUDE)
+# static GGUF and chat-template security checks
+install(DIRECTORY third_party/main/gguf-radar DESTINATION ${_pkg_share}/third_party/main PATTERN "__pycache__" EXCLUDE)
+# ERNIE 5.5 Flash Preview chat protocol (serve/ernie5_5_dialect.py)
+install(DIRECTORY third_party/main/ernie-5.5 DESTINATION ${_pkg_share}/third_party/main PATTERN "__pycache__" EXCLUDE)
 install(DIRECTORY ${STRATA_GGML_DIR}/gguf-py DESTINATION ${_pkg_share}/third_party/main/llama.cpp
         PATTERN "__pycache__" EXCLUDE PATTERN "tests" EXCLUDE)
 install(FILES ${STRATA_GGML_DIR}/LICENSE DESTINATION ${_pkg_share}/third_party/main/llama.cpp)
@@ -235,6 +269,10 @@ set(CPACK_STRIP_FILES ON)
 # compressed on every thread: the engine's files are a few GB (the deb's zstd; the rpm's payload above, at level 19)
 set(CPACK_THREADS 0)
 set(CPACK_DEBIAN_COMPRESSION_TYPE zstd)
+# The Debian generator compresses at libarchive's zstd default (level 3) and CPack has no variable for the level: a
+# CPACK_DEBIAN_COMPRESSION_LEVEL and the like do nothing (measured with cmake 4.2.3, 2026-11-27).  The rpm's payload
+# is zstd-19 above, so the deb is built again at 19 after the generator writes it (cmake/deb_zstd_level.cmake).
+set(CPACK_POST_BUILD_SCRIPTS "${CMAKE_CURRENT_LIST_DIR}/deb_zstd_level.cmake")
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_PACKAGE_NAME ${STRATA_PACKAGE_NAME})
 set(CPACK_DEBIAN_PACKAGE_RELEASE ${XESTRATA_REVISION})
@@ -264,7 +302,7 @@ set(CPACK_RPM_PACKAGE_AUTOREQPROV ON)
 # The bundled libraries are found through the engine's own RUNPATH: they neither need nor give the system anything,
 # and the GPU makers' libraries they open are suggested, not required.  No /usr/lib/.build-id links, which every
 # package would own.
-set(_pkg_not_required libsycl libur_ libumf libonemath libdnnl libaotriton  # bundled
+set(_pkg_not_required libxestrata_dev libsycl libur_ libumf libonemath libdnnl libaotriton  # bundled
                       libcudnn                                              # NVIDIA's, the user's
                       libcuda libnvidia-ml libcublas                        # NVIDIA's
                       libmkl_                                               # Intel's oneMKL

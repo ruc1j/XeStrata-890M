@@ -5,84 +5,93 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 -->
 # モデルの一覧と選び方
 
-この文書は [README の「モデル」](../README.ja.md#モデル)を補う一覧です。
-`xestrata --setup` は、この中から PC に合うものを尋ねます。**迷ったら Enter を押してください。**
+[English](MODELS.md) | 日本語
 
-## 初回の勧めと尋ね方
+`xestrata --setup` が扱うすべてのモデルと、自動推薦の決まり・必要メモリの目安をまとめています。
+**迷ったら `xestrata --setup` の質問でそのまま Enter を押してください。**
 
-初回の勧めは、この PC で動く最初のものを次の順で選びます
-（`setup.py` の `FIRST_CHOICE`）。Hugging Face が 401 を返す系統は飛ばして次に進みます。
+## 自動推薦の優先順と尋ね方
 
-1. SC117 Swift（Qwen3.8-Flash-Next の Swift 1.5 の版。IQ3_S が入ればそれを、次に IQ3_XXS）
-1. Signal-2-Flash-Next（Gyro）
-1. Sync（XS、S、M）
-1. Inkling-2-Mini（QSA）
-1. SenseNova-Loop-9B（QSA）
-1. Qwen3.5 2B（GPU のない PC では CPU だけでも動く）
+1. **複数 GPU 構成（2 枚以上で収容可能なとき）**: **SC117 Swift**（`IQ3_S` → `IQ3_XXS`）を最優先します。
+1. **通常の構成**: PC に収まる最初の系統を、次の順で勧めます（Hugging Face が 401 を返す系統は自動スキップします）。
+   1. **Sync**（XS / S / M）
+   1. **Qwen3.8-27B YASAKANI Loop QSA**（`qwen38-yasakani-loop-qsa`）
+   1. **SenseNova-Loop-9B (QSA)**
+   1. **Qwen3.5-2B**（GPU なし・CPU のみでも動作）
+1. **手動選択専用（初回自動推薦には含めない）**: Signal-2-Flash-Next、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Usuzumi-Inkling-2-Mini-A2.5B (v2)。
 
-setup はモデル、版、量子化（ファイルを作った人）、大きさの順に尋ねます。
-大きさは品質で選びます。GSQ-RCO の版は IQ3_S が入ればそれを、次に IQ3_XXS、どちらも入らなければ
-入るうちで品質の高いものを選びます。Ryzen AI Max で RAM が 80 GB 以上なら UD-IQ4_XS です。
-[尋ね方の決まり](DETAILS.ja.md#setup-の尋ね方と勧め方)、
-RAM が足りないときの[省 RAM モード](DETAILS.ja.md#ram-がモデルより少ないとき省-ram-モード)もあります。
+- **3 種バッジ**: モデル一覧は **`[画像入力対応]`** / **`[テキスト専用]`** / **`[画像生成専用・LLMなし]`** で機能を表示します。テキストモデルを入れずに画像・動画・道具だけを使う **`image-only`** も選べます。
+- **既定 ON の拡張**: 適用可能なモデルでは、QSA・Loop・LLKV・拒否の方向の除去（`--refusal-removal`）・Twindex（`.twx`）自動チューニングがいずれも既定で有効になります。ただし、統合 GPU の AMD の GPU（890M など）では、Qwen3.8-Flash-Next の系統の Loop は `--loop on` を付けたときだけ入ります。すでに非検閲済みのモデルでは 4 層ガードが `cvec` の二重適用を防ぎます。
+- **量子化サイズの選び方**: モデル → 版 → 配布元 → サイズの順に尋ねます。GSQ-RCO 系は収まれば `IQ3_S`、次に `IQ3_XXS`、それ以外は収まるうち最高品質を選びます（Ryzen AI Max + RAM 80 GB 以上では `UD-IQ4_XS`）。
+- **追加導入と手元 GGUF**: 別のモデルの追加も `xestrata --setup` で行います。手元の GGUF は `xestrata --setup --gguf <ファイル> --name <名前>` で登録できます（[DETAILS](DETAILS.ja.md#手元の-gguf-から入れる--gguf)）。
 
-あとから別のモデルを足すときも `xestrata --setup` を実行します。手元の GGUF は
-`xestrata --setup --gguf <ファイル> --name <名前>` で入れられます
-（[DETAILS](DETAILS.ja.md#手元の-gguf-から入れる--gguf)）。
+## Qwen3.8-Flash-Next（125B MoE）
 
-## Qwen3.8-Flash-Next の版と大きさ
+エキスパートは RAM に置き、GPU・CPU・SSD で分担します（[しくみ](../README.ja.md#しくみ)）。ダウンロードと RAM の単位は GB（Sync のみ GiB）。
 
-同じモデルをどれだけ圧縮するかの違いです。ダウンロードと RAM の単位は GB（Sync だけ GiB）。
-
-| 版 | 大きさ | ダウンロード | RAM の目安 | 速さと品質 |
+| 系統 | サイズ | ダウンロード | RAM 目安 | 特徴 |
 | --- | --- | ---: | ---: | --- |
-| 元のモデル、Swift 1.5 | **Q2_0** | 66 GB | 48 GB | いちばん速い。品質は良い |
-| 元のモデル、Swift 1.5 | **IQ2_XS** | 68 GB | 48 GB | Q2_0 に近い速さで、少し良い |
-| 元のモデル、Swift 1.5 | **IQ3_XXS** | 76 GB | 60 GB | 遅め。とても良い |
-| 元のモデル、Swift 1.5 | **IQ3_S** | 84 GB | 62 GB | 遅い。元のモデルと同等 |
-| Coder | **IQ1_M** | 58 GB | 32 GB | 速い。コードでは良く、ほかは弱い |
-| Signal-2（Gyro） | **S** | 59.5 GB | 36 GB（RAM と VRAM で 38 GB） | 48 層 × 512 エキスパートの調整版。TQK6 / TQK7 |
-| Sync | **Sync-XS** | 58 GB | 24 GiB | bih3 の混合ビットの pack |
-| Sync | **Sync-S** | 62 GB | 32 GiB、VRAM 12 GiB 以上 | bih3 の混合ビットの pack |
-| Sync | **Sync-M** | 68 GB | 48 GiB | bih3 の混合ビットの pack |
-| Gyro | **Gyro-S** | 58 GB | 36 GB（RAM と VRAM で 38 GB） | 遅い。2〜3 ビットの大きさより低い |
-| Gyro | **Gyro-M** | 92 GB | 43 GB（RAM と VRAM で 45 GB） | 遅い。IQ3_XXS くらい |
-| Gyro | **Gyro-L** | 108 GB | 59 GB（RAM と VRAM で 61 GB） | Gyro-M より遅い。Gyro の中でいちばん良い |
-| Gyro-Coder | **Gyro-Coder-L** | 84 GB | 35 GB（RAM と VRAM で 37 GB） | Gyro-M より遅い。コードでは良く、ほかは弱い |
-| Gyro-Coder | **Gyro-Coder** | 76 GB | 26 GB（RAM と VRAM で 28 GB） | Gyro-M くらいの速さ。Gyro-Coder-L より低い |
-| Unsloth | **UD-Q2_0**、**UD-IQ2_XS**、**UD-Q2_K_XL**、**UD-IQ3_XXS**、**UD-Q3_K_XL** | 71〜90 GB | 48 GB | Unsloth Dynamic v3.1 の 2〜3 ビット。RAM が約 61〜80 GB より少ないと遅い |
-| Unsloth | **UD-IQ4_XS** | 94 GB | 48 GB | RAM が約 84 GB より少ないと遅い。IQ3_S より良い |
-| Unsloth（実験的） | **UD-Q4_K_XL** | 111 GB | 48 GB | RAM 64 GB の PC では遅い。さらに良い |
-| Unsloth（実験的） | **UD-Q5_K_XL**、**UD-Q6_K_XL**、**Q8_0** | 158〜188 GB | 108〜136 GB | RAM の多い PC 向け。Q8_0 が元のモデルにいちばん近い |
-| AtomicChat | **AD-4.27bpw**、**AD-5.00bpw** | 94・110 GB | 61 GB | IQ3_S と同じくらいの速さと品質 |
+| 元のモデル / Swift 1.5 | **Q2_0** | 66 GB | 48 GB | 最速・高品質 |
+| 元のモデル / Swift 1.5 | **IQ2_XS** | 68 GB | 48 GB | Q2_0 に近い速度でやや高品質 |
+| 元のモデル / Swift 1.5 | **IQ3_XXS** | 76 GB | 60 GB | バランス良好・非常に高品質 |
+| 元のモデル / Swift 1.5 | **IQ3_S** | 84 GB | 62 GB | 元モデル同等品質 |
+| Coder | **IQ1_M** | 58 GB | 32 GB | コード特化・高速（コード外は弱め） |
+| Signal-2（Gyro） | **S** | 59.5 GB | 36 GB（合計 38 GB） | 手動選択専用・画像入力対応（TQK6/7） |
+| Sync | **Sync-XS / S / M** | 58 / 62 / 68 GB | 24 / 32 / 48 GiB | `bih3` 混合ビットパック。通常推薦 1 位 |
+| Gyro | **Gyro-S / M / L** | 58 / 92 / 108 GB | 36 / 43 / 59 GB | RAM 不足分を VRAM で補完 |
+| Gyro-Coder | **Coder / Coder-L** | 76 / 84 GB | 26 / 35 GB | コード特化の Gyro 量子化 |
+| Unsloth | **UD-Q2_0〜UD-Q3_K_XL** | 71〜90 GB | 48 GB | Dynamic v3.1。RAM 61〜80 GB 未満で減速 |
+| Unsloth | **UD-IQ4_XS** | 94 GB | 48 GB | RAM 84 GB 未満で減速。IQ3_S より高品質 |
+| Unsloth（実験的） | **UD-Q4_K_XL〜Q8_0** | 111〜188 GB | 48〜136 GB | 大容量 RAM 向け |
+| AtomicChat | **AD-4.27bpw / AD-5.00bpw** | 94 / 110 GB | 61 GB | IQ3_S 相当の速度・品質（AD-3.84bpw は非対応） |
 
-- **元のモデル**: Qwen の [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) を、
-  ISTA-DASLab が[圧縮](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)したものです。
-- **[Swift 1.5](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF)**: UkisAI による調整版です。
-  答える前の思考が短く、答えが早く出ます。品質はほぼ同じです。
-- **[Coder](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF)**: ISTA-DASLab によるコード向けの版です。
-  エキスパートが半分なので、コード以外や英語以外の言語では弱くなります。
-- **[Signal-2](https://huggingface.co/agentionai/Signal-2-Flash-Next-Gyro-GGUF)**: agentionai の調整版を Gyro 形式で
-  量子化したものです。画像も読みます。動作時は RAM 36 GB（RAM と VRAM で 38 GB）ですが、
-  初回の梯子で勧められるのは読み込み時のピーク RAM 約 74 GiB を確保できる PC です。
-- **Sync**: hiruhiru2005 の [Sync-XS](https://huggingface.co/hiru2005/Sync-XS)、[Sync-S](https://huggingface.co/hiru2005/Sync-S)、
-  [Sync-M](https://huggingface.co/sync-strata/Sync-M) の pack です。[共通部品](https://huggingface.co/hiru2005/Sync-shared)は
-  一度だけ取得し、画像を読む場合は元のモデルの画像読み手も取得します。同梱はしません。
-- **[Gyro](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF)** と
-  **[Gyro-Coder](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-Coder-GGUF)**: agentionai による量子化です。
-  RAM が足りなければ VRAM が補います（括弧の中は RAM と VRAM の合計）。
-- **[Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)**: 元のモデルの 2〜8 ビットの版です。
-  RAM に入りきらないエキスパートは、答えている間に SSD から読みます。
-  UD-Q4_K_XL より大きなものは実験的で、XeStrata では動かしていません。
-- **[huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF)**、
-  **[SC117](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)**、
-  [SC117 の Swift 1.5 版](https://huggingface.co/SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)は、
-  拒否の方向を取り除いた版です。安全のための抑えも弱まっています。
-- **[AtomicChat](https://huggingface.co/AtomicChat/Qwen3.8-Flash-Next-GGUF)**: n-gram の表が 5 ビット
-  （AD-4.27bpw）か 8 ビット（AD-5.00bpw）です。AD-3.84bpw はカーネルにない形式（MXFP4）なので入れられません。
+- **主な配布元**: [ISTA-DASLab（元モデル / Coder）](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)、[UkisAI（Swift 1.5）](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF)、[hiruhiru2005 / sync-strata（Sync）](https://huggingface.co/sync-strata/Sync-M)、[agentionai（Signal-2 / Gyro）](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF)、[Unsloth](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)、[AtomicChat](https://huggingface.co/AtomicChat/Qwen3.8-Flash-Next-GGUF)。
+- **非検閲済み版**: [SC117（Swift 1.5 / 元モデル）](https://huggingface.co/SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)・[huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF) は重みに非検閲が反映済みのため、`cvec` は自動で抑止されます。
+- **自動取得される補助ファイル**: 非検閲未済の系統では [MistVVK/Qwen3.8-Flash-Next-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-Flash-Next-Refusal-Removal)（`cvec`）と [MistVVK/Qwen3.8-Flash-Next-Twindex](https://huggingface.co/MistVVK/Qwen3.8-Flash-Next-Twindex)（`.twx`）を SHA-256 検証付きで自動取得します。
 
-モデルのエキスパート（[しくみ](../README.ja.md#しくみ)）はすべて RAM に置きます。
-版ごとの詳しい説明は [DETAILS](DETAILS.ja.md#モデルの選び方) にあります。
+## Qwen3.8-27B（通常・QSA・Looped・Looped + QSA）
+
+Qwen の 27B 密モデル（64 層: GatedDeltaNet 48 層 + 全注意 16 層、256K 文脈、**`[画像入力対応]`**、Apache-2.0）。
+`xestrata --setup` の `qwen3.8-27b` 配下で **4 配布元**（YASAKANI `.yskn` / IQR-V4 `.rad` v2 / Unsloth GGUF / ConceptCountry GGUF）× **4 系統**（`original` / `qsa` / `loop` / `loop-qsa`）を選べ、同じベース重みを共有します。**YASAKANI Loop QSA** が通常推薦 2 位です。
+
+| 系統 | 構成 | 追加ファイル | 特徴 |
+| --- | --- | --- | --- |
+| **original** | 通常の 64 層密モデル | なし | ベースライン（MTP / DFlash 2 下書き対応） |
+| **qsa** | 全注意 16 層に QSA を適用 | `qsa-indexers.safetensors`（約 210 MB） | 長文 prefill / decode を高速化 |
+| **loop** | 核の 16 層（24..39）を 3 周実行 | `ckpt_200.safetensors` + `model-mtp.safetensors` | Looped-Qwen3.8-27B アダプター + 較正済み MTP |
+| **loop-qsa** | Looped（3 周）+ QSA 併用（既定） | 上の両方 | pass 独立の KV / GDN / QSA 状態 + Twindex `.twx` |
+
+- 全系統で MTP・Twindex `.twx`（[MistVVK/Qwen3.8-27B-QSA-Twindex](https://huggingface.co/MistVVK/Qwen3.8-27B-QSA-Twindex)）・拒否除去 `cvec`（[MistVVK/Qwen3.8-27B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-27B-Refusal-Removal)、既定スケール `:1.3`）が有効になります。
+- 直接エンジンを指定する場合は `--qsa-indexer`、`--loop-ckpt`、`--loop-passes <1|2|3>`、`--mtp-safetensors`、`XESTRATA_QSA_MODE=all|pre_loop|off` を使います。Looped モードは KV が約 +50% 増え、長文で収まらない場合は `--kv-resident auto` でストリーミングします。
+
+## Inkling-2-Mini
+
+Thinking Machines の 1.8B 稼働モデル（128 エキスパート、3 周ループ、混合注意、**`[画像入力対応]`**）。
+5 配布元を選べ、いずれも **QSA**・**Twindex `.twx`**（[MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex)）・拒否除去 `cvec`（[MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal)）が既定 ON です。
+
+| 配布元 | 形式・大きさ | 特徴 |
+| --- | --- | --- |
+| **[IQR-V4](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4)** | `.rad` v2（14.43 GiB） | トークナイザ・テンプレート・Vision を単一ファイルに収録 |
+| **[YASAKANI](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)** | `.yskn` v2 | トレリス量子化 + Vision + `mtp_d4` 投機 + QSA |
+| **[Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)** | GGUF（`UD-Q4_K_XL` 等） | `dspark` 下書き + `mmproj` 画像入力 |
+| **[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)** | GSQ-RCO GGUF | `dspark` 下書き + `mmproj` 画像入力 |
+| **[公式 `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)** | `SQ-20`（22.5 GiB〜） / `SQ-15`（17.9 GiB〜） / `SQ-10`（14.3 GiB〜） | NVFP4 / MXFP8・4〜5 bit・2〜3 bit パック |
+
+## そのほかの主要モデル
+
+| モデル | パラメーター | RAM / VRAM 目安 | 特徴・備考 |
+| --- | --- | --- | --- |
+| **SenseNova-Loop-9B (QSA)** | 9B（密・32 層 × 56 通過） | VRAM 20 GB で Q5_K_M | **`[画像入力対応]`**・512K 文脈・Apache-2.0。通常推薦 3 位。公式 QSA GGUF + Twindex `.twx` |
+| **Usuzumi-Inkling-2-Mini-A2.5B (v2)** | MoE（CED-MoE） | 8 GB RAM + VRAM | 手動選択専用・Apache-2.0・**`[画像入力対応]`**。`CED θ=0.22` + Coda-Preserving LLKV + QSA v3 既定 ON（非検閲済みのため `cvec` 非適用） |
+| **ERNIE-5.5** | MoE | NVMe 3 階層ストリーミング対応 | 手動選択専用。Maya-XS/S/M（Maya-GGUF + DSpark）・IndrasMirror（10 分割非検閲 GGUF）・公式 MXFP4 safetensors |
+| **Edge0** | 145B / 120B（Latent MoE） | ディスク 86〜105 GB | 手動選択専用（`--family edge0 --agree-edge0`）。**`[画像入力対応]`** + 拒否除去 `cvec` 既定 ON |
+| **GigaChat 4 37B-A4B** | 37B（稼働 4B） | RAM 24〜77 GB | 手動選択専用。GDN + MLA/DSA 混在・1M 文脈・MTP 対応（個人非商用ライセンス） |
+| **Ornith-1.5** | 35B（稼働 3B） | RAM 21〜80 GB | **`[画像入力対応]`**。小 RAM PC 向け |
+| **llm-jp-4.1** | 32B（稼働 3B） | RAM 30〜73 GB | 日本語・英語向け思考モデル |
+| **Qwen3.6-35B-A3B** | 35B（稼働 3B） | RAM 31〜46 GB | **`[画像入力対応]`**。小 RAM PC 向け思考モデル |
+| **Qwen3.5-9B** | 9B（密） | RAM 8 GB + VRAM 8〜20 GB | **`[画像入力対応]`**。全重みを GPU 常駐 |
+| **Qwen3.5-2B / 0.8B** | 2B / 0.8B（密） | RAM 4〜8 GB / VRAM 2〜6 GB | **`[画像入力対応]`**（CPU 専用時はテキスト限定）。通常推薦 4 位 |
+| **GLM-5.3-Flash** | 320B（稼働 18B） | RAM + VRAM 101〜165 GB | 大容量 RAM PC 向け思考モデル |
 
 ## Qwen4-35B-A3B
 
@@ -110,80 +119,8 @@ RAM が足りないときの[省 RAM モード](DETAILS.ja.md#ram-がモデル�
 Radeon 890M（UD-IQ4_XS、エキスパートの 10,240 枠すべてを RAM に置く）では、decode が MTP ありで 42.8 tok/s、なしで 30.1 tok/s（6 つの会話、greedy、200 トークン）、
 prefill が 6,794 トークンで 581 tok/s、27,264 トークンで 559 tok/s でした。MTP ありでは、出したトークンの半分ほどが下書きから採用され、greedy の答えは MTP なしと同じです。
 
-## Inkling-2-Mini
+## 画像・動画・翻訳モデル
 
-Thinking Machines の 1.8B 稼働の言語モデルです。128 のエキスパート、3 周のループ、混合注意を使います。
-**文字だけ**のモデルで、画像は読みません。初回の梯子では 4 番目に勧めます。
-
-| 大きさ | ファイル | カードの目安 | 中身 |
-| --- | --- | --- | --- |
-| **SQ-20** | `Inkling-2-Mini-SQ-20.strata` | 22.5 GiB 以上 | NVFP4 と MXFP8 のエキスパート。いちばん大きい |
-| **SQ-15** | `Inkling-2-Mini-SQ-15.strata` | 17.9 GiB 以上 | 4・5 ビットのエキスパート。中間 |
-| **SQ-10** | `Inkling-2-Mini-SQ-10.strata` | 14.3 GiB 以上 | 2・3 ビットのエキスパート。いちばん小さい |
-| **UD-Q4_K_XL** | `Inkling-2-Mini-UD-Q4_K_XL.gguf` | 21.0 GiB 以上 | Unsloth の GGUF。手で選ぶ（setup は勧めない） |
-
-カードの目安は、32K の文脈でエキスパートをすべて VRAM に載せられる大きさです（B70 で実測）。
-RAM は 8 GB 以上が必要です。小さいカードでも動きますが、一部のエキスパートをホストのメモリから読むため
-decode が遅くなります（12 GiB のカードで SQ-10 19.5、SQ-15 14.2 tok/s、B70 の実測）。
-
-**QSA 版**（`inkling-qsa`）は、長い会話の prefill を速くするブロック sparsity の indexer を足したもので、
-梯子ではこの版を勧めます。B70 の実測では、4K・16K・30K の文脈で 9/9 の針当たりを保ち、
-30K の prefill が QSA なしより 21% 速くなりました。ただし遠くの細かい事実を落とすことがあるため、
-多くの事実を一度に答えさせる用途には QSA なしも選べます。
-
-**速さの根拠**（B70、greedy、同じ投入の 1,062 トークン、下書き off、同じ記録の並べ替え）:
-採用した実装は prefill 170.56、decode 27.72 tok/s で、旧 XeStrata 実装の 4.35・1.72 tok/s に対して
-約 39 倍・約 16 倍です。GGUF も実走済みで、文の先頭 5 トークンの次の 1 トークンは SQ-15 と argmax が一致し、
-KL は 0.0081 です（ SQ-20 と SQ-15 の差と同じ大きさの量子化の床）。512 トークンの生成では
-SQ-15 と 17 トークン目の 1 つだけが違いました。
-生の数字はデータフォルダの `records/2026-11-23-upstream-0219/model-verify/REPORT.md` にあります。
-
-**下書き（DSpark）**: B70 では遅く、greedy のトークン列も変わるため、既定はオフです。
-設定で `"drafting": "dspark"` を指定したときだけ使います。
-
-## SenseNova-Loop-9B（QSA）
-
-SenseNova の 9B dense モデルです。32 層を 2 筋の mHC で 56 回通し、block-sparse の QSA 注意を使います。
-文章と画像を読み、512K の文脈を受けます。学習済みの QSA indexer 入りの公式 GGUF を使います。
-初回の梯子では 5 番目に勧めます（setup が RAM と VRAM から大きさを選びます）。
-ライセンスは Apache-2.0 です。
-
-## そのほかの文章のモデル
-
-どれも `xestrata --setup` で選べます。画像を読むかどうかは [DETAILS](DETAILS.ja.md#qwen38-flash-next-以外のモデルornith-15llm-jp-41qwen36-35b-a3bqwen35-9bglm-53-flash) にも書いてあります。
-
-| モデル | パラメーター | RAM の目安 | 向いていること |
-| --- | --- | ---: | --- |
-| **Ornith-1.5** | 350 億（1 トークンで 30 億） | 21〜80 GB | 画像も読む。RAM の少ない PC 向け |
-| **llm-jp-4.1** | 320 億（1 トークンで 30 億） | 30〜73 GB | 日本語と英語の思考するモデル |
-| **Qwen3.6-35B-A3B** | 350 億（1 トークンで 30 億） | 31〜46 GB | 画像も読む思考するモデル。RAM の少ない PC 向け |
-| **Qwen3.5-9B** | 90 億（密） | 8 GB（VRAM は 8〜20 GB） | 画像も読む思考するモデル。重みを GPU に全部載せる |
-| **Qwen3.5-2B・0.8B** | 20 億・8 億（密） | 8 GB（VRAM は 2〜6 GB）、GPU なしでは 4〜6 GB | 小さな GPU や GPU のない PC 向け |
-| **GLM-5.3-Flash** | 3,200 億（1 トークンで 180 億） | RAM と VRAM で 101〜165 GB | 思考する大きなモデル。RAM の多い PC 向け |
-
-画像を読ませられるのは Ornith-1.5、Qwen3.6-35B-A3B、Qwen3.5 の 9B・2B・0.8B、SenseNova-Loop-9B です
-（2B と 0.8B は GPU で動かすときだけ）。GPU があれば画像の生成も足せます
-（[画像の生成](../README.ja.md#画像の生成任意)）。
-
-## Edge0
-
-Edge0 の latent MoE の蒸留版です。145B と 120B があり、専門家は Q3_K か NVFP4 です。
-画像の読み手は入っていません。ディスクに約 86〜105 GB 要ります。
-初回の勧めと選択画面の既定には**入りません**。入れるときは
-`xestrata --setup --family edge0` で系統を名指します。
-
-prefill と decode は B70・RTX 4070・RX 9060 XT で測れています。
-常駐と小さいカード（VRAM の上限を設定）の結果は
-[docs/XE.ja.md の表](XE.ja.md#strata-0220-の取り込み)にあります。
-小さい構成では D/U の形式が常駐と異なるため、答えも異なります。
-測りは 2026-11-13 から 11-17 の記録（`records/2026-11-13-upstream-02131/` の
-`EDGE`・`EDGEM`・`EDGES`・`EDGEFIX`）に残っています。
-
-## 画像と翻訳のモデル
-
-画像は Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima から選びます。
-LoRA の学習もブラウザからできます。翻訳は PLaMo 3 Translate の 2B・0.8B・8B です。
-選び方、使い方、API は [IMAGE.ja.md](IMAGE.ja.md) と [TRANSLATE.ja.md](TRANSLATE.ja.md) にあります。
-
-モデルのファイルには、それぞれのライセンスが適用されます。個別のライセンスは
-[DETAILS のクレジット](DETAILS.ja.md#クレジットとライセンス) と [NOTICE](../NOTICE) にあります。
+- **画像生成・編集・SVG**: Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima、P-H3-Image（Mode C 既定 ON）、Nemotron-Labs-Image-30B-A3B（英語特化・NVIDIA 非商用）、Tools タブの **Unlimited-SVG**（MIT）。詳細は [IMAGE.ja.md](IMAGE.ja.md)。
+- **翻訳**: PLaMo 3 Translate（2B / 0.8B / 8B）。詳細は [TRANSLATE.ja.md](TRANSLATE.ja.md)。
+- **ライセンス**: 各モデルには配布元のライセンスが適用されます（[DETAILS のクレジット](DETAILS.ja.md#クレジットとライセンス)・[NOTICE](../NOTICE)）。

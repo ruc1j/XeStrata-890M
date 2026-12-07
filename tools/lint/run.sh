@@ -131,8 +131,8 @@ if [ ${#cpp[@]} -gt 0 ]; then
     echo "== clang-tidy: not run (needs a clang-tidy that knows SYCL, STRATA_CLANG_TIDY or oneAPI's, and $BUILD/compile_commands.json)"
     skipped+=(clang-tidy)
   fi
-  run cppcheck cppcheck --quiet --error-exitcode=1 --std=c++20 --enable=warning,performance --library="$C/cppcheck.cfg" \
-    --inline-suppr \
+  run cppcheck cppcheck -j"$(nproc)" --quiet --error-exitcode=1 --std=c++20 --enable=warning,performance \
+    --library="$C/cppcheck.cfg" --inline-suppr \
     --suppress=missingIncludeSystem --suppress=noCopyConstructor --suppress=noOperatorEq "${cpp[@]}"
 fi
 [ ${#cmake[@]} -gt 0 ] && run cmake-lint cmake-lint -c "$C/cmake-format.py" -- "${cmake[@]}"

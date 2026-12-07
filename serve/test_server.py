@@ -2183,6 +2183,17 @@ class GpuChoice(unittest.TestCase):
         with mock.patch.dict(os.environ, {"XESTRATA_ROUTE_TAIL_SKIP": "7"}, clear=True):
             self.assertEqual(child_env({"route_tail_skip_default": 0})["XESTRATA_ROUTE_TAIL_SKIP"], "7")
 
+    def test_cuda_cache_maxsize_default(self):
+        from serve.server import child_env
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(child_env({})["CUDA_CACHE_MAXSIZE"], "4294967296")
+            env = child_env({"env": {"CUDA_CACHE_MAXSIZE": "1073741824"}})
+            self.assertEqual(env["CUDA_CACHE_MAXSIZE"], "1073741824")
+        with mock.patch.dict(os.environ, {"CUDA_CACHE_MAXSIZE": "536870912"}, clear=True):
+            self.assertEqual(child_env({})["CUDA_CACHE_MAXSIZE"], "536870912")
+            env = child_env({"env": {"CUDA_CACHE_MAXSIZE": "1073741824"}})
+            self.assertEqual(env["CUDA_CACHE_MAXSIZE"], "1073741824")
+
     def test_env(self):
         from serve.server import child_env
         env = child_env({"gpu": 1})
@@ -2983,6 +2994,39 @@ class DraftHeadHint(unittest.TestCase):
         self.assertEqual(start_failure_hint(p, off), "")
         self.assertEqual(start_failure_hint(None, 0), "")
         self.assertEqual(start_failure_hint(str(Path(tempfile.mkdtemp()) / "missing.log"), 0), "")
+
+
+class StartFailureDeviceLibs(unittest.TestCase):
+    """§7 line 20: a start that stopped because the engine's GPU libraries are not beside it says where they go."""
+
+    def log(self, text, before=""):
+        d = tempfile.mkdtemp()
+        p = Path(d) / "engine.log"
+        p.write_text(before + text, encoding="utf-8")
+        return str(p), len(before.encode())
+
+    def test_a_library_that_is_not_there_is_read(self):
+        p, off = self.log("/opt/xestrata/engine/xestrata-engine: error while loading shared libraries: "
+                          "libxestrata_dev_engine.spir64.so: cannot open shared object file: "
+                          "No such file or directory\n")
+        h = start_failure_hint(p, off)
+        self.assertIn("libxestrata_dev_*", h)
+        self.assertIn("same folder", h)
+
+    def test_a_mismatched_library_is_named_as_before(self):
+        p, off = self.log("xestrata-engine: undefined symbol: xestrata_dev_engine_init\n")
+        self.assertIn("from different builds; reinstall them together", start_failure_hint(p, off))
+
+    def test_an_earlier_starts_line_and_another_library_add_nothing(self):
+        # an earlier start's failure (before this start's offset) is not this one's
+        p, off = self.log("xestrata serve: cannot open the pack\n",
+                          before="/opt/xestrata/engine/xestrata-engine: error while loading shared libraries: "
+                                 "libxestrata_dev_engine.spir64.so: cannot open shared object file: "
+                                 "No such file or directory\n")
+        self.assertEqual(start_failure_hint(p, off), "")
+        p, off = self.log("/opt/xestrata/engine/xestrata-engine: error while loading shared libraries: libsycl.so.9: "
+                          "cannot open shared object file: No such file or directory\n")
+        self.assertEqual(start_failure_hint(p, off), "")
 
 
 class StartFailureLog(unittest.TestCase):
@@ -5825,8 +5869,14 @@ class SilentEngine(unittest.TestCase):
             self.assertIn("github.com/ruc1j/XeStrata-890M/issues", note)
             self.assertNotIn("Event Viewer", note)
             self.assertIn("Event Viewer", self.on_windows(engine))   # where Windows keeps the proof
-            engine.proc.poll.return_value = 3                         # an exit of its own keeps its last log line
-            self.assertIn("The engine exited (code 3). Its last log line: xestrata prefill", engine.death_note())
+            engine.proc.poll.return_value = 2                         # an exit of its own keeps its last log line
+            self.assertIn("The engine exited (code 2). Its last log line: xestrata prefill", engine.death_note())
+            engine.proc.poll.return_value = 3                         # 3: a GPU hang the engine recovered from
+            engine.last_err = None
+            self.assertIn("GPU hang / recoverable reset (exit code 3)", engine.death_note())
+            engine.last_err = ("the engine stopped while reading the prompt (detail 1, prompt chunk at 0): "
+                               "hipErrorLaunchFailure")
+            self.assertIn("The engine exited (code 3) after it reported: the engine stopped while", engine.death_note())
 
     def test_an_exit_nobody_can_read_is_not_called_ram_on_windows(self):
         import tempfile
@@ -7810,3 +7860,80 @@ class UpscaleRequests(unittest.TestCase):
         self.assertEqual((job["width"], job["height"]), (top, 2160))
         with self.assertRaisesRegex(videos_api.VideoRequestError, f"^size: each side from 16 to {top}$"):
             videos_api.upscale_request({"size": f"{top + 16}x2160"}, self.SOURCE, {}, False)
+
+
+class ElasticVisionImmediateRelease(unittest.TestCase):
+    """elastic_idle_s = 0 releases the elastic vision encoder synchronously right after encoding."""
+
+    def test_elastic_idle_s_zero_and_none_default(self):
+        import serve.idle_watch as idle_watch
+        import serve.server as server
+
+        base = {"exe": "xestrata-vision", "mmproj": "m.gguf", "model": "t.gguf", "elastic": True}
+        v_zero = server.Vision({**base, "elastic_idle_s": 0})
+        v_none = server.Vision({**base, "elastic_idle_s": None})
+        v_omit = server.Vision(base)
+        for v in (v_zero, v_none, v_omit):
+            self.addCleanup(lambda d=v.dir: shutil.rmtree(d, ignore_errors=True))
+        self.assertEqual(v_zero.elastic_idle_s, 0.0)
+        self.assertEqual(v_none.elastic_idle_s, 120.0)
+        self.assertEqual(v_omit.elastic_idle_s, 120.0)
+
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok,
+                      ChatTemplate(ROOT / "serve/test_chat_template.jinja"), vision=v_zero)
+        with mock.patch.object(idle_watch.watch, "add") as add:
+            svc.start_vision_idle()
+        add.assert_not_called()
+
+    def test_elastic_idle_s_zero_releases_synchronously_after_encode(self):
+        import tempfile
+
+        tok = ByteTokenizer()
+        vram_calls = []
+        events = []
+
+        class ElasticEngine(MockEngine):
+            def vram(self, reserve_mib):
+                vram_calls.append(reserve_mib)
+                return {"expert_cache_mib": 1000, "expert_cache_full_mib": 3048}
+
+        class ElasticVision:
+            elastic = True
+            elastic_mib = 2048
+            elastic_idle_s = 0.0
+            on_cpu = False
+            proc = None
+
+            def __init__(self, d):
+                self.rows = Path(d) / "img.sve"
+                self.rows.write_bytes(b"rows")
+                self.running = False
+
+            def alive(self):
+                return self.running
+
+            def restart(self):
+                events.append("restart")
+                self.running = True
+
+            def encode(self, source):
+                events.append("encode")
+                return self.rows, 3
+
+            def unload(self):
+                events.append("unload")
+                self.running = False
+
+        with tempfile.TemporaryDirectory() as d:
+            vision = ElasticVision(d)
+            svc = Service(ElasticEngine(tok, "ok", max_context=CTX), tok,
+                          ChatTemplate(ROOT / "serve/test_chat_template.jinja"), vision=vision)
+            msgs = [{"role": "user", "content": [{"type": "text", "text": "hi"},
+                                                 {"type": "image", "source": "x.png"}]}]
+            with mock.patch("serve.server.time.sleep"):
+                svc.prompt_ids(msgs, None, {})
+            self.assertEqual(events, ["restart", "encode", "unload"])
+            self.assertEqual(vram_calls, [2048, 0])
+            self.assertFalse(vision.alive())
+            self.assertFalse(svc.vision_held)

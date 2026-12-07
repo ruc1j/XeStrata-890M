@@ -104,7 +104,8 @@ class Catalogs(unittest.TestCase):
     """Every language in serve/web/i18n.js has a catalog with exactly the keys and {placeholders} of the code."""
 
     def test_the_text_in_the_code_is_plain_literals(self):
-        self.assertTrue(web_i18n.english())
+        en, _ja = web_i18n.code_strings()
+        self.assertTrue(en)
 
     def test_catalogs_are_complete(self):
         self.assertEqual(web_i18n.check(), [])

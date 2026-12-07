@@ -94,6 +94,10 @@
 
 #include <cstdint>
 
+namespace strata::core {
+struct ShortPrefillMeta;
+}  // namespace strata::core
+
 namespace strata::kernels {
 
 /// Geometry of one QSA layer.  The real artifact: n_head 24, n_head_kv 2, head_dim 256, n_rot 64,
@@ -177,6 +181,16 @@ inline uint64_t qsa_step_bytes() { return sizeof(int32_t) * (uint64_t) kStepCoun
 /// arithmetic here rather than at the call site is the point of the buffer: `n_kv` and `width` are derived,
 /// and a caller computing them by hand is a caller who can compute them differently.
 void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s);
+
+/// Generate contiguous prefill positions and counts on the compute stream. Optional outputs may be null.
+void qsa_prompt_steps(int32_t* steps, int32_t* pos_q, int32_t* pos_k, int32_t* dense_bounds, int64_t pos0,
+                      int64_t rows, const QsaShapes& s, void* stream);
+
+/// Graph-capturable variant of qsa_prompt_steps that reads real_T, pos0 and valid_keys from device memory `meta`
+/// (W0-4 §2.3). Pad rows [real_T, bucket_rows) get step.pos = -1 and n_kv = 0 (skipping KV writes and attention),
+/// while pos_q / pos_k receive finite 0 so RoPE stays in bounds.
+void qsa_prompt_steps_meta(int32_t* steps, int32_t* pos_q, int32_t* pos_k, int32_t* dense_bounds,
+                           const core::ShortPrefillMeta* meta, int64_t bucket_rows, const QsaShapes& s, void* stream);
 
 
 /// One token's K and V into the paged FP16 cache, at logical cell `pos`.
@@ -285,7 +299,10 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
-    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
+    uint8_t* k_i4r = nullptr;     ///< i4r / i6r mode (kv_i4r.hpp): rotated midrise 4/6-bit codes + f16 scale
+    uint8_t* v_i4r = nullptr;
+    int i4r_bits = 0;             ///< 4 (i4r) or 6 (i6r) with k_i4r
+    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr || k_i4r != nullptr; }
 };
 
 /// The cell's position comes from `step`, so this is the form a graph may contain. With a host copy (KV streaming)

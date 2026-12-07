@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
-// src/kernels/xe/q8_1_rows_item.hpp - one work-item of quantize_q8_1_rows (iq_kernels.cpp) for rows of whole 256s: the
-// experts' activations as q8_1 blocks with canon_math.hpp's scale, one scale for each 256 values.  For the kernels
-// that run it: quantize_q8_1_rows itself and the launch that builds the resident plan (verify_kernels.cpp), which
-// writes the experts' image beside the plan.
+// src/kernels/xe/q8_1_rows_item.hpp - one work-item of the canon rule's q8_1 for rows of whole 256s: the experts'
+// activations as q8_1 blocks with canon_math.hpp's scale, one scale for each 256 values, the bytes quantize_q8_1
+// (Q81Rule::Canon, native_mmvq.cpp) writes.  Its one user is the launch that builds the resident plan
+// (verify_kernels.cpp), which writes the experts' image beside the plan; resident_plan_parity checks it against
+// quantize_q8_1.
 #pragma once
 
 #include "strata/kernels/canon_math.hpp"

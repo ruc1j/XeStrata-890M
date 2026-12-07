@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // The web page's translation mechanism (serve/web/i18n.js), run in Node with a small stub of the DOM and fetch.
 //   node serve/test_web_i18n.js      (serve/test_web_i18n.py runs it too and skips when node is missing)
 "use strict";
@@ -19,7 +20,7 @@ const marks = [
   new El({"data-i18n-placeholder": "a.hint", placeholder: "Ask anything…"}),
 ];
 globalThis.document = {
-  documentElement: {lang: "en"},
+  documentElement: {lang: "en", dataset: {}},
   querySelectorAll: (sel) => marks.filter((e) => sel.slice(1, -1) in e.attrs),
 };
 const catalogs = {

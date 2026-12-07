@@ -1083,7 +1083,7 @@ class BatchDraftCounters(FakeEngineCase):
 class BatchLegAccounting(FakeEngineCase):
     """The admission's DONE times one token; BDONE counts that token but times only the slot."""
 
-    def queued_chats(self, texts=("first", "second"), max_tokens=10, stop=None):
+    def queued_chats(self, texts=("first", "second"), max_tokens=10, stop=None, heads=("BGEN", "BGEN")):
         replies, errors = {}, []
 
         def request(text):
@@ -1111,7 +1111,7 @@ class BatchLegAccounting(FakeEngineCase):
             self.assertFalse(worker.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(len(replies), 2)
-        self.assertEqual([line.split()[0] for line in self.log.read_text().splitlines()][:2], ["BGEN", "BGEN"])
+        self.assertEqual([line.split()[0] for line in self.log.read_text().splitlines()][:2], list(heads))
         return replies
 
     def test_eos_adds_admission_time_without_counting_its_token_twice(self):
@@ -1151,8 +1151,17 @@ class BatchLegAccounting(FakeEngineCase):
             self.assertIsNone(row["decode_tok_s"])
         self.assertEqual(self.get("/metrics")["totals"]["decode_ms"], 0.0)
 
-    def test_close_at_admission_token_does_not_publish_partial_totals(self):
-        self.assert_incomplete_after_stop("o")
+    def test_close_at_admission_token_publishes_that_token_alone(self):
+        # a stop at the admission token ends that admission at once (upstream #156 / #160): the request's decode is
+        # its one token, whose time is whole, and the slot is free, so the second request runs alone
+        self.start(2)
+        replies = self.queued_chats(stop="o", heads=("BGEN", "GEN"))
+        for reply in replies.values():
+            self.assertEqual((reply["timings"]["predicted_n"], reply["timings"]["predicted_ms"]), (1, 20.0))
+        metrics = self.get("/metrics")
+        self.assertEqual([(row["engine_generated"], row["decode_ms"]) for row in metrics["requests"]],
+                         [(1, 20.0), (1, 20.0)])
+        self.assertEqual(metrics["totals"]["decode_ms"], 40.0)
 
     def test_close_in_slot_does_not_publish_partial_totals(self):
         self.assert_incomplete_after_stop("k, ")

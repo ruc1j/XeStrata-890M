@@ -14,8 +14,8 @@
 // XeStrata-890M: resident_plan_top10 (the router's top-10 and the plan in one launch) against the two launches it
 // replaces, native_router_top10_multi and resident_plan: the ids, the weights, the whole plan and the skip word, for
 // windows of 1..8 tokens of 512 and of 256 experts, the tokens' logits near each other (shared experts) or apart.
-// The same launch with the experts' q8_1 image as more work-groups: quantize_q8_1_rows' bytes, for rows of 2560
-// values with a zero row and with a row that has infinities and a NaN among them.
+// The same launch with the experts' q8_1 image as more work-groups: quantize_q8_1 (Q81Rule::Canon)'s bytes, for rows
+// of 2560 values with a zero row and with a row that has infinities and a NaN among them.
 //
 // XeStrata-890M: the tail skip (ResidentTail) in both forms against a host replay of its rule over the router's ids and
 // weights, for windows of 1..kVerifyMaxT tokens: the plan's words, the weights (bitwise; the rescaled ones within 1e-6,
@@ -23,6 +23,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 
 #include "parity_device.hpp"
 
@@ -190,7 +191,7 @@ int main() {
                     P::copy_bytes_in(d_qx, qx.data(), qx.size() * 4);
                     P::copy_bytes_in(d_qa, qjunk.data(), q_bytes);
                     P::copy_bytes_in(d_qb, qjunk.data(), q_bytes);
-                    k::quantize_q8_1_rows(d_qx, n_tok, QN, d_qa, st);
+                    k::quantize_q8_1(d_qx, d_qa, QN, n_tok, k::Q81Rule::Canon, st);
                     // the two launches
                     P::copy_bytes_in(d_plan, fill.data(), plan_words * 4);
                     P::copy_bytes_in(d_skip, &zero, 4);
@@ -218,7 +219,7 @@ int main() {
                     P::copy_bytes_out(q_b.data(), d_qb, qn);
                     if (with_q && q_a != q_b) {
                         std::printf("    *** %d experts, %d tokens, variant %d: the q8_1 image differs from "
-                                    "quantize_q8_1_rows' ***\n", ne, n_tok, variant);
+                                    "quantize_q8_1 (Canon)'s ***\n", ne, n_tok, variant);
                         ++bad;
                     }
                     if (!with_q && std::memcmp(q_b.data(), qjunk.data(), qn) != 0) {

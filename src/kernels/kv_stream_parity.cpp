@@ -211,7 +211,7 @@ bool run(int fmt) {
             strata::parity::copy_bytes_in(xq_one, junk.data(), xq_bytes);
             void* st = strata::parity::stream();   // (the gate and the quantization take an explicit stream)
             k::native_qsa_gate_apply(out_ref, q_full, gated, (int) (n_q * NH), (int) D, st);
-            k::native_quantize_q8_1(gated, xq_ref, (int) (NH * D), n_q, st);
+            k::quantize_q8_1(gated, xq_ref, (int64_t) (NH * D), n_q, k::Q81Rule::Decode, st);
             k::qsa_decode_attn_gate_q8_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, q_full, xq_one, n_q, st);
             strata::parity::sync();
             strata::parity::copy_bytes_out(xa.data(), xq_ref, nb);

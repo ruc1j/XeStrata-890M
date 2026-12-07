@@ -44,7 +44,7 @@ struct FusedGrArgs {
     const uint8_t* q8_down = nullptr;  ///< [hc_lr][hc*n_embd]
     const uint8_t* q8_up = nullptr;    ///< [hc*n_embd][hc_lr]
     /// with the Q8_0 read: this token's mixed is also written as q8_1 blocks here (n_embd / 32 of 36 bytes, bitwise
-    /// native_quantize_q8_1's) by a 32-column up (upstream 0a379a1f); every token's or none
+    /// quantize_q8_1's (Decode)) by a 32-column up (upstream 0a379a1f); every token's or none
     void* q8_mixed = nullptr;
 };
 
@@ -75,5 +75,15 @@ bool fused_gr_q8_fuse();
 constexpr int kFusedGrMaxT = 8;
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
+
+/// Fused prefill hyper-connection up-projection + stream mix (E4): computes
+/// `gated[t, c*N + d] = (lo16[t, :] . w_up[c*N + d, :]^T)` in FP32 on the device's BF16 matrix engine (Intel XMX,
+/// NVIDIA Tensor Core sm_80+, or AMD RDNA3/4 WMMA) without writing `gated` to global memory, then immediately reduces
+/// `mixed[t, d] = mean_c f32(xn16[t, c*N + d]) * sigmoid(gated[t, c*N + d])` in FP32 and writes FP32 `mixed`,
+/// optional BF16 `mixed16` (with optional `mixed16_lo` remainder), and optional FP16 `mixed_h`.
+/// Returns false when the device has no supported BF16 matrix form (caller falls back to GEMM + elementwise mix).
+bool fused_gr_up_mix_bf16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, float* mixed,
+                          uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
+                          uint16_t* mixed16_lo = nullptr);
 
 }  // namespace strata::kernels

@@ -31,14 +31,20 @@ StdinLines::StdinLines(bool pin_aux) : st_(std::make_shared<Shared>()) {
         // (XeStrata-890M f1f91d97b: a 64 KiB read and a search from where the last one stopped, so a prompt line of
         // megabytes is not searched again from its start after every read)
         std::string l, buf;
-        size_t scanned = 0;
+        size_t scanned = 0;  // a long GEN line can span hundreds of reads
         char chunk[65536];
         auto getline_fd = [&](std::string& out) -> bool {
             for (;;) {
                 const size_t nlpos = buf.find('\n', scanned);
                 if (nlpos != std::string::npos) {
-                    out.assign(buf, 0, nlpos);
-                    buf.erase(0, nlpos + 1);
+                    if (nlpos + 1 == buf.size()) {
+                        buf.pop_back();
+                        out = std::move(buf);
+                        buf.clear();
+                    } else {
+                        out.assign(buf, 0, nlpos);
+                        buf.erase(0, nlpos + 1);
+                    }
                     scanned = 0;
                     return true;
                 }
@@ -92,6 +98,11 @@ bool StdinLines::try_next(std::string& line) {
     line = std::move(st_->lines.front());
     st_->lines.pop_front();
     return true;
+}
+
+bool StdinLines::has_pending() const {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    return st_->eof || !st_->lines.empty();
 }
 
 bool StdinLines::resume() {

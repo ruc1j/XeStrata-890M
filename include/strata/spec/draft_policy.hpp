@@ -30,6 +30,7 @@
 
 #include "strata/kernels/window_limits.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -37,6 +38,15 @@
 #include <vector>
 
 namespace strata::spec {
+
+// Keep the stop proposal in the acceptance test; rows after it cannot be used. Dropping the proposal itself
+// would condition the distribution that is verified on which token was drawn.
+template <typename StopIds>
+int verify_stop_cutoff(const int32_t* tokens, int rows, const StopIds& stop) {
+    for (int i = 1; i + 1 < rows; ++i)
+        if (std::find(stop.begin(), stop.end(), tokens[i]) != stop.end()) return i + 1;
+    return rows;
+}
 
 /// The real rounds of one window size collected for the table: n rounds, their sum in ms (each clamped to [kCalibLo,
 /// kCalibHi] x the reference cost) and the rounds themselves (up to kVals); the size's price is their median (a cold
@@ -85,6 +95,8 @@ std::string draft_costs_key(int argc, char** argv, const std::string& devices, c
 class DraftPolicy {
 public:
     static constexpr int kMaxT = strata::kernels::kWindowMaxT;   // (a policy made for 8 rows never looks past them)
+    static constexpr int kCopyMaxRows = 64;                      // maximum verify rows for wide Copy (D0) passes
+    static constexpr int kWideTiers = 3;                         // measured wide tiers above kMaxT: 32, 48, 64
     static constexpr int kBuckets = 4;
     static constexpr int kCtxBuckets = 3;   // STRATA_SPEC_COST: row costs per context length (< 6K, < 24K, longer)
 
@@ -206,6 +218,17 @@ public:
     /// After a round of the MTP window T whose drafts were p[0..T-1): `accepted` of them held.  Teaches draft_rate().
     void observe_probs(const float* p, int n_window_drafts, int accepted);
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
+    /// Expected tokens committed by a neural window of `t` rows (learned EMA, or prior_tokens).
+    double expected_neural_tokens(int t) const;
+    /// Round verify cost (ms) for 1..kCopyMaxRows (64) rows: uses `cost_ms()` up to kMaxT, and interpolates measured
+    /// wide tiers (32 / 48 / 64) or marginal per-row verify cost above kMaxT (hardware-independent).
+    double wide_cost_ms(int rows) const;
+    /// Continuation acceptance probability for Copy (D0) matches (extended with long-match 24+/48+ and streak tracking).
+    double wide_lookup_rate(int match, bool contiguous) const;
+    /// Whether wide tier for `rows` (> kMaxT) has fewer than kProbes measurements and can be probed on confident runs.
+    bool wide_needs_probe(int rows) const;
+    /// Observe a wide (up to 64-row) or standard copy/neural verify round.
+    void observe_wide(bool is_copy, int rows, int accepted, int match, double round_ms);
     /// Under the min-p window rule (`true`): a size not measured is scaled from every measured size, as upstream does,
     /// instead of from the nearest one below.  The rule sizes the MTP's window by the drafts' probabilities alone, so
     /// the costs only weigh a lookup window against it, and in the low-RAM file tier, whose small windows' times swing
@@ -253,8 +276,11 @@ private:
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> lookup_cost_{}, lookup_cost_n_{};
     int bk_ = 0;                                           // the current context bucket
     bool scale_all_ = false;
+    std::array<std::array<double, kWideTiers>, kCtxBuckets> wide_cost_{}, wide_n_{};   // 32 / 48 / 64 row verify ms
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
+    double long_ok_ = 0.0, long_bad_ = 0.0;                // 48+ token match continuation counts, decayed
+    double contig_ok_ = 0.0, contig_bad_ = 0.0;            // contiguous copy-cursor continuation counts, decayed
     std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
@@ -304,6 +330,86 @@ private:
     CostFile file_;
 };
 
+/// Neural drafter family participating in adaptive Copy (D0) + Neural hybrid arbitration.
+enum class DrafterKind : uint8_t {
+    None = 0,
+    Mtp = 1,
+    DFlash2 = 2,
+    BDraft2 = 3,
+    DSpark = 4,
+};
 
+/// Adaptive 64-Row Copy (n-gram D0) + Neural Drafter (`bdraft2`/`dflash2`/`MTP`/`DSpark`) Hybrid Controller.
+///
+/// Arbitrates expected committed tokens per millisecond between a zero-weight Copy (D0) proposal (up to 64 verify
+/// rows) and a neural drafter on each decode round:
+///   - On free-generation workloads, an exponential miss-cooldown gate suppresses weak n-gram collisions so Copy
+///     overhead stays <= 1%.
+///   - On code/JSONL edit and quote workloads, confirmed contiguous matches immediately unlock the 16 -> 32 -> 64 row
+///     escalation ladder and preempt the neural drafter (`skip_neural = true`), eliminating neural draft latency.
+/// Ready for direct hookup in `generate.cpp`, `plain_generate.cpp`, and `bdraft2_runner.cpp`.
+class HybridDraftController {
+public:
+    struct Request {
+        DrafterKind neural_kind = DrafterKind::Mtp;
+        int neural_t = 1;                ///< neural drafter's planned window rows (1..16)
+        double neural_expected_toks = 0; ///< expected committed tokens (<=0: uses DraftPolicy's learned/prior value)
+        double neural_draft_ms = 0.0;    ///< neural drafter latency saved if Copy preempts it (<=0: uses learned EMA)
+        int copy_k = 0;                  ///< available Copy (D0) draft tokens (0..63)
+        int copy_match = 0;              ///< backward suffix match length
+        bool copy_contiguous = false;    ///< true when aligned with the prior accepted copy cursor
+        int max_verify_rows = 64;        ///< maximum rows the verifier supports this round (e.g. 8, 16, 32, 48, 64)
+        bool neural_already_ran = false; ///< true when neural draft latency is already sunk for this round
+    };
+
+    struct Decision {
+        bool use_copy = false;          ///< true: run Copy (D0) window; false: run neural window
+        bool skip_neural = false;       ///< true: Copy (D0) preempts neural drafter forward pass
+        int window_rows = 1;            ///< selected total verify rows (1 + drafts)
+        double expected_tok_per_ms = 0; ///< estimated throughput of the winning arm
+    };
+
+    struct Stats {
+        int64_t copy_rounds = 0;
+        int64_t wide_copy_rounds = 0;
+        int64_t neural_rounds = 0;
+        int64_t copy_tokens_accepted = 0;
+        int64_t neural_skips = 0;
+        int64_t cooldown_skips = 0;
+    };
+
+    explicit HybridDraftController(double margin = 0.03);
+
+    /// Runtime switch: XESTRATA_COPY_HYBRID=0 disables wide hybrid arbitration (default: on).
+    static bool enabled() noexcept;
+
+    /// Reset per-request streak and cooldown state (keeps cross-request neural draft latency EMA).
+    void reset_request() noexcept;
+
+    /// Fast O(1) free-generation guard: returns false during miss cooldown for weak non-contiguous matches.
+    bool should_probe_copy(int copy_match, bool copy_contiguous) const noexcept;
+
+    /// Arbitrate Copy (D0, up to 64 rows) vs the neural drafter using expected tokens/ms on the active device.
+    Decision decide(const DraftPolicy& policy, const Request& req) const;
+
+    /// Update streak, free-gen cooldown, neural draft latency EMA, and DraftPolicy wide verify cost/acceptance tables.
+    void observe(DraftPolicy& policy, const Decision& dec, int accepted, int match, double round_ms,
+                 double neural_draft_ms = 0.0);
+
+    int copy_streak() const noexcept { return copy_streak_; }
+    int current_row_cap() const noexcept { return row_cap_; }
+    double neural_draft_ms_ema() const noexcept { return neural_draft_ema_ms_; }
+    const Stats& stats() const noexcept { return stats_; }
+
+private:
+    double margin_ = 0.03;
+    int copy_streak_ = 0;
+    int miss_streak_ = 0;
+    int cooldown_ = 0;
+    int row_cap_ = DraftPolicy::kMaxT;
+    double neural_draft_ema_ms_ = 0.0;
+    int neural_draft_n_ = 0;
+    Stats stats_{};
+};
 
 }  // namespace strata::spec

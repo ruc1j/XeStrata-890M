@@ -20,6 +20,7 @@
 #include "strata/core/weights.hpp"
 #include "strata/platform/env.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -69,7 +70,8 @@ void set_cpu_share_rule(int64_t limit, int nt);
 /// read in 17.7 s in one 48128-token chunk against 18.7 s in 32768 + the rest, the same answer, but a 57K one in 22.2 s
 /// in 49152 + 7848 against 21.8 s in 32768 + 24231 (2026-11-15).  A 16 GB card (RX 9060 XT) cannot lend them at 48K and
 /// keeps 16384; above 49152 the R buffer (~40 KB a token) passes 2 GiB.
-inline constexpr int64_t kAutoChunks[] = {49152, 40960, 32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
+inline constexpr int64_t kAutoChunks[] = {49152, 40960, 32768, 28672, 24576, 20480, 16384, 12288,
+                                          8192,  6144,  4096,  3072,  2048,  1024,  512,   256};
 /// The largest auto chunk a prompt longer than one chunk is read in (the chunks above it pay only in one chunk).
 inline constexpr int64_t kAutoSplitMax = 32768;
 /// The ceiling of --prefill auto: STRATA_PREFILL_AUTO_MAX, else the largest of kAutoChunks.
@@ -81,10 +83,15 @@ inline int64_t auto_max() {
     return m;
 }
 /// The chunk a prompt of `tokens` is read in when the auto chunk is `chunk`: the prompt's own size (rounded up to 256)
-/// when it fits in one, else at most kAutoSplitMax.
+/// when it fits in one, else the balanced per-chunk size for the minimum chunk count under `min(chunk, kAutoSplitMax)`
+/// so multi-chunk prompts do not borrow extra cache slots without reducing the chunk count.
 inline int64_t one_chunk_cap(int64_t chunk, int64_t tokens) {
     const int64_t whole = std::max<int64_t>(256, (tokens + 255) / 256 * 256);
-    return whole <= chunk ? whole : std::min(chunk, kAutoSplitMax);
+    if (whole <= chunk) return whole;
+    const int64_t cap = std::min(chunk, kAutoSplitMax);
+    const int64_t n = (tokens + cap - 1) / cap;
+    const int64_t balanced = std::max<int64_t>(256, (((tokens + n - 1) / n) + 255) / 256 * 256);
+    return std::min(cap, balanced);
 }
 /// The largest of kAutoChunks that `take(chunk)` accepts (0: none), at most `cap` and, past 8192, none above
 /// `max_context`.
@@ -96,6 +103,30 @@ int64_t auto_chunk(int64_t max_context, Take&& take, int64_t cap = auto_max()) {
     }
     return 0;
 }
+/// The arena remains an upper bound. The dynamic plan divides a request (or a caller's cut) without padding.
+struct PromptChunkPlan {
+    int64_t count;
+    int64_t cap;
+    int64_t even_rows = 0;
+    int64_t larger_prefix = 0;
+
+    int64_t rows_at(int64_t offset) const {
+        return even_rows > 0 ? even_rows + (offset < larger_prefix) : std::min(cap, count - offset);
+    }
+    int64_t last_rows() const {
+        return even_rows > 0 ? even_rows : 1 + (count - 1) % cap;
+    }
+    int64_t chunk_count() const {
+        return count > 0 && cap > 0 ? 1 + (count - 1) / cap : 0;
+    }
+};
+
+/// Soft row ceiling for long, resident prompts, based on effective VRAM, max allocation and compute units.
+int64_t dynamic_chunk_cap(int ordinal);
+/// `stream_floor` preserves the minimum row count of an arena's streaming route; 0 has no such constraint.
+PromptChunkPlan plan_prompt_chunks(int64_t n, int64_t pos, int64_t capacity, int64_t soft_cap,
+                                   int64_t stream_floor = 0);
+
 /// The percent of the expert tier's slots a prompt chunk's buffers may borrow (a lent slot's expert is streamed during
 /// the prompt and refilled after it): STRATA_PREFILL_LEND_PCT, else `fallback` (the engine's own, measured).
 inline int64_t lend_pct(int64_t fallback) {
@@ -210,6 +241,9 @@ public:
               core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
               void* stream, std::string& err, void* borrow = nullptr, uint64_t borrow_bytes = 0);
 
+    /// The engine device `init` ran on (-1 before it).
+    int device() const;
+
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
@@ -226,11 +260,16 @@ public:
     /// #340: the streamed ring's slot count for chunks that stream every expert, instead of the pinned-share rule
     /// (0 = that rule). Set before any `bytes_needed`/`init` (both count the ring); STRATA_PREFILL_RING still wins.
     static void set_ring_override(int slots);
+    static int ring_override();
 
     /// Experts a grouped product takes (1-64, default 16): each holds 9.4 MiB of dequantized FP16 weights in the
     /// region; more of them make fewer, fuller launches.  Set before bytes_needed.
     static void set_expert_group(int g);
     static int expert_group();
+
+    /// --moe-top-k-prefill: routed experts per token in prefill chunks (0: follow SessionState::k).  Set before init.
+    static void set_moe_top_k(int64_t k);
+    static int64_t moe_top_k();
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
@@ -239,6 +278,8 @@ public:
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 
+    /// Drain all writers before the expert tier writes over borrowed rows and GEMM scratch.
+    bool finish_loan(std::string& err);
     const PrefillStats& stats() const { return stats_; }
     void set_stats(const PrefillStats& stats) { stats_ = stats; }
 

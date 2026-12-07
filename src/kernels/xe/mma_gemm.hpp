@@ -27,6 +27,18 @@ bool mma_forced();
 /// such as the prompt attention's portable one, asks this).
 bool mma_shape_is(const sycl::queue& q, int m, int n, int k, int sg);
 
+/// Human-readable path and tile shape for the startup report (e.g. "joint_matrix 8x8x16/8", "WMMA 16x16x16/32"), or
+/// nullptr when mma_usable(q, bf16) is false.
+const char* mma_path_name(const sycl::queue& q, bool bf16);
+
+/// Called when mma_gemm / mma_gemm_grouped throws sycl::exception during launch (e.g. a JIT ICE on the reported
+/// matrix shape).  Returns true and disables mma_gemm for `(d, bf16)` so the caller can fall back to DP4a only if no
+/// launch has succeeded yet on that device; once a launch has succeeded, returns false so runtime errors are rethrown.
+bool mma_on_launch_error(const sycl::device& d, bool bf16, const char* what);
+
+/// Same as mma_on_launch_error, for mma_gemm_kn.
+bool mma_kn_on_launch_error(const sycl::device& d, const char* what);
+
 /// Y[T, N] (row stride ldy) = X[T, K] . W[N, K]^T (`accumulate`: Y +=), N a multiple of 16, K of 32.
 sycl::event mma_gemm(sycl::queue& q, bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
                      int64_t K, int64_t ldy, bool accumulate);
@@ -42,5 +54,18 @@ sycl::event mma_gemm_kn(sycl::queue& q, const uint16_t* X, const uint16_t* W, in
 /// xmx_gemm_grouped's G experts (FP16): rows bounds[e] .. bounds[e + 1] of X and Y (ldy = N) by W + e * w_stride.
 sycl::event mma_gemm_grouped(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
                              const int32_t* bounds, int G, int64_t max_rows, int64_t N, int64_t K);
+
+/// Shared W0-3 Split-K workspace acquisition (BudgetSlot::SplitKWorkspace) for mma_gemm and xmx_gemm.
+/// Returns `{nullptr, 1}` when T > 256, matrix engines are off (XESTRATA_NO_XMX=1), max_compute_units < 16,
+/// or the budget cannot grant at least 2 slices; shrinks `slices` to fit the granted budget otherwise.
+struct SplitKGrant {
+    float* ptr = nullptr;
+    int64_t slices = 1;
+};
+SplitKGrant acquire_split_k(sycl::queue& q, int64_t want_slices, int64_t T, int64_t N);
+
+/// Vectorized Split-K slice reduction: sums `ns` partial [T, N] slices into Y[T, ldy] (adding into Y when `accumulate`).
+sycl::event reduce_split_k(sycl::queue& q, const float* part, float* Y, int64_t ns, int64_t T, int64_t N, int64_t ldy,
+                           bool accumulate = false);
 
 }  // namespace strata::kernels::xe

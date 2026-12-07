@@ -215,7 +215,7 @@ int main() {
                     strata::gpu::copy(y.data(), d_y, ny * 4);
                     strata::gpu::copy(after.data(), d_st, kState * 4);
                     strata::gpu::copy(q8.data(), d_q8, nq);
-                    native_quantize_q8_1(d_y, d_q8, S * HV, T, s);   // the image of the outputs, by the kernel of its own
+                    quantize_q8_1(d_y, d_q8, S * HV, T, Q81Rule::Decode, s);   // the image of the outputs, by the kernel of its own
                     strata::gpu::stream_sync(s);
                     strata::gpu::copy(q8_ref.data(), d_q8, nq);
                     bool ok = close(y, ref_y, ny, "outputs") && close(after, ref_written, kState, "state");

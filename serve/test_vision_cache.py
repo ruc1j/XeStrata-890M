@@ -186,7 +186,10 @@ class VisionCacheLifetime(unittest.TestCase):
                     svc.engine.max_context, svc.engine.starting = 0, True
                     error = server.EngineStarting
                 elif case == "no_room":
+                    # the pictures pass the new-picture cap (a context's share) and are encoded; then the prompt has
+                    # no room
                     svc.engine.max_context = 64
+                    stack.enter_context(mock.patch.object(server, "VISION_NEW_TOKENS_CTX_FRAC", 1000.0))
                 elif case == "max_new":
                     svc.fit_max_tokens = False
                     kwargs["max_new"] = 131072

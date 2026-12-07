@@ -35,8 +35,8 @@ AMD の GPU では intel/llvm の DPC++ の HIP のターゲットでその SYCL
 モデル、インストールの流れ、画面、API は Strata と XeStrata のままです。
 
 ビルドは自由ソフトウェアだけの free 方式だけです（ROCm は自由ソフトウェアです）。oneMKL や CUDA は使いません。
-元の XeStrata の 2026-11-25 の main（xe0.2.20-1 のあと）までの変更と、upstream の Strata 0.2.25（エンジン 0.1.73）のエンジン・serve・setup の変更を取り込んでいます（[docs/XE.ja.md](docs/XE.ja.md)）。
-元の XeStrata から来た機能、つまり画像の生成、動画の拡大、翻訳、LoRA の学習、ほかの文章のモデル（Inkling-2-Mini（QSA）など）も入っています。
+元の XeStrata の xe0.2.23-1（2026-12-04 の main）までの変更と、upstream の Strata 0.2.25（エンジン 0.1.73）のエンジン・serve・setup の変更を取り込んでいます（[docs/XE.ja.md](docs/XE.ja.md)）。
+元の XeStrata から来た機能、つまり画像の生成、画像の SVG への変換、動画の拡大、翻訳、LoRA の学習、ほかの文章のモデル（Qwen3.8-27B、Inkling-2-Mini（QSA）など）も入っています。
 ただし、このフォークが 890M で速さを詰めているのは Qwen3.8-Flash-Next だけです。
 
 **890M の性質と、このフォークの使い方**
@@ -112,7 +112,7 @@ AMD の GPU では intel/llvm の DPC++ の HIP のターゲットでその SYCL
      verify は提案の行の種類（mu の提案、点の提案、NULL の末尾、ただの追加）ごとに規則を変え、提案になかったトークンを下書きに受け取ったときは誤りのトークンを返して窓をそこで切ります。
      下書きの方針は、採られた行の数と提案が通らなかった回数を見て、次の窓の大きさを決めます。
      推測の確率を使うときは、CPU のエキスパートの行を窓の大きさに依らない計算で求めます（canonical の行はもともとそうなので、`STRATA_CANON=0` のときだけ変わります）。
-   - 要求のペナルティ（repeat、frequency、presence）を、head の 1 ビットの写しが選んだ下書きの候補にも掛けます（`XESTRATA_DRAFT_PENALTY=0` で外せます）。
+   - 要求のペナルティ（repeat、frequency、presence）を、head の 1 ビットの写しが選んだ下書きの候補にも掛けます。HIP の統合 GPU では既定で入り、`XESTRATA_DRAFT_PENALTY=0` で外せます。ほかの GPU では `XESTRATA_DRAFT_PENALTY=1` で入ります。
      greedy の下書きはペナルティを掛けたあとの最大を選び、標本抽出の q はペナルティを掛けた候補から作ります。下書きは提案だけなので、答えと出力の分布は変わりません。
      Radeon 890M の presence_penalty 1.5 で、greedy は 39.75 から 40.93 tok/s（+3.0%）になり、temperature 0.7 は +0.2% で揺れの中でした。
    - `XESTRATA_SPEC_PROB_LENIENCE=l`（opt-in、出力の分布が変わります）: 標本抽出の下書きの受け入れ min(1, p/q) を、min(1, p/(l q)) に緩めます（0 < l < 1）。
@@ -201,17 +201,20 @@ AMD の GPU では intel/llvm の DPC++ の HIP のターゲットでその SYCL
 ダウンロード 68 GB）です。`--expert-cache 24576` でエキスパートをすべて RAM に置き、約 34 GiB を使います。
 ほかの大きさや版はこのフォークでは動かしていません。エキスパートの全部を RAM に置けなければ、`--expert-cache` を小さくします
 （起動時のログの空きのメモリを見て決めます）。
-元の XeStrata が扱うほかの文章のモデル（SC117 Swift、Signal-2、Sync、Inkling-2-Mini（QSA）、SenseNova-Loop-9B ほか）も setup で選べます。
+元の XeStrata が扱うほかの文章のモデル（SC117 Swift、Signal-2、Sync、Qwen3.8-27B YASAKANI、Inkling-2-Mini（QSA）、SenseNova-Loop-9B、ERNIE-5.5、GigaChat 4 37B-A4B ほか）も setup で選べます。
 このフォークでは動かしていません。一覧は [docs/MODELS.ja.md](docs/MODELS.ja.md) にあります。
+文章のモデルを入れずに、画像の生成と道具と動画だけを使う `image-only` も選べます。
 
 ### 画像の生成（任意）
 
-文章のモデルと一緒に、Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima から
+文章のモデルと一緒に（`image-only` なら画像のモデルだけを）、Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima、
+P-H3-Image、Nemotron-Labs-Image-30B-A3B（英語のプロンプトだけ。NVIDIA の非商用のライセンス）から
 画像のモデルを入れられます。`xestrata --setup` で選ぶか、`xestrata --setup --images qwen-image-turbo` のように指定します。
 画像のモデルには文章のモデルとは別に 16〜20 GB の RAM が要ります（HunyuanImage 3.0 は約 50 GB）。
-LoRA の学習もブラウザからできます（[LORA_TRAIN](docs/LORA_TRAIN.ja.md#ブラウザからの作成)）。
+LoRA の学習もブラウザからできます（[LORA_TRAIN](docs/LORA_TRAIN.ja.md#ブラウザからの作成と-api)）。
 既定の組み合わせは -uncensored 版です。
-選び方、使い方、API は [docs/IMAGE.ja.md](docs/IMAGE.ja.md) にあります。
+Tools のタブの 5 つ目の道具 Unlimited-SVG（MIT）は、画像を編集できる SVG に変えます（`POST /v1/images/vectorize`、同梱のスキル `vectorize-image`）。
+選び方、使い方、API、同梱のスキル（`p-h3-image`、`nemotron-labs-image`、`vectorize-image` など）は [docs/IMAGE.ja.md](docs/IMAGE.ja.md) にあります。
 
 ### 翻訳（任意）
 
@@ -246,8 +249,9 @@ Fedora 44 で、次の 3 つのどれかで入れます。rpm がいちばん簡
    - 画像: 画像も読ませるかどうか。
    - 画像を作るモデル: どのモデルを入れるか。none で入れません（[画像の生成](docs/IMAGE.ja.md)）。
    - 翻訳のモデル: 既定は auto（RAM に合わせて PLaMo 3 Translate の 2B か 0.8B）で、no で入れません（[翻訳](docs/TRANSLATE.ja.md)）。
-   - 実験的な速度向上用の射影: 答え方が変わる実験的な機能で、既定ではオフです。使う前に
-     [説明](docs/DETAILS.ja.md#実験的な速度向上用の射影実験的既定はオフ)を読んでください。
+   - 拒否の方向の除去: モデルが要求を断ることを減らす制御ベクトルです。Qwen3.8-Flash-Next など対応するモデルでは既定で使い、答え方が変わります。
+     off で使いません。使う前に[説明](docs/DETAILS.ja.md#拒否の方向の除去--refusal-removal)を読んでください。
+   - Looped の推論: Qwen3.8-Flash-Next に 2 周のアダプターを足すかどうか。890M では既定で off です（[890M 向けの設定](#890m-向けの設定)）。
 1. 次からは `xestrata` で起動します。止めるときはそのウィンドウを閉じます。
 
 - 置き場所: モデルのファイルは `~/.local/share/xestrata`（68 GB と MTP 層の約 6 GB）、設定は `~/.config/xestrata`、ログは `~/.local/state/xestrata` です。
@@ -326,6 +330,12 @@ setup は、GPU の名前ではなく性質を見て、890M 向けの設定を�
 元の XeStrata と同じ経路（decode 15〜22 tok/s）に戻すには、`xestrata --setup --host-cache off`（ソースからは `./setup.sh --setup --host-cache off`）で設定を書き直します。
 RAM がモデルを収めない PC（low-RAM モード）では、この設定は書かず、元の経路のままです。
 
+- KV キャッシュ（`--kv`）: 統合 GPU の AMD の GPU では、setup は 8K を超える文脈で 8 ビット（`int8`）を書きます。
+  元の XeStrata の既定の回転した 6 ビット（`i6r`）は、この fork の prompt の注意が読めず、prefill が少し遅くなるためです。
+  `i6r` にするときは `xestrata --setup --kv i6r` で設定を書き直します。
+- Looped の推論（`--loop`）: 統合 GPU の AMD の GPU では、setup は Qwen3.8-Flash-Next に Looped のアダプターを既定で足しません。
+  2 周ではトークンごとにループする層を 2 回通り、KV キャッシュも約半分増えます。890M ではこのアダプターを測っていません。
+  入れるときは `xestrata --setup --loop on` で設定を書き直します。
 - 日本語で使うなら、`xestrata --setup --draft-vocab ja` で、推測の層の語彙を日本語と英語のもの（`data/draft_vocab_ja.bin`）にします。
   答えは変わらず、少し速くなります。選んだ語彙は次の setup でも保たれます。
 - 起動中は PC が重くなります: モデルを起動すると、エキスパート約 34 GiB を RAM に読み込みます。初回はとくに時間がかかり、
@@ -349,7 +359,7 @@ RAM がモデルを収めない PC（low-RAM モード）では、この設定�
 ## 使い方
 
 - ブラウザ: `http://127.0.0.1:8095`（モデルが起動すると自動で開きます）。**Chat**（会話）、**Images**（画像）、
-  **Tools**（道具）、**Video**（動画）、**Translate**（翻訳）、**Monitor**（モデルと GPU・CPU・RAM の様子）、
+  **Tools**（拡大、修復、マスク、背景の除去、SVG への変換の道具）、**Video**（動画）、**Translate**（翻訳）、**Monitor**（モデルと GPU・CPU・RAM の様子）、
   **About**（設定とアドレス）の 7 つのタブがあります。
 - 端末で会話: `xestrata chat`（ソースから入れたときは `.venv/bin/python chat.py`）
 - アプリやコーディングエージェント: 「OpenAI 互換」の接続先として、ベース URL **`http://127.0.0.1:8095/v1`** を指定します。
@@ -359,7 +369,7 @@ RAM がモデルを収めない PC（low-RAM モード）では、この設定�
   `chat.py` の `/think low`、アプリの「reasoning effort」の設定で変えられます。Off がいちばん速く、難しい質問には High が向きます。
 - 画像: チャットの画面では **Picture** を押します。`chat.py` では `/image <パス>` と入力します。アプリでは添付します。
 - 画像を作る: Images のタブか、チャットで頼みます（[画像の生成](docs/IMAGE.ja.md)）。
-- 画像・動画・翻訳の API: `/v1/images/generations`、`/v1/videos`、`/v2/translate` のほか、LoRA の学習は
+- 画像・動画・翻訳の API: `/v1/images/generations`、`/v1/images/vectorize`、`/v1/videos`、`/v2/translate` のほか、LoRA の学習は
   `/v1/lora/jobs` から使えます（[IMAGE](docs/IMAGE.ja.md#api)、[TRANSLATE](docs/TRANSLATE.ja.md)、
   [LORA_TRAIN](docs/LORA_TRAIN.ja.md)）。
 - スキルと MCP: 同梱のスキルは `GET /v1/skills`、`GET /v1/skills/<name>` で外から読み、
@@ -403,6 +413,13 @@ RAM が足りていません。ほかのプログラムを閉じるか、`--expe
 たいていは RAM 不足です（Linux がエンジンを止めます）。同じメッセージをもう一度送れば、エンジンは自動で起動し直します。
 何度も起きるなら、ほかのプログラムを閉じるか、`--expert-cache` を小さくしてください。
 
+**エンジンが止まり、ログに `gpu-failsafe` と出て、起動し直さない**
+要求の途中で 60 秒進まないときや、GPU を 120 秒より長く待ったとき、エンジンは GPU が止まったという印
+（`~/.config/xestrata/gpu_hang_<PCI のアドレス>.txt`）を残して止まります。
+890M のような統合 GPU では、画面ごと固まるのを避けるため、PC を起動し直すまでエンジンは GPU を開かず、サーバーも起動し直しません。
+PC を起動し直すと印は消えます。起動し直さないときは、GPU が動いていることを確かめてから印のファイルを消すか、
+エンジンの環境に `XESTRATA_IGNORE_HANG=1` を置きます（エンジンの `--clear-hang` も印を消します）。
+
 **長い生成の途中で遅くなる**
 GPU が 95 度に達するとクロックが絞られます。ノート PC の吸気を塞がないでください。
 APU の電力の上限（PPT）を上げても、長い生成では熱で遅くなります（28 W のままを勧めます）。
@@ -430,7 +447,8 @@ XeStrata-890M は **RAM 全体を GPU のメモリとして使います**。
 - **長い文章は大きな塊で読みます**（一度に最大 32,768 トークン）。prefill の密な行列積は 890M の WMMA で、
   エキスパートの積は int8 の WMMA で計算します。
 
-文章の 2 つのエンジンも、画像の DiT や VAE も、行列積・注意・エキスパートの配分などの部品は共通です。
+文章の 2 つのエンジンも、画像の DiT や VAE も、行列積・注意（XeFlash）・Walsh-Hadamard 変換・エキスパートの配分などの部品は共通です。
+カーネルのレジスターの退避をドライバーに尋ねる `--spill-scan` と、GPU が止まったあとの起動を守る仕組み（`--clear-hang`）も共通です。
 各部分の詳しい説明は [docs/DETAILS.ja.md](docs/DETAILS.ja.md#しくみ) にあります（元の XeStrata の説明です）。
 
 ## 開発する人へ
@@ -470,9 +488,11 @@ GPL 第 7 条の追加の許可、取り込む変更の条件、報告の仕方�
      Qwen の [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF)、Z.ai の [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)（どちらも GGUF は Unsloth）。
    - Thinking Machines の [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)（`.strata` のファイルは upstream の [Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)）。
    - Qwen の [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF)（GGUF は Unsloth）と、HauhauCS による拒否を外した版の [Qwen3.5-9B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive)。
-   - 元の XeStrata から来たほかのモデル: hiruhiru2005、SC117、SenseNova、Preferred Networks（PLaMo 3 Translate）、CircleStone Labs ほか。
+   - 元の XeStrata から来たほかのモデル: Qwen の Qwen3.8-27B、hiruhiru2005、SC117、yasakani-dev、shibadogcap（Usuzumi）、Edge0、
+     Baidu（ERNIE-5.5 と Unlimited-SVG）、SaluteDevices（GigaChat 4 37B-A4B）、alesha-pro の Looped-Qwen3.8-Flash-Next、
+     sliderforthewin の Looped-Qwen3.8-27B、higa2515 と tamanekokoro の QSA の indexer、SenseNova、Preferred Networks（PLaMo 3 Translate）、CircleStone Labs ほか。
      個別の名前とライセンスは [モデルの一覧](docs/MODELS.ja.md) と [DETAILS のクレジット](docs/DETAILS.ja.md#クレジットとライセンス) にあります。
-   - 画像の生成: Qwen の Qwen-Image-2.1、Microsoft の Mage-Flow、RicemanT の MageTrail と Black Forest Labs の Flux2 VAE、Tencent の HunyuanImage 3.0、OpenMOSS の MOSS-Image、文の読み手の Qwen3-VL と Qwen3.5-9B（[IMAGE](docs/IMAGE.ja.md#ライセンス)）。
+   - 画像の生成: Qwen の Qwen-Image-2.1、Microsoft の Mage-Flow、RicemanT の MageTrail と Black Forest Labs の Flux2 VAE、Tencent の HunyuanImage 3.0、OpenMOSS の MOSS-Image、PrunaAI の P-H3-Image、NVIDIA の Nemotron-Labs-Image-30B-A3B、文の読み手の Qwen3-VL と Qwen3.5-9B（[IMAGE](docs/IMAGE.ja.md#ライセンス)）。
 
   モデルのファイルには、それぞれのライセンスが適用されます。
 - 使っている部品:
@@ -489,7 +509,7 @@ GPL 第 7 条の追加の許可、取り込む変更の条件、報告の仕方�
      [cuDNN Frontend](https://github.com/NVIDIA/cudnn-frontend)（Apache-2.0、一部 MIT、NVIDIA の GPU）。参照画像の読み込みに [stb_image](https://github.com/nothings/stb)（MIT か Unlicense）。
    - AMD の GPU の int8 の積と注意: Comfy Org の [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen)（Apache-2.0）。
    - 翻訳の言語の判定: [py3langid](https://github.com/adbar/py3langid)（BSD-3-Clause）。チャットの図: [mermaid](https://mermaid.js.org/)（MIT）。
-   - YASAKANI、Sync-Strata、vLLM-Omni など、元の XeStrata が取り込んだもの（[NOTICE](NOTICE)）。
+   - YASAKANI、Sync-Strata、Edge0、radiance、vllm-hf-int4-g16-xpu、SageAttention、ai-toolkit、vLLM-Omni、jasontitus の loopedqwen（ループのモデルのもとの考え）など、元の XeStrata が取り込んだもの（[NOTICE](NOTICE)）。
    - [quantscope](https://github.com/1872183316/quantscope)（MIT か Apache-2.0）: `setup.py --inspect` が GGUF の中身を確かめるのに使います。
    - 画面のフォント [Outfit](https://github.com/Outfitio/Outfit-Fonts)（SIL Open Font License 1.1）。
    - チャットの数式を描く [KaTeX](https://katex.org/)（MIT）。
@@ -530,8 +550,7 @@ XeStrata は自由ソフトウェアです。MistVVK と XeStrata の貢献者�
      py3langid（`third_party/main/py3langid/`、BSD-3-Clause）、mermaid の `mermaid.min.js`（`third_party/main/mermaid/`、MIT。束ねたパッケージのライセンスは `BUNDLED.md`）。
    - 画面のフォント Outfit（`third_party/main/outfit/`）: SIL Open Font License 1.1。
    - チャットの数式を描く KaTeX（`third_party/main/katex/`）: MIT。
-   - `third_party/nonfree/`: 自由ソフトウェアでないもの。元のモデルのチャットテンプレートと、実験的な速度向上用の射影のベクトルで、
-     どちらも Qwen Community License 1.0 です。
+   - `third_party/nonfree/`: 自由ソフトウェアでないもの。元のモデルのチャットテンプレートで、Qwen Community License 1.0 です。
 - **`third_party/nonfree/` がなくても**、XeStrata はビルドでき、動きます。パッケージには入れていません。
 - **パッケージに入れているほかのもの**: intel/llvm の SYCL の実行時（Apache-2.0 WITH LLVM-exception）、llama.cpp の gguf-py（MIT）、
   oneMath（Apache-2.0）、oneDNN（Apache-2.0）、AOTriton のライブラリとカーネル（MIT。中のカーネルは aiter（MIT）、FlyDSL（Apache-2.0）、Triton（MIT）の一部を含むことがあります）、

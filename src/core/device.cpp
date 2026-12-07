@@ -5,6 +5,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/kfd_quiet.hpp"
+#include "strata/core/watchdog.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU core_device
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/memory.hpp"
@@ -141,12 +142,14 @@ bool visible_vram(const std::string& pci, uint64_t& total, uint64_t& used) {
 // No GPU on Level Zero, CUDA or HIP at all: the GPU's driver is missing, or the SYCL runtime did not load its adapter
 // for the backend.  A user who started the engine without the libraries setup gave it (the config's lib_dirs) read
 // only "no usable GPU" and looked for the fault in the card; say what the runtime lists and which libsycl it is.
-std::string no_gpu_listed() {
-    std::string seen;
-    for (const auto& p : sycl::platform::get_platforms())
-        seen += (seen.empty() ? "" : ", ") + p.get_info<sycl::info::platform::name>();
+std::string runtime_library_path() {
     std::string lib = "?";
-#ifndef _WIN32
+#if defined(_WIN32)
+    char buf[MAX_PATH] = {};
+    HMODULE mod = GetModuleHandleA("sycl9.dll");
+    if (mod == nullptr) mod = GetModuleHandleA("sycl8.dll");
+    if (mod != nullptr && GetModuleFileNameA(mod, buf, MAX_PATH) > 0) lib = buf;
+#else
     // the loaded object by its name: dladdr on one of its functions names the engine itself, which is not PIE (the
     // address is the engine's PLT entry)
     dl_iterate_phdr([](dl_phdr_info* info, size_t, void* out) {
@@ -155,10 +158,27 @@ std::string no_gpu_listed() {
         return 1;
     }, &lib);
 #endif
-    return "the SYCL runtime lists no GPU on Level Zero, CUDA or HIP (platforms: " + (seen.empty() ? "none" : seen) +
-           "; libsycl: " + lib + "): the GPU driver is missing, or the runtime did not load its adapter for the GPU. "
+    return lib;
+}
+
+std::string no_gpu_listed() {
+    std::string seen;
+    std::string enum_err;
+    try {
+        for (const auto& p : sycl::platform::get_platforms())
+            seen += (seen.empty() ? "" : ", ") + p.get_info<sycl::info::platform::name>();
+    } catch (const std::exception& e) {
+        enum_err = e.what();
+    }
+    const std::string lib = runtime_library_path();
+    std::string msg = "the SYCL runtime lists no GPU on Level Zero, CUDA or HIP (platforms: " +
+                      (seen.empty() ? "none" : seen) + "; libsycl: " + lib + ")";
+    if (!enum_err.empty()) msg += "; platform enumeration failed: " + enum_err;
+    msg += ": the GPU driver is missing, or the runtime did not load or initialize its adapter for the GPU. "
            "Started by hand, the engine needs the lib_dirs of its config in LD_LIBRARY_PATH (the server sets it); "
-           "SYCL_UR_TRACE=1 shows which adapters load";
+           "set SYCL_UR_TRACE=1 (and UR_LOG_CUDA=level:debug or ONEAPI_DEVICE_SELECTOR=<backend>:gpu) to see which "
+           "adapter failed";
+    return msg;
 }
 
 // The same device/OS limit used by gpu::mem_info, before the context holds any tracked allocations. A unified-memory
@@ -184,9 +204,17 @@ std::map<std::string, uint64_t> g_free_before_probe;
 // The GPUs the engine can drive, device 0 first: the GPU chosen below, then the others in the same order of
 // preference.  Read once.
 std::vector<sycl::device> find_devices() {
+    std::vector<sycl::device> gpu_devices;
+    try {
+        gpu_devices = sycl::device::get_devices(sycl::info::device_type::gpu);
+    } catch (const std::exception& e) {
+        throw DeviceError("GPU enumeration failed in the SYCL/UR runtime (libsycl: " + runtime_library_path() + "): " +
+                          e.what() + "; set SYCL_UR_TRACE=1 and UR_LOG_CUDA=level:debug (or isolate a backend with "
+                          "ONEAPI_DEVICE_SELECTOR=cuda:gpu / level_zero:gpu / hip:gpu) to diagnose the failing adapter");
+    }
     std::vector<sycl::device> candidates;
     std::string refused;
-    for (const auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
+    for (const auto& d : gpu_devices) {
         if (!engine_backend(d)) continue;
         try {
             const std::string pci = pci_of(d);
@@ -349,7 +377,7 @@ CompilerWorkaround intel_compiler_workaround() {
 // SVMFIX/evidence/fedora-kernels), so Fedora 44 and 45 (7.2.15 and 7.3.3/7.3.4 at 2026-11-19) do not carry the error;
 // whether Fedora's own patches add anything is not checked (unverified: its kernels track upstream stable, and the
 // one-sided backport is Ubuntu's own).  The engine works around nothing: it tells the user to leave the kernel
-// (Fedora 44 or 45, or 7.0.0-38 or earlier, or the build with the fix).  The notice's conditions, in one place as
+// (Ubuntu 26.04's HWE kernel linux-hwe-7.3, Fedora 44 or 45, or 7.0.0-38 or earlier).  The notice's conditions, in one place as
 // the IGC workaround's are: Linux, the kernel's release carries the error (svm_broken_kernel), and an xe GPU of
 // graphics IP 20 or later is present (the IGC workaround's xe2 query).
 std::string g_svm_workaround_release;   // set by engine_devices when the notice applies to a listed GPU
@@ -494,6 +522,7 @@ HostCounters g_start_counters;
 const std::vector<sycl::device>& engine_devices() {
     static const std::vector<sycl::device> devices = [] {
         sycl_code_cache();
+        cuda_code_cache();
         hip_staged_copies();
         hip_runtime_defaults();
         hip_hw_queues();
@@ -516,9 +545,9 @@ const std::vector<sycl::device>& engine_devices() {
             g_svm_workaround_release = svm;
             std::fprintf(stderr, "Xe runtime: the xe driver's SVM is broken on Linux %s (Ubuntu's 7.0.0 from ABI 40 on): "
                                  "a page the SVM moves can oops the kernel or leak memory silently on xe GPUs such as this one. "
-                                 "XeStrata works around nothing here; use Fedora 44 or 45, or a kernel without the error "
-                                 "(Ubuntu's 7.0.0-38 or earlier, or the build with the fix). A container (Podman, incus) runs on "
-                                 "the host's kernel, so it is no escape.\n", svm.c_str());
+                                 "XeStrata works around nothing here; switch to Ubuntu 26.04's HWE kernel (linux-hwe-7.3), use "
+                                 "Fedora 44 or 45, or stay on a kernel without the error (Ubuntu's 7.0.0-38 or earlier). "
+                                 "A container (Podman, incus) runs on the host's kernel, so it is no escape.\n", svm.c_str());
         }
         return found;
     }();
@@ -562,9 +591,157 @@ void report_host_at_fault() {
 
 [[noreturn]] void fatal(const char* message) {
     std::fprintf(stderr, "Xe runtime: %s; terminating without releasing in-flight allocations\n", message);
+    dump_launch_ring(stderr, 32);
     report_host_at_fault();
     std::fflush(stderr);
     std::_Exit(1);
+}
+
+bool is_device_lost_exception(const std::exception& e) {
+    if (const auto* se = dynamic_cast<const sycl::exception*>(&e)) {
+        if (sycl::detail::get_ur_error(*se) == UR_RESULT_ERROR_DEVICE_LOST) return true;
+    }
+    const char* w = e.what();
+    return w != nullptr && (std::strstr(w, "DEVICE_LOST") != nullptr || std::strstr(w, "device lost") != nullptr);
+}
+
+// Check the boot-scoped per-PCI GPU hang marker before opening queues on `d`.
+// - Different boot: automatically clears stale marker.
+// - Integrated GPU or Windows: refuses to auto-probe (avoiding desktop freeze chains); exits with kExitGpuFatal (4).
+// - Linux discrete GPU: runs an isolated 1 MiB fill + 4 KiB overwrite + D2H verify probe (10 s op timeout, 30 s
+//   overall watchdog). Clears the marker and continues on pass, or exits with kExitGpuFatal (4) on failure.
+void check_gpu_hang_marker_and_probe(const sycl::device& d, const std::string& pci) {
+    if (ignore_hang_marker_env()) return;
+    GpuHangMarker marker;
+    bool corrupt = false;
+    const bool found = read_hang_marker(pci, marker, &corrupt);
+    if (corrupt) {
+        std::fprintf(stderr, "xestrata gpu-failsafe: warning: unreadable hang marker %s; ignoring\n",
+                     hang_marker_path(pci).c_str());
+        return;
+    }
+    if (!found) return;
+
+    const std::string boot_now = current_boot_id();
+    if (!boot_ids_match(marker.boot, boot_now)) {
+        (void) clear_hang_marker(pci);
+        std::fprintf(stderr, "xestrata gpu-failsafe: cleared stale hang marker from earlier boot for GPU %s\n",
+                     pci.c_str());
+        return;
+    }
+
+    const bool is_igpu = integrated_gpu(d) || marker.integrated;
+#if defined(_WIN32)
+    constexpr bool kCanAutoProbe = false;
+    const char* why_no_probe = is_igpu ? "integrated GPU (shared system display)" : "Windows WDDM";
+#else
+    const bool kCanAutoProbe = !is_igpu;
+    const char* why_no_probe = "integrated GPU (shared system display)";
+#endif
+    if (!kCanAutoProbe) {
+        std::fprintf(stderr,
+                     "xestrata gpu-failsafe: GPU %s (%s) has an active hang marker from this boot "
+                     "(time=%s kind=%s kernel=%s layer=%d rows=%d); auto-probe disabled on %s to prevent "
+                     "system freeze. Reboot first, or pass --clear-hang / XESTRATA_IGNORE_HANG=1 to override.\n",
+                     pci.c_str(), marker.gpu.c_str(), marker.time_utc.c_str(), marker.kind.c_str(),
+                     marker.kernel.c_str(), marker.layer, marker.rows, why_no_probe);
+        std::fflush(stderr);
+        std::_Exit(kExitGpuFatal);
+    }
+
+    std::fprintf(stderr,
+                 "xestrata gpu-failsafe: GPU %s has a same-boot hang marker (time=%s kind=%s kernel=%s); "
+                 "running Linux discrete GPU Probe-and-Clear (1 MiB fill+verify, 10 s op / 30 s guard)...\n",
+                 pci.c_str(), marker.time_utc.c_str(), marker.kind.c_str(), marker.kernel.c_str());
+    std::fflush(stderr);
+
+    std::mutex guard_mu;
+    std::condition_variable guard_cv;
+    bool guard_done = false;
+    std::thread guard_thread([&guard_mu, &guard_cv, &guard_done, pci] {
+        std::unique_lock<std::mutex> lock(guard_mu);
+        if (!guard_cv.wait_for(lock, std::chrono::seconds(30), [&guard_done] { return guard_done; })) {
+            std::fprintf(stderr,
+                         "xestrata gpu-failsafe: GPU %s Probe-and-Clear timed out after 30 s (driver still wedged); "
+                         "reboot required (exit %d)\n",
+                         pci.c_str(), kExitGpuFatal);
+            std::fflush(stderr);
+            std::_Exit(kExitGpuFatal);
+        }
+    });
+
+    bool probe_ok = false;
+    std::string probe_err;
+    try {
+        constexpr size_t kProbeBytes = 1ull << 20;
+        constexpr size_t kProbeWords = kProbeBytes / sizeof(uint32_t);
+        constexpr size_t kPatchWords = 4096 / sizeof(uint32_t);
+        constexpr uint32_t kPatternA = 0xA5A55A5Au;
+        constexpr uint32_t kPatternB = 0x5A5AA5A5u;
+
+        sycl::context probe_ctx(d);
+        sycl::queue probe_q(probe_ctx, d, sycl::property::queue::in_order{});
+        auto* dev_buf = static_cast<uint32_t*>(sycl::malloc_device(kProbeBytes, d, probe_ctx));
+        if (dev_buf == nullptr) {
+            probe_err = "malloc_device(1 MiB) returned null";
+        } else {
+            probe_q.fill<uint32_t>(dev_buf, kPatternA, kProbeWords);
+            probe_q.fill<uint32_t>(dev_buf, kPatternB, kPatchWords);
+            std::vector<uint32_t> host_buf(kProbeWords, 0u);
+            sycl::event ev = probe_q.memcpy(host_buf.data(), dev_buf, kProbeBytes);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            bool completed = false;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (ev.get_info<sycl::info::event::command_execution_status>() ==
+                    sycl::info::event_command_status::complete) {
+                    completed = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (!completed) {
+                probe_err = "1 MiB fill+copy did not complete within 10 s";
+            } else {
+                ev.wait_and_throw();
+                size_t bad = 0;
+                for (size_t i = 0; i < kProbeWords; ++i) {
+                    const uint32_t want = i < kPatchWords ? kPatternB : kPatternA;
+                    if (host_buf[i] != want) {
+                        probe_err = "word mismatch at index " + std::to_string(i);
+                        ++bad;
+                        break;
+                    }
+                }
+                sycl::free(dev_buf, probe_ctx);
+                if (bad == 0) probe_ok = true;
+            }
+        }
+    } catch (const std::exception& e) {
+        probe_err = e.what();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(guard_mu);
+        guard_done = true;
+    }
+    guard_cv.notify_all();
+    guard_thread.join();
+
+    if (probe_ok) {
+        (void) clear_hang_marker(pci);
+        std::fprintf(stderr,
+                     "xestrata gpu-failsafe: GPU %s Probe-and-Clear PASSED; cleared hang marker and continuing\n",
+                     pci.c_str());
+        std::fflush(stderr);
+        return;
+    }
+
+    std::fprintf(stderr,
+                 "xestrata gpu-failsafe: GPU %s Probe-and-Clear FAILED (%s); keeping hang marker — "
+                 "reboot or pass --clear-hang (exit %d)\n",
+                 pci.c_str(), probe_err.empty() ? "unknown error" : probe_err.c_str(), kExitGpuFatal);
+    std::fflush(stderr);
+    std::_Exit(kExitGpuFatal);
 }
 
 // The xe driver resets a job after its job_timeout_ms (5 s here, at most 10 s), which completes the event with an
@@ -596,6 +773,17 @@ bool svm_broken_kernel(const char* release) {
 std::string svm_workaround() {
     (void) engine_devices();
     return g_svm_workaround_release;
+}
+
+// NVIDIA's PTX JIT cache defaults to 256 MiB, which thrashes when a newer CUDA architecture (such as sm_120 running
+// sm_90 PTX) compiles the engine's device libraries.  Raise the limit to 4 GiB unless the user set it.
+void cuda_code_cache() {
+    if (std::getenv("CUDA_CACHE_MAXSIZE") != nullptr) return;
+#if defined(_WIN32)
+    _putenv_s("CUDA_CACHE_MAXSIZE", "4294967296");
+#else
+    setenv("CUDA_CACHE_MAXSIZE", "4294967296", 0);
+#endif
 }
 
 int current_device() { return t_current; }
@@ -640,7 +828,11 @@ Runtime& Runtime::at(int ordinal) {
     auto& all = runtimes();
     if (all.size() < (size_t) count()) all.resize((size_t) count());
     auto& r = all[(size_t) ordinal];
-    if (!r) r.reset(new Runtime(ordinal, engine_devices()[(size_t) ordinal]));
+    if (!r) {
+        const sycl::device& dev = engine_devices()[(size_t) ordinal];
+        check_gpu_hang_marker_and_probe(dev, pci_of(dev));
+        r.reset(new Runtime(ordinal, dev));
+    }
     return *r;
 }
 
@@ -691,6 +883,7 @@ Runtime::Runtime(int ordinal, const sycl::device& device) : ordinal_(ordinal), p
     free_before_context_(measure_before_context(device_)), context_(device_),
     compute_(context_, device_, handler(), sycl::property::queue::in_order{}),
     transfer_(context_, device_, handler(), sycl::property::queue::in_order{}), watchdog_([this] { watch(); }) {
+    watchdog_register_device(ordinal_, device_.get_info<sycl::info::device::name>(), pci_, integrated_gpu(device_));
     uint64_t visible = 0, used = 0, vram = 0;
 #if !defined(_WIN32)
     if (visible_vram(pci_, visible, used) &&
@@ -913,7 +1106,10 @@ Runtime::~Runtime() {
     preload_stop_.store(true, std::memory_order_relaxed);
     if (preload_.joinable()) preload_.join();
     try { finish(); }
-    catch (const std::exception& e) { fatal(e.what()); }
+    catch (const std::exception& e) {
+        if (is_device_lost_exception(e)) gpu_fatal(kExitGpuFatal, "device_lost", e.what(), ordinal_);
+        fatal(e.what());
+    }
     {
         std::lock_guard<std::mutex> lock(watch_mutex_);
         stop_ = true;
@@ -923,6 +1119,8 @@ Runtime::~Runtime() {
 }
 
 Runtime::CopyWatch::CopyWatch(Runtime& runtime, const char* what, uint64_t bytes, int layer) : runtime_(runtime) {
+    record_gpu_launch(what, layer, static_cast<int32_t>(std::min<uint64_t>(bytes, static_cast<uint64_t>(INT32_MAX))),
+                      0, 0, 0, 0, 0, 0, runtime.ordinal());
     std::lock_guard<std::mutex> lock(runtime_.watch_mutex_);
     entry_ = &*runtime_.waiters_.insert(runtime_.waiters_.end(),
         Waiter{std::chrono::steady_clock::now(), what, bytes, {}, true, layer});
@@ -963,7 +1161,15 @@ void Runtime::watch() {
                 const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
                 std::fprintf(stderr, "Xe runtime: waiting for %s for %lld s (%zu waits in progress)\n", w.what,
                              (long long) seconds, waiters_.size());
-                fatal("GPU wait exceeded the hang limit (XESTRATA_GPU_WAIT_LIMIT_S)");
+                // XeStrata-890M: on an integrated GPU on the HIP backend (kfd_igpu_class) the wait ends as before the
+                // fail-safe (upstream e78a0f166), with no hang marker and an exit the server restarts: HIP's driver
+                // ends no job after a few seconds (#59), so a long wait is no proof of a hang there, as the watchdog's
+                // stall is not (watchdog.cpp)
+                if (kfd_igpu_class()) fatal("GPU wait exceeded the hang limit (XESTRATA_GPU_WAIT_LIMIT_S)");
+                report_host_at_fault();
+                gpu_fatal(integrated_gpu(device_) ? kExitGpuFatal : kExitGpuRecoverable,
+                          "gpu_wait_timeout", "GPU wait exceeded the hang limit (XESTRATA_GPU_WAIT_LIMIT_S)",
+                          ordinal_, static_cast<int64_t>(seconds));
             }
         }
     }
@@ -988,8 +1194,8 @@ sycl::event Runtime::compute_after(const std::vector<sycl::event>& dependencies)
 }
 
 void Runtime::wait(sycl::event event, const char* what) {
-    // Blocking in the driver rather than polling keeps the wake-up latency off decode's per-token waits.  A timeout
-    // cannot safely throw and free USM that an unfinished command owns, so a stuck wait ends the process instead.
+    // A timeout cannot safely throw and free USM that an unfinished command owns, so a stuck wait
+    // ends the process instead.
     std::list<Waiter>::iterator self;
     {
         std::lock_guard<std::mutex> lock(watch_mutex_);
@@ -1015,6 +1221,15 @@ void Runtime::wait(sycl::event event, const char* what) {
             std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
     event.wait_and_throw();
     check_async();
+}
+
+void Runtime::wait_short(sycl::queue& queue, const sycl::event& barrier, const char* what) {
+    if (try_coherent_wait(queue)) {
+        queue.throw_asynchronous();
+        check_async();
+    } else {
+        wait(barrier, what);
+    }
 }
 
 void Runtime::finish(sycl::queue& queue) {
@@ -1206,7 +1421,10 @@ void Runtime::free(void* pointer) noexcept {
     try {
         finish();
         sycl::free(pointer, context_);
-    } catch (const std::exception& e) { fatal(e.what()); }
+    } catch (const std::exception& e) {
+        if (is_device_lost_exception(e)) gpu_fatal(kExitGpuFatal, "device_lost", e.what(), ordinal_);
+        fatal(e.what());
+    }
 }
 
 uint64_t env_mib(const char* name, uint64_t fallback_mib) {

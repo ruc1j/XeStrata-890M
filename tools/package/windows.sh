@@ -14,7 +14,7 @@ src=/src
 variant=$XESTRATA_VARIANT
 cuda_ver=${variant#cuda}
 # as the cuda12.4 deb (tools/package/container.sh): from Pascal on
-archs="sm_60;sm_61;sm_70;sm_75;sm_80;sm_86;sm_89;sm_90"
+archs="sm_60;sm_61;sm_70;sm_75;sm_80;sm_90"
 # as the Ubuntu debs (the RDNA2 and later GPUs their rocBLAS has code for)
 hip_archs="gfx1030;gfx1031;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201"
 xwin_ver=0.10.0
@@ -175,7 +175,7 @@ sed -i 's|^#if defined(_MSC_VER) && defined(_M_AMD64)$|#if 0  /* xestrata: the c
 grep -q 'xestrata: the contrib clang has no _umul128' "$cu128" || {
   echo "cutlass uint128.h: the MSVC guard is not where this script expects it" >&2; exit 1; }
 
-targets="strata strata-device strata-image strata-vision onemath_backend_libs"   # CMake's targets keep upstream's names
+targets="strata strata-device strata-image strata-vision strata-image-qi-train strata-image-mf-train strata-image-mf-pre strata-image-moss-train strata-image-anima-train strata-image-p-h3-image-train onemath_backend_libs"   # CMake's targets keep upstream's names
 # shellcheck disable=SC2086
 cmake --build /build/engine --target $targets -j "$jobs"
 lap engine
@@ -213,7 +213,8 @@ version=$(sed -n 's/^set(STRATA_UPSTREAM_VERSION "\(.*\)")$/\1/p' "$src/CMakeLis
   's/^set(XESTRATA_REVISION \([0-9]*\))$/\1/p' "$src/CMakeLists.txt")
 python3 "$src/tools/package/windows_bundle.py" --src "$src" --engine /build/engine --sycl "$sycl" \
   --launcher /build/launcher --nuget /cache/nuget --python-zip "/build/python-$python_ver-embed-amd64.zip" \
-  --wheels /build/wheels --llama "$llama" --jxl "/build/jxl-$jxl_ver/x64-windows-static" --rocm /build/rocmwin --version "$version" --cuda-archs "$archs" \
+  --wheels /build/wheels --llama "$llama" --jxl "/build/jxl-$jxl_ver/x64-windows-static" --rocm /build/rocmwin \
+  --version "$version" --commit "${XESTRATA_COMMIT:-}" --cuda-archs "$archs" \
   --hip-archs "$hip_archs" --mkl-version "$mkl_ver" --out /build/out
 cp /build/out/*.7z /out/
 lap package

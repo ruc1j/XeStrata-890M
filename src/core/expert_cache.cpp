@@ -4,6 +4,8 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/expert_source.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/platform/env.hpp"
@@ -128,7 +130,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 }
 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
+                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err, const std::vector<double>* heat) {
     if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
         err = "write_expert_profile: the model's layout does not fit the format";
         return false;
@@ -158,6 +160,13 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     bool ok = std::fwrite("STRP", 1, 4, f) == 4 && std::fwrite(hdr, 4, 5, f) == 5 &&
               (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
               std::fwrite(table.data(), 4, table.size(), f) == table.size();
+    if (ok && heat != nullptr && heat->size() == table.size()) {
+        std::vector<uint32_t> counts(heat->size());
+        for (size_t i = 0; i < counts.size(); ++i)
+            counts[i] = (uint32_t) std::clamp((*heat)[i], 0.0, (double) UINT32_MAX);
+        ok = std::fwrite("FREQ", 1, 4, f) == 4 &&
+             std::fwrite(counts.data(), sizeof(uint32_t), counts.size(), f) == counts.size();
+    }
     ok = (std::fclose(f) == 0) && ok;
     std::error_code ec;
     if (ok) std::filesystem::rename(tmp, path, ec);   // replaces an existing file (MoveFileEx / rename(2))
@@ -167,6 +176,57 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         return false;
     }
     return true;
+}
+
+bool lend_prompt_refill_enabled() {
+    static const bool enabled = [] {
+        const char* v = strata::env_get("LEND_PROMPT_REFILL");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+static bool expert_ram_backed(const ExpertSource& source, int64_t layer, int64_t expert) {
+    if (const auto* file = dynamic_cast<const FileExpertSource*>(&source))
+        return file->resident_blob(layer, expert) != nullptr;
+    return !source.transient(layer, expert);
+}
+
+void plan_lend_refill(std::vector<LendSlot>& lent, const std::vector<int64_t>& routed,
+                      const std::vector<int64_t>& seen, const std::vector<int32_t>& resident, int64_t experts,
+                      const ExpertCache& cache, const ExpertSource& source) {
+    if (!lend_prompt_refill_enabled() || lent.empty() || routed.size() != resident.size()) return;
+    auto count = [&](size_t i) { return routed[i] - (seen.size() == routed.size() ? seen[i] : 0); };
+    const auto& layout = kernels::cpu::expert_layout();
+    std::vector<uint8_t> occupied(resident.size(), 0);
+    for (const auto& item : lent) occupied[(size_t) item.first] = 1;
+    // Coldest displaced experts first. Keep their slots as-is on ties or without new routing observations.
+    std::vector<size_t> order(lent.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return count((size_t) lent[a].first) < count((size_t) lent[b].first);
+    });
+    std::vector<std::vector<int32_t>> candidates(resident.size() / (size_t) experts);
+    for (size_t i = 0; i < resident.size(); ++i) {
+        if (resident[i] >= 0 || occupied[i] || count(i) <= 0) continue;
+        candidates[i / (size_t) experts].push_back((int32_t) i);
+    }
+    for (auto& row : candidates)
+        std::stable_sort(row.begin(), row.end(), [&](int32_t a, int32_t b) { return count(a) > count(b); });
+    for (size_t j : order) {
+        auto& [i, slot] = lent[j];
+        const int64_t l = i / experts;
+        if (!expert_ram_backed(source, l, i % experts)) continue;
+        for (int32_t in : candidates[(size_t) l]) {
+            if (count(in) <= count(i)) break;
+            // Do not turn either a refill or the displaced expert into an SSD read.
+            if (occupied[(size_t) in] || layout.blob_bytes(l, in % experts) > cache.slot_capacity(slot) ||
+                !expert_ram_backed(source, l, in % experts)) continue;
+            occupied[(size_t) in] = 1;
+            i = in;
+            break;
+        }
+    }
 }
 
 ExpertCache::~ExpertCache() { close(); }
@@ -506,7 +566,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     } else if (g_cache_vmm && vmm_available()) {
         // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
-        if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
+        if (!r->reserve(want, /*expert_home=*/true) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
             char buf[256];
             std::snprintf(buf, sizeof buf, "ExpertCache: mapping %.2f GiB of VRAM failed: out of memory",
                           (double) want / 1073741824.0);
@@ -777,6 +837,13 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     return (int32_t) next_free_++;
 }
 
+void ExpertCache::replace_resident(int32_t out, int32_t in, int32_t slot) {
+    if (out != in && residency_[(size_t) out] == slot && residency_[(size_t) in] == kNotResident) {
+        residency_[(size_t) out] = kNotResident;
+        residency_[(size_t) in] = slot;
+    }
+}
+
 uint8_t* ExpertCache::device_slot(int32_t slot) {
     if (slot < 0 || slot >= slots_) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
@@ -881,6 +948,29 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         return false;
     }
     ++fills_;
+    return true;
+}
+
+bool ExpertCache::fill_slots_queued_batch(const std::vector<BatchFill>& items, std::string& err) {
+    if (items.empty()) return true;
+    std::vector<strata::gpu::CopyOp> ops;
+    ops.reserve(items.size());
+    for (const BatchFill& it : items) {
+        size_t n = 0;
+        if (!slot_copy_size(it.slot, it.bytes, n, err)) return false;
+        uint8_t* dst = device_slot(it.slot);
+        if (dst == nullptr || it.host_blob == nullptr) {
+            err = dst == nullptr ? "ExpertCache::fill_slots_queued_batch: slot outside the arena"
+                                 : "ExpertCache::fill_slots_queued_batch: the host blob is null";
+            return false;
+        }
+        ops.push_back(strata::gpu::CopyOp{dst, it.host_blob, n});
+    }
+    if (!strata::gpu::copy_batch_async(ops.data(), ops.size(), nullptr, "ExpertCache batch fill")) {
+        err = std::string("ExpertCache::fill_slots_queued_batch: ") + strata::gpu::last_error();
+        return false;
+    }
+    fills_ += static_cast<int64_t>(ops.size());
     return true;
 }
 

@@ -4,7 +4,7 @@
 // window's tail, each against the launches it replaces, memcmp.
 //
 //  - the RMS norm that writes its q8_1 image (plain, at the embedding's width and at the hidden input's hc * n_embd,
-//    and grouped) against the norm and native_quantize_q8_1 of its output: the output and the image;
+//    and grouped) against the norm and quantize_q8_1 (Decode) of its output: the output and the image;
 //  - the final mixer's read with the residual write folded in (apply, no injection weight) against gr_write_multi and
 //    the read without it: R and mixed, with the BF16 projections and with the Q8_0 ones, T = 1..8.
 // Real geometry (n_embd 2560, hc 4, rank 320).  GPU, synthetic, no model.
@@ -94,7 +94,7 @@ void norm_case(int n_cols, int n_rows, int groups, int n_in, std::mt19937& rng, 
         k::native_qsa_rms_norm_weighted_q8_1(d_x, d_g, d_a, q_a, n_cols, n_rows, eps, s);
         k::native_qsa_rms_norm_weighted(d_x, d_g, d_b, n_cols, n_rows, eps, s);
     }
-    k::native_quantize_q8_1(d_b, q_b, n_in, (int) (x.size() / (size_t) n_in), s);
+    k::quantize_q8_1(d_b, q_b, n_in, (int64_t) (x.size() / (size_t) n_in), k::Q81Rule::Decode, s);
     strata::gpu::stream_sync(s);
     verdict(same(down(d_a, x.size()), down(d_b, x.size())), groups ? "the grouped norm's output" : "the norm's output",
             n_cols, n_rows);

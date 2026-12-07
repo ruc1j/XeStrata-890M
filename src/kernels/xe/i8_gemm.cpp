@@ -11,11 +11,13 @@
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/platform/downgrade.hpp"
+#include "strata/platform/env.hpp"
 #include "device_target.hpp"
 
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #if STRATA_CUTLASS
@@ -35,11 +37,15 @@
 #include "strata/kernels/onednn.hpp"
 #include <dnnl.hpp>
 #include <dnnl_sycl.hpp>
+#include <algorithm>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <vector>
 #endif
 #if STRATA_HIP_KITCHEN
 #include "hip_kitchen.hpp"
@@ -272,6 +278,7 @@ const int8_t* kitchen_tiles(sycl::queue& q, const int8_t* X, int64_t T, int64_t 
         std::lock_guard<std::mutex> lock(mu);
         Buf& b = bufs[q.get_device()];
         if (b.bytes < need) {
+            if (q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) return nullptr;
             q.wait();   // the products that read the old buffer
             if (b.p != nullptr) {
                 core::graph_epoch_bump();
@@ -306,6 +313,17 @@ struct Dnnl {
     bool failed = false;
     std::map<std::tuple<int64_t, int64_t, int64_t, int64_t, bool>, dnnl::matmul> prims;
     std::map<std::tuple<int64_t, int64_t, int64_t, int64_t>, dnnl::matmul> prims_s32;   // int32 out, no scales
+    struct DenseEntry {
+        dnnl::matmul prim;
+        dnnl::memory a_mem;
+        dnnl::memory w_mem;
+        dnnl::memory y_mem;
+        std::unordered_map<int, dnnl::memory> args;
+    };
+    // the dense FP16 / BF16 products (onednn_dense, onednn_dense_ex): none where oneDNN refused the shape
+    using DenseKey = std::tuple<bool, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                int64_t, int64_t, int64_t, uint32_t>;
+    std::map<DenseKey, std::optional<DenseEntry>> dense;
 };
 
 // oneDNN's stream on a queue: the queue's own belonging (Runtime::queue_item), gone when its stream is destroyed -
@@ -317,6 +335,23 @@ struct DnnlStream {
 
 std::mutex g_dnnl_mu;
 std::unordered_map<sycl::device, Dnnl> g_dnnl;
+
+// Declared after g_dnnl so reverse destruction joins background warm-up threads before g_dnnl engines tear down.
+struct DnnlWarm {
+    std::mutex mu;
+    std::vector<std::thread> threads;
+    ~DnnlWarm() { join(); }
+    void join() {
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            to_join.swap(threads);
+        }
+        for (std::thread& t : to_join) {
+            if (t.joinable()) t.join();
+        }
+    }
+} g_dnnl_warm;
 
 // Whether oneDNN's GPU engine takes q's device (made once a device).
 bool onednn_ok(sycl::queue& q) {
@@ -404,6 +439,96 @@ bool onednn_gemm_s32(sycl::queue& q, const int8_t* X, const int8_t* W, int32_t* 
         return false;
     }
 }
+
+// The dense FP16 or BF16 product with FP32 sums out (prefill::Gemm's, where own_first / batch_ex_pick takes oneDNN's):
+// single (batch == 1) or 3D batched, with optional transposes (x_t, w_nk) and `beta` scaling of Y (oneDNN's sum
+// post-op).  A shape oneDNN takes only with its reference kernels (slow, and compiled a shape at a time) is refused,
+// as a failure: none of its errors leave here.
+bool onednn_dense_gemm_ex(sycl::queue& q, bool bf16, bool x_t, bool w_nk, const uint16_t* X, const uint16_t* W,
+                          float* Y, int64_t T, int64_t N, int64_t K, int64_t batch, int64_t sx, int64_t sw, int64_t sy,
+                          int64_t ldx, int64_t ldw, int64_t ldy, float beta) {
+    using namespace dnnl;
+    if (!onednn_ok(q)) return false;
+    uint32_t beta_bits = 0;
+    if (beta != 0.0f) std::memcpy(&beta_bits, &beta, sizeof(beta_bits));
+    const Dnnl::DenseKey key =
+        std::make_tuple(bf16, x_t, w_nk, T, N, K, batch, batch == 1 ? 0 : sx, batch == 1 ? 0 : sw,
+                        batch == 1 ? 0 : sy, ldx, ldw, ldy, beta_bits);
+    const sycl::device dev = q.get_device();
+    std::optional<engine> eng_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_dnnl_mu);
+        Dnnl& d = g_dnnl[dev];
+        auto it = d.dense.find(key);
+        if (it != d.dense.end()) {
+            if (!it->second) return false;
+            try {
+                DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
+                if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+                Dnnl::DenseEntry& e = *it->second;
+                e.a_mem.set_data_handle(const_cast<uint16_t*>(X));
+                e.w_mem.set_data_handle(const_cast<uint16_t*>(W));
+                e.y_mem.set_data_handle(Y);
+                e.prim.execute(*ds.s, e.args);
+                return true;
+            } catch (const std::exception&) {
+                it->second.reset();
+                return false;
+            }
+        }
+        eng_copy = d.eng;
+    }
+    if (!eng_copy) return false;
+    // Build primitive_desc + matmul outside g_dnnl_mu so background warm-up threads never block callers.
+    const auto dt = bf16 ? memory::data_type::bf16 : memory::data_type::f16;
+    const memory::desc a_md =
+        batch == 1 ? memory::desc({T, K}, dt, x_t ? memory::dims{1, ldx} : memory::dims{ldx, 1})
+                   : memory::desc({batch, T, K}, dt, x_t ? memory::dims{sx, 1, ldx} : memory::dims{sx, ldx, 1});
+    const memory::desc w_md =
+        batch == 1 ? memory::desc({K, N}, dt, w_nk ? memory::dims{1, ldw} : memory::dims{ldw, 1})
+                   : memory::desc({batch, K, N}, dt, w_nk ? memory::dims{sw, 1, ldw} : memory::dims{sw, ldw, 1});
+    const memory::desc y_md = batch == 1 ? memory::desc({T, N}, memory::data_type::f32, memory::dims{ldy, 1})
+                                         : memory::desc({batch, T, N}, memory::data_type::f32, memory::dims{sy, ldy, 1});
+    std::optional<Dnnl::DenseEntry> built;
+    try {
+        primitive_attr attr;
+        if (beta != 0.0f) {
+            post_ops po;
+            po.append_sum(beta);
+            attr.set_post_ops(po);
+        }
+        const matmul::primitive_desc pd(*eng_copy, a_md, w_md, y_md, attr);
+        if (std::strncmp(pd.impl_info_str(), "ref", 3) != 0) {
+            const auto usm = sycl_interop::memory_kind::usm;
+            memory am = sycl_interop::make_memory(a_md, *eng_copy, usm, nullptr);
+            memory wm = sycl_interop::make_memory(w_md, *eng_copy, usm, nullptr);
+            memory ym = sycl_interop::make_memory(y_md, *eng_copy, usm, nullptr);
+            std::unordered_map<int, memory> args{{DNNL_ARG_SRC, am}, {DNNL_ARG_WEIGHTS, wm}, {DNNL_ARG_DST, ym}};
+            built.emplace(Dnnl::DenseEntry{matmul(pd), std::move(am), std::move(wm), std::move(ym), std::move(args)});
+        }
+    } catch (const std::exception&) {
+        built.reset();   // refused: none for the shape
+    }
+    std::lock_guard<std::mutex> lock(g_dnnl_mu);
+    Dnnl& d = g_dnnl[dev];
+    if (d.dense.size() >= 512) d.dense.clear();   // a prompt's last chunks each a row count of their own
+    auto [it, inserted] = d.dense.try_emplace(key, std::move(built));
+    (void) inserted;
+    if (!it->second) return false;
+    try {
+        DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
+        if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+        Dnnl::DenseEntry& e = *it->second;
+        e.a_mem.set_data_handle(const_cast<uint16_t*>(X));
+        e.w_mem.set_data_handle(const_cast<uint16_t*>(W));
+        e.y_mem.set_data_handle(Y);
+        e.prim.execute(*ds.s, e.args);
+        return true;
+    } catch (const std::exception&) {
+        it->second.reset();
+        return false;
+    }
+}
 #endif
 
 }  // namespace
@@ -484,6 +609,128 @@ bool i8_gemm_s32([[maybe_unused]] const int8_t* X, [[maybe_unused]] const int8_t
     (void) stream;
     return false;
 #endif
+}
+
+bool onednn_dense_ok([[maybe_unused]] void* stream) {
+#if STRATA_ONEDNN_I8
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    const sycl::device dev = q.get_device();
+    // oneDNN's GPU engine runs on the Level Zero and OpenCL backends; onednn_ok checks whether it accepts the device
+    const sycl::backend be = dev.get_backend();
+    return dev.is_gpu() && (be == sycl::backend::ext_oneapi_level_zero || be == sycl::backend::opencl) && onednn_ok(q);
+#else
+    return false;
+#endif
+}
+
+void onednn_dense_warm_async([[maybe_unused]] const std::vector<DenseWarmShape>& shapes,
+                             [[maybe_unused]] const std::vector<int64_t>& rows, [[maybe_unused]] void* stream) {
+#if STRATA_ONEDNN_I8
+    if (shapes.empty() || rows.empty()) return;
+    if (strata::env_auto("BLAS") == 1 || strata::env_auto("NO_BLAS") == 1) return;
+    if (!onednn_dense_ok(stream)) return;
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    std::optional<dnnl::engine> eng_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_dnnl_mu);
+        eng_copy = g_dnnl[q.get_device()].eng;
+    }
+    if (!eng_copy) return;
+    struct Job {
+        bool bf16;
+        bool accumulate;
+        int64_t T, N, K;
+    };
+    std::vector<Job> jobs;
+    jobs.reserve(shapes.size() * rows.size() * 2);
+    for (const DenseWarmShape& s : shapes) {
+        if (s.N <= 0 || s.K <= 0) continue;
+        for (int64_t T : rows) {
+            if (T <= 0) continue;
+            jobs.push_back({s.bf16, false, T, s.N, s.K});
+            if (s.bf16) jobs.push_back({true, true, T, s.N, s.K});
+        }
+    }
+    if (jobs.empty()) return;
+    dnnl::engine eng = *eng_copy;
+    std::lock_guard<std::mutex> lk(g_dnnl_warm.mu);
+    g_dnnl_warm.threads.emplace_back([eng = std::move(eng), jobs = std::move(jobs)]() mutable {
+        using namespace dnnl;
+        auto build_one = [&](const Job& j) {
+            try {
+                const auto dt = j.bf16 ? memory::data_type::bf16 : memory::data_type::f16;
+                const memory::desc a_md({j.T, j.K}, dt, memory::dims{j.K, 1});
+                const memory::desc w_md({j.K, j.N}, dt, memory::dims{1, j.K});
+                const memory::desc y_md({j.T, j.N}, memory::data_type::f32, memory::dims{j.N, 1});
+                primitive_attr attr;
+                if (j.accumulate) {
+                    post_ops po;
+                    po.append_sum(1.0f);
+                    attr.set_post_ops(po);
+                }
+                const matmul::primitive_desc pd(eng, a_md, w_md, y_md, attr);
+                if (std::strncmp(pd.impl_info_str(), "ref", 3) != 0) {
+                    const matmul prim(pd);
+                    (void) prim;
+                }
+            } catch (const std::exception& e) {
+                (void) e;   // unsupported shape during background warm-up; live call picks fallback
+            }
+        };
+        // Build one seed kernel first so oneDNN / Level Zero module-loader init runs without thread contention.
+        build_one(jobs[0]);
+        if (jobs.size() <= 1) return;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t n_threads = std::min<size_t>(std::max<size_t>(1, std::min<unsigned>(hw > 0 ? hw : 1, 4u)),
+                                                  jobs.size() - 1);
+        std::atomic<size_t> next{1};
+        std::vector<std::thread> helpers;
+        helpers.reserve(n_threads > 0 ? n_threads - 1 : 0);
+        auto worker = [&] {
+            for (;;) {
+                const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= jobs.size()) break;
+                build_one(jobs[i]);
+            }
+        };
+        for (size_t t = 1; t < n_threads; ++t) helpers.emplace_back(worker);
+        worker();
+        for (std::thread& h : helpers) {
+            if (h.joinable()) h.join();
+        }
+    });
+#endif
+}
+
+void onednn_dense_warm_wait() {
+#if STRATA_ONEDNN_I8
+    g_dnnl_warm.join();
+#endif
+}
+
+bool onednn_dense_ex([[maybe_unused]] bool bf16, [[maybe_unused]] bool x_t, [[maybe_unused]] bool w_nk,
+                     [[maybe_unused]] const uint16_t* X, [[maybe_unused]] const uint16_t* W, [[maybe_unused]] float* Y,
+                     int64_t T, int64_t N, [[maybe_unused]] int64_t K, int64_t batch, [[maybe_unused]] int64_t sx,
+                     [[maybe_unused]] int64_t sw, [[maybe_unused]] int64_t sy, [[maybe_unused]] int64_t ldx,
+                     [[maybe_unused]] int64_t ldw, [[maybe_unused]] int64_t ldy, [[maybe_unused]] float beta,
+                     [[maybe_unused]] void* stream) {
+    if (T <= 0 || N <= 0 || batch <= 0) return true;
+#if STRATA_ONEDNN_I8
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    if (!onednn_dense_gemm_ex(q, bf16, x_t, w_nk, X, W, Y, T, N, K, batch, sx, sw, sy, ldx, ldw, ldy > 0 ? ldy : N,
+                              beta))
+        return false;
+    if (!stream) q.wait();
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool onednn_dense(bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                  int64_t ldy, bool accumulate, void* stream) {
+    return onednn_dense_ex(bf16, false, true, X, W, Y, T, N, K, 1, 0, 0, 0, K, K, ldy > 0 ? ldy : N,
+                           accumulate ? 1.0f : 0.0f, stream);
 }
 
 }  // namespace strata::kernels

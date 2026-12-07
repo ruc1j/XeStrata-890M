@@ -98,7 +98,7 @@ GitHub Actions also runs the checks that need no GPU (the serve and tools tests,
 ## Reports
 
 Open an [issue](https://github.com/ruc1j/XeStrata-890M/issues).
-Every report names the XeStrata version, how it was installed (from the source or the deb/rpm package), the build mode,
+Every report names the XeStrata version, how it was installed (from source, the GitHub Releases rpm, or Podman), the build mode,
 and the GPUs and CPU.
 Remove user names, personal paths, host names, IP addresses and keys before pasting anything.
 

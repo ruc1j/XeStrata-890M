@@ -82,6 +82,8 @@ void choose_forms(int ggml_type, int64_t w_rows, int64_t w_cols, int n, void* st
 /// The parts' buffer the stream reserves for the one-expert products of few rows that take K in parts
 /// (kernels::iq_mmq_split_reserve), of up to `rows` rows and `n_out` outputs.
 bool split_reserve(int64_t rows, int64_t n_out, void* stream);
+/// Reserve the stream's compact GPU tile-run map buffer for zero-sync all-resident grouped launches.
+bool run_map_reserve(int64_t max_runs, void* stream);
 
 /// The launch context.  One per prompt path.
 class Context {
@@ -91,6 +93,13 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
+    /// The gate/up product `gu` (w_rows 2 ff) with swiglu() and quantize() for the down's `d_type` as its kernel's
+    /// last step (kernels::iq_mmq_grouped_swiglu): h's row ids[row] - h_row0 straight into `hq`, quantize()'s rows for
+    /// `h_rows` rows, no FP32 rows in between - the same bytes.  False, and nothing run, where the kernel does not
+    /// take it: then run(gu), swiglu() and quantize() as before.  Not for the canonical rows nor NVFP4's tails.
+    /// `act`: swiglu()'s.
+    bool run_swiglu(const Product& gu, void* hq, int d_type, int64_t h_rows, int64_t h_row0, bool interleaved,
+                    void* stream, int act = 0);
 };
 
 /// A GGUF-native expert (gate at `gate`, up at `up`, down at `down`, each its GGUF rows) into a group buffer's
@@ -110,8 +119,9 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
                          void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream);
 /// h[r, k] = silu(gate) * up of GU rows [2 n_ff wide]: interleaved (gate 2k, up 2k+1: the Strata pack) or split
 /// (gate k, up n_ff + k: GGUF).  FP32 out (the down product's quantizer reads floats).  `canon`: canon_math.hpp's
-/// SwiGLU (the CPU's canonical rows' and the decode's, bit for bit).
-void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon = false);
+/// SwiGLU (the CPU's canonical rows' and the decode's, bit for bit).  `act`: expert_act.hpp's kActSitu for SiTU instead.
+void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon = false,
+            int act = 0, float situ_beta = 4.0f, float situ_linear_beta = 25.0f);
 
 /// NVFP4 (kernels/nvfp4.hpp): where a group's expert q keeps its {s_gate, s_up, s_down, 0} - right after its down
 /// matrix, which the down Product reads at wtab[q] + woff or w + q * expert_bytes (the gathers copy the tail with the
@@ -128,7 +138,7 @@ inline TailAt tails_of(const Product& dn, size_t mat_bytes) {
 /// swiglu() of split GU rows [0, rows) whose expert takes its s_gate and s_up first: row r is the group's row
 /// bounds[0] + r, of expert q where bounds[q] <= it < bounds[q + 1] (n experts, bounds on the device).
 void swiglu_tails(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n, TailAt t,
-                  void* stream);
+                  void* stream, int act = 0, float situ_beta = 4.0f, float situ_linear_beta = 25.0f);
 /// Rows [0, rows) of `d` (`cols` floats, `ld` apart) times their expert's s_down, the rows found as swiglu_tails'.
 void scale_rows_tails(float* d, int64_t ld, int64_t cols, int64_t rows, const int32_t* bounds, int n, TailAt t,
                       void* stream);
@@ -148,6 +158,15 @@ struct ExpertLaunches {
 /// choose a chunk's layer by it.
 int64_t int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blob, int64_t fallback,
                         const ExpertLaunches& launches);
+
+/// The most rows an expert of format `f` (`blob` bytes) whose FP16 products take its weights straight from their GGUF
+/// blocks where they lie (the expert cache's slot or a staging buffer: kernels::iq_gemm_grouped_f16, dequantized in
+/// local memory to the bits dequant_f16 writes) rather than dequantized into the group's FP16 buffers (dq_gu, dq_d)
+/// and multiplied there; 0: none.  Timed the first time a GPU and format are asked (both ways at each row count, up
+/// to where the straight products lose) and kept; XESTRATA_DIRECT_L1_EXPERT_GEMM=0 takes the untimed bound from before
+/// (kernels::kIqGemmTileRows for the i-quants, none for the K-quant and legacy formats).  int8_rows_below times the
+/// FP16 path with it.
+int64_t direct_rows_most(const kernels::cpu::NativeFmt& f, size_t blob);
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);

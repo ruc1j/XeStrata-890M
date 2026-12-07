@@ -10,21 +10,33 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "xe_shuffle.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/f16_gpu.hpp"
+#include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/gpu.hpp"
+#include "strata/core/per_device.hpp"
+#include "strata/core/tune_cache.hpp"
+#include "amd_wmma.hpp"
+#include "device_caps.hpp"
 #include "device_target.hpp"
+#include "cuda_intrinsics.hpp"
 #include "strata/kernels/q8_act.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_fused_gr
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
 
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
 #include <cstdio>
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <mutex>
 #include <chrono>
 #include <cstdlib>
 #include <map>
-#include <mutex>
 #include <string>
 #include <utility>
 
@@ -218,16 +230,41 @@ private:
     sycl::local_accessor<FusedGrArgs, 1> tab_;
 };
 
-template <int T, int COLS>
+// After the high-bit sums, fold one token bit into the corresponding lane bit at each XOR step.
+// Lane k holds token k's scalar at the end, in the same addition tree as warp_sum.
+template <int P>
+float gr_tsum(const sycl::sub_group& sg, int lane, float (&a)[P]) {
+#pragma unroll
+    for (int o = WARP / 2; o >= P; o >>= 1) {
+#pragma unroll
+        for (int k = 0; k < P; ++k) a[k] += strata_shfl_xor(sg, a[k], o);
+    }
+#pragma unroll
+    for (int o = P / 2; o > 0; o >>= 1) {
+#pragma unroll
+        for (int k = 0; k < o; ++k) {
+            const bool hi = (lane & o) != 0;
+            const float own = hi ? a[k + o] : a[k];
+            const float sent = hi ? a[k] : a[k + o];
+            a[k] = own + strata_shfl_xor(sg, sent, o);
+        }
+    }
+    return a[0];
+}
+
+template <int T, int COLS, bool DP4A = false>
 sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
     static_assert(COLS == 16 || COLS == 32, "a work-group's columns");
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) kFusedGrMaxT * LR / 4), h);
+        sycl::local_accessor<uint32_t, 1> lo_q(sycl::range<1>(DP4A ? (size_t) kFusedGrMaxT * LR / 4 : 1), h);
+        sycl::local_accessor<float, 1> lo_d(sycl::range<1>(DP4A ? (size_t) kFusedGrMaxT * (LR / 32) : 1), h);
         sycl::local_accessor<float, 1> rs_s(sycl::range<1>((size_t) kFusedGrMaxT * HC), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * COLS), h);
         sycl::local_accessor<float, 1> mx(sycl::range<1>((size_t) kFusedGrMaxT * COLS), h);
         const TokArgs tok(h);
-        h.parallel_for(sycl::nd_range<1>((size_t) (N / COLS) * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>((size_t) (N / COLS) * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
@@ -261,17 +298,31 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                 }
             }
             sycl::group_barrier(it.get_group());
-            const auto& my = tok(m, lane < T ? lane : 0);   // this lane's token, for its epilogue
+            if constexpr (DP4A) {
+                const float* lo_f = reinterpret_cast<const float*>(&lo[0]);
+                constexpr int NB = LR / 32;
+                for (int b = warp; b < T * NB; b += WARPS) {
+                    const float x = lo_f[b * 32 + lane];
+                    float am = sycl::fabs(x);
+                    for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, strata_shfl_xor(sg, am, o));
+                    const float d = am / 127.0f;
+                    const float id = d > 0.0f ? 1.0f / d : 0.0f;
+                    int qv = d > 0.0f ? (int) sycl::rint(x * id) : 0;
+                    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+                    const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) qv;
+                    const uint32_t b1 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 1);
+                    const uint32_t b2 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 2);
+                    const uint32_t b3 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 3);
+                    if ((lane & 3) == 0) lo_q[(size_t) b * 8 + (size_t) (lane >> 2)] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    if (lane == 0) lo_d[b] = d;
+                }
+                sycl::group_barrier(it.get_group());
+            }
             for (int r = warp; r < HC * COLS; r += WARPS) {
                 const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
                 const uint8_t* qrow = m.a[0].q8_up + (size_t) i * Q8_ROW_U;
                 const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR);
-                float4 w[UP_ST];
-#pragma unroll
-                for (int st = 0; st < UP_ST; ++st) {   // lane: values 4 lane + 128 st (Flash-Next's third step: lanes 0-15)
-                    const int v = 4 * lane + 128 * st;
-                    w[st] = v < LR ? q8_four(*reinterpret_cast<const uint32_t*>(qrow + v), drow[v / 32]) : float4(0.0f);
-                }
+                const auto& my = tok(m, lane < T ? lane : 0);
                 float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
                 bool apply = false;
                 if (lane < T) {
@@ -281,20 +332,55 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                     if (apply) { bo = my.bo_prev[d0 + dd]; ip = my.inj_prev[c]; }
                 }
                 float mine = 0.0f;
+                if constexpr (DP4A) {
+                    constexpr int P = (int) std::bit_ceil((unsigned) T);
+                    constexpr int G = 2;   // at most two of the three weight strips live together
+                    float acc[P]{};
 #pragma unroll
-                for (int k = 0; k < T; ++k) {
-                    float acc = 0.0f;
+                    for (int base = 0; base < UP_ST; base += G) {
+                        uint32_t qw[G];
+                        float dw[G];
 #pragma unroll
-                    for (int st = 0; st < UP_ST; ++st) {
-                        const int v = 4 * lane + 128 * st;
-                        if (v < LR) {
-                            const float4 x = lo[k * LR / 4 + v / 4];
-                            acc = sycl::fma(w[st].x(), x.x(), acc); acc = sycl::fma(w[st].y(), x.y(), acc);
-                            acc = sycl::fma(w[st].z(), x.z(), acc); acc = sycl::fma(w[st].w(), x.w(), acc);
+                        for (int j = 0; j < G; ++j) {
+                            const int v = 4 * lane + 128 * (base + j);
+                            qw[j] = v < LR ? *reinterpret_cast<const uint32_t*>(qrow + v) : 0u;
+                            dw[j] = v < LR ? (float) sycl::bit_cast<sycl::half>(drow[v / 32]) : 0.0f;
+                        }
+#pragma unroll
+                        for (int k = 0; k < T; ++k) {
+#pragma unroll
+                            for (int j = 0; j < G; ++j) {
+                                const int v = 4 * lane + 128 * (base + j);
+                                if (v < LR) {
+                                    const int dot = xe::dp4a((int) qw[j], (int) lo_q[k * (LR / 4) + v / 4], 0);
+                                    acc[k] = sycl::fma((float) dot, dw[j] * lo_d[k * (LR / 32) + v / 32], acc[k]);
+                                }
+                            }
                         }
                     }
-                    acc = warp_sum(sg, acc);
-                    if (lane == k) mine = acc;
+                    mine = gr_tsum(sg, lane, acc);
+                } else {
+                    float4 w[UP_ST];
+#pragma unroll
+                    for (int st = 0; st < UP_ST; ++st) {   // lane: values 4 lane + 128 st (Flash-Next's third step: lanes 0-15)
+                        const int v = 4 * lane + 128 * st;
+                        w[st] = v < LR ? q8_four(*reinterpret_cast<const uint32_t*>(qrow + v), drow[v / 32]) : float4(0.0f);
+                    }
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        float acc = 0.0f;
+#pragma unroll
+                        for (int st = 0; st < UP_ST; ++st) {
+                            const int v = 4 * lane + 128 * st;
+                            if (v < LR) {
+                                const float4 x = lo[k * LR / 4 + v / 4];
+                                acc = sycl::fma(w[st].x(), x.x(), acc); acc = sycl::fma(w[st].y(), x.y(), acc);
+                                acc = sycl::fma(w[st].z(), x.z(), acc); acc = sycl::fma(w[st].w(), x.w(), acc);
+                            }
+                        }
+                        acc = warp_sum(sg, acc);
+                        if (lane == k) mine = acc;
+                    }
                 }
                 if (lane < T) {
                     if (apply) {
@@ -315,7 +401,7 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
             }
             if constexpr (COLS == 32) {
                 // upstream 0a379a1f's 32-column up: the work-group owns its columns' q8_1 group, so mixed's q8_1
-                // block is written here, a sub-group a token: native_quantize_q8_1's arithmetic on the same values
+                // block is written here, a sub-group a token: quantize_q8_1's (Decode) arithmetic on the same values
                 if (m.a[0].q8_mixed != nullptr) {
                     sycl::group_barrier(it.get_group());
                     if (warp < T)
@@ -325,6 +411,89 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
             }
         });
     });
+}
+
+// Compare on live dispatches: replaying the up kernel would be invalid when R_out aliases R.
+// Ignore one warm-up per arm and require a margin over the legacy route. Do not wait or profile inside graph capture.
+template <int T, int COLS>
+sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
+    const auto legacy = [&] { return gr_up_q8<T, COLS, false>(q, m, part, ssg); };
+    const auto fast = [&] { return gr_up_q8<T, COLS, true>(q, m, part, ssg); };
+    static const int mode = strata::env_auto("GR_UP_DP4A");
+    if (mode == 0) return legacy();
+    const auto device = q.get_device();
+    // XeStrata-890M: the float arm on an integrated GPU on the HIP backend unless =1, as before upstream's timing: the
+    // timing ran on the live windows and its pick moved the integer arm's rounding into some of them, so the 890M's
+    // greedy 6 chats differed from run to run (the same with =0); the speed was the same (33.7 / 33.4 tok/s with =0,
+    // 34.2 / 33.7 timed, 2026-12-07)
+    if (mode < 0 && device.get_backend() == sycl::backend::ext_oneapi_hip && core::integrated_gpu(device))
+        return legacy();
+    static core::PerDevice<bool> supported;
+    if (!supported.get(device, [&] {
+            const auto sizes = device.get_info<sycl::info::device::sub_group_sizes>();
+            constexpr size_t slm = kFusedGrMaxT * (sizeof(FusedGrArgs) + size_t{5} * LR +
+                                  sizeof(float) * (LR / 32 + HC + (HC + 1) * COLS));
+            return std::find(sizes.begin(), sizes.end(), WARP) != sizes.end() &&
+                   device.get_info<sycl::info::device::max_work_group_size>() >= THREADS &&
+                   device.get_info<sycl::info::device::local_mem_size>() >= slm;
+        })) return legacy();
+    if (mode == 1) return fast();
+
+    struct Sample { sycl::event begin, end; };
+    struct Tuning {
+        int choice = -1, issued = 0;
+        bool loaded = false;
+        std::array<Sample, 8> samples;
+    };
+    const bool capture = gpu::is_capturing(&q);
+    const bool injects = m.a[0].w_inject != nullptr;
+    const bool applies = m.a[0].apply;
+    struct DeviceTuning { mutable std::array<Tuning, 4> states; };
+    static core::PerDevice<DeviceTuning> per_device;
+    static std::mutex mu;
+    std::lock_guard guard(mu);
+    auto& state = per_device.get(device, [] { return DeviceTuning{}; }).states[2 * injects + applies];
+    constexpr auto domain = "gr.up_q8_tsum_g2";
+    const auto key = [&] { return core::tune_fields({T, COLS, injects, applies}); };
+    if (!capture && !state.loaded) {
+        state.loaded = true;
+        const auto v = core::TuneCache(q).get(domain, key());
+        if (v && (*v == "0" || *v == "1")) state.choice = *v == "1";
+    }
+    if (state.choice >= 0 || capture) return state.choice == 1 ? fast() : legacy();
+
+    const int i = state.issued;
+    if (i < (int) state.samples.size()) {
+        namespace sx = sycl::ext::oneapi::experimental;
+        try { state.samples[i].begin = sx::submit_profiling_tag(q); }
+        catch (const sycl::exception&) { state.choice = 0; state.samples = {}; return legacy(); }
+        auto event = (i & 1) ? fast() : legacy();
+        try { state.samples[i].end = sx::submit_profiling_tag(q); ++state.issued; }
+        catch (const sycl::exception&) { state.choice = 0; state.samples = {}; }
+        return event;
+    }
+    try {
+        for (const auto& sample : state.samples)
+            if (sample.end.template get_info<sycl::info::event::command_execution_status>() !=
+                sycl::info::event_command_status::complete) return legacy();
+        uint64_t ns[2][3]{};
+        for (int j = 2; j < i; ++j) {
+            const auto& sample = state.samples[j];
+            using Time = sycl::info::event_profiling::command_end;
+            const auto begin = sample.begin.template get_profiling_info<Time>(), end = sample.end.template get_profiling_info<Time>();
+            if (end <= begin) { state.choice = 0; state.samples = {}; return legacy(); }
+            ns[j & 1][j / 2 - 1] = end - begin;
+        }
+        for (auto& arm : ns) std::sort(arm, arm + 3);
+        state.choice = 100.0 * static_cast<double>(ns[1][1]) < 97.0 * static_cast<double>(ns[0][1]);
+        core::TuneCache cache(q);
+        cache.put(domain, key(), state.choice ? "1" : "0");
+        cache.flush();
+    } catch (const sycl::exception&) {
+        state.choice = 0;
+    }
+    state.samples = {};
+    return state.choice ? fast() : legacy();
 }
 
 // STRATA_HC_Q8: the read from the Q8_0 projections (see Q8_RPW above); `part` holds T * Q8_NKC * PR partial dots
@@ -339,7 +508,7 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
         sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) WARPS * kFusedGrMaxT), h);
         const TokArgs tok(h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) (Q8_RG + 1) * THREADS, Q8_NKC), sycl::range<2>(THREADS, 1)),
-                       [=](sycl::nd_item<2> it) STRATA_AMD_REQD_WG(THREADS, 1) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(THREADS, 1), sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id();
@@ -433,7 +602,13 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
         gpu_stamp(stamp_buf, stamp_i0 + 1, &q);
     }
     // upstream's Q8_0 read that writes the q8_1 itself (q8_mixed, 32 lanes); else XeStrata-890M's 8-lane form below
-    if (m.a[0].q8_mixed != nullptr) return gr_up_q8<T, 32>(q, m, part, ssg);
+    // (upstream's form picks its integer (dp4a) arm or the float one by measuring both: gr_up_q8_select)
+    if (m.a[0].q8_mixed != nullptr) return gr_up_q8_select<T, 32>(q, m, part, ssg);
+    // XESTRATA_GR_UP_DP4A=1: upstream's 16-column up with its integer arm (ac36fe8e5) in place of the 8-lane form.
+    // Unset (auto) and 0 keep the 8-lane form, whose float sums ran the 890M's read 126 -> 106 us at T 1 against the
+    // 16-column float form (gr_bench); the integer arm has not been timed against it.
+    static const bool up16_dp4a = strata::env_auto("GR_UP_DP4A") == 1;
+    if (up16_dp4a) return gr_up_q8_select<T, 16>(q, m, part, ssg);
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) T * LR / 4), h);   // T tokens' (XeStrata-890M)
         sycl::local_accessor<float, 1> rs_s(sycl::range<1>((size_t) T * HC), h);
@@ -607,7 +782,8 @@ sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
         sycl::local_accessor<sycl::float4, 1> lo(sycl::range<1>(kFusedGrMaxT * LR / 4), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * UPM_COLS), h);
         const TokArgs tok(h);
-        h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), j = t & 7, grp = t >> 3;
@@ -1221,7 +1397,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             sycl::local_accessor<float, 1> part(sycl::range<1>(WARPS), h);
             sycl::local_accessor<float, 1> s_rs(sycl::range<1>(1), h);
             const TokArgs tok(h);
-            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * HC * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * HC * THREADS, THREADS),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
                 tok.stage(m, it);
                 const sycl::sub_group sg = it.get_sub_group();
                 const int k = (int) it.get_group(0) / HC, c = (int) it.get_group(0) % HC;
@@ -1268,7 +1445,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             sycl::local_accessor<float, 1> part(sycl::range<1>((size_t) WARPS * HC), h);
             sycl::local_accessor<float, 1> s_rs(sycl::range<1>(HC), h);
             const TokArgs tok(h);
-            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * THREADS, THREADS),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
                 tok.stage(m, it);
                 const sycl::sub_group sg = it.get_sub_group();
                 const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id();
@@ -1327,7 +1505,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             sycl::local_accessor<float, 1> part(sycl::range<1>((size_t) WARPS * HC), h);
             sycl::local_accessor<float, 1> s_rs(sycl::range<1>(HC), h);
             const TokArgs tok(h);
-            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * THREADS, THREADS),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
                 tok.stage(m, it);
                 const size_t k = it.get_group(0);
                 const auto& ak = tok(m, (int) k);
@@ -1345,7 +1524,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         const TokArgs tok(h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) (DOWN_BLOCKS + 1) * THREADS, (size_t) n_tok),
                                          sycl::range<2>(THREADS, 1)),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(THREADS, 1), sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
@@ -1383,7 +1562,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         sycl::local_accessor<sycl::float4, 1> lo(sycl::range<1>(kFusedGrMaxT * LR / 4), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * UPM_COLS), h);
         const TokArgs tok(h);
-        h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
@@ -1490,7 +1670,7 @@ void fused_gr_time_q8(const FusedGrArgs& w, int n_tok, int reps, void* stream, d
         }
         auto once = [&] {
             fused_gr_read_multi(a, n_tok, xn, stream);
-            if (form < 2) native_quantize_q8_1(mixed, xq, N, n_tok, stream);
+            if (form < 2) quantize_q8_1(mixed, xq, N, n_tok, Q81Rule::Decode, stream);
         };
         for (int i = 0; i < 3; ++i) once();
         q.wait();
@@ -1564,7 +1744,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         sycl::local_accessor<float, 1> xn(sycl::range<1>(D), h);
         sycl::local_accessor<float, 1> part(sycl::range<1>((size_t) WARPS * HC), h);
         sycl::local_accessor<float, 1> s_rs(sycl::range<1>(HC), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) (DOWN_BLOCKS + 1) * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>((size_t) (DOWN_BLOCKS + 1) * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
             const bool first = it.get_group(0) == 0;
@@ -1595,7 +1776,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     const auto e = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> lo(sycl::range<1>(LR), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) HC * UP_COLS), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) UP_BLOCKS * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for(sycl::nd_range<1>((size_t) UP_BLOCKS * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
             const int d0 = (int) it.get_group(0) * UP_COLS;
@@ -1632,6 +1814,312 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         });
     });
     if (!stream) core::Runtime::get().wait(e, "fused_gr_read");
+}
+
+namespace {
+
+namespace mx = sycl::ext::oneapi::experimental::matrix;
+namespace syclex = sycl::ext::oneapi::experimental;
+using bf16_t = sycl::ext::oneapi::bfloat16;
+
+// BF16 matrix-engine ops for fused_gr_up_mix_bf16 (E4):
+// P=0 Xe2 8x16x16/16 (256 GRFs), P=1 Alchemist 8x8x16/8, P=2 NVIDIA sm_80+ 16x16x16/32, P=3 RDNA3/4 WMMA 16x16x16/32.
+template <int TM_, int TN_, int TK_, int SG_>
+struct Bf16JmOps {
+    static constexpr int TM = TM_, TN = TN_, TK = TK_, SG = SG_;
+    using A = mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::a, TM, TK, mx::layout::row_major>;
+    using Bc = mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::b, TK, TN, mx::layout::col_major>;
+    using C = mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, TM, TN>;
+    static void zero(sycl::sub_group sg, C& c) { mx::joint_matrix_fill(sg, c, 0.0f); }
+    static void load_a(sycl::sub_group sg, A& a, uint16_t* local_p, size_t ld) {
+        auto mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+            reinterpret_cast<bf16_t*>(local_p));
+        mx::joint_matrix_load(sg, a, mp, ld);
+    }
+    static void load_b(sycl::sub_group sg, Bc& b, uint16_t* local_p, size_t ld) {
+        auto mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+            reinterpret_cast<bf16_t*>(local_p));
+        mx::joint_matrix_load(sg, b, mp, ld);
+    }
+    static void mad(sycl::sub_group sg, C& c, A& a, Bc& b) { mx::joint_matrix_mad(sg, c, a, b, c); }
+    static void store(sycl::sub_group sg, C& c, float* local_p, size_t ld) {
+        auto mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+            local_p);
+        mx::joint_matrix_store(sg, c, mp, ld, mx::layout::row_major);
+    }
+};
+
+#if STRATA_AMD_WMMA
+struct Bf16WmOps {
+    static constexpr int TM = 16, TN = 16, TK = 16, SG = 32;
+    using A = xe::wmma::A<uint16_t>;
+    using Bc = xe::wmma::Bc<uint16_t>;
+    using C = xe::wmma::C;
+    static void zero(sycl::sub_group sg, C& c) { xe::wmma::fill(sg, c, 0.0f); }
+    static void load_a(sycl::sub_group sg, A& a, uint16_t* local_p, size_t ld) {
+        xe::wmma::load<uint16_t>(sg, a, local_p, ld);
+    }
+    static void load_b(sycl::sub_group sg, Bc& b, uint16_t* local_p, size_t ld) {
+        xe::wmma::load<uint16_t>(sg, b, local_p, ld);
+    }
+    static void mad(sycl::sub_group sg, C& c, A& a, Bc& b) { xe::wmma::mad(sg, c, a, b, c); }
+    static void store(sycl::sub_group sg, C& c, float* local_p, size_t ld) { xe::wmma::store(sg, c, local_p, ld); }
+};
+#else
+using Bf16WmOps = Bf16JmOps<16, 16, 16, 32>;
+#endif
+
+template <int P> struct Bf16Path;
+template <> struct Bf16Path<0> { using Ops = Bf16JmOps<8, 16, 16, 16>; static constexpr int WGM = 4, WGN = 2, SGM = 2; };
+template <> struct Bf16Path<1> { using Ops = Bf16JmOps<8, 8, 16, 8>;   static constexpr int WGM = 4, WGN = 2, SGM = 1; };
+template <> struct Bf16Path<2> { using Ops = Bf16JmOps<16, 16, 16, 32>; static constexpr int WGM = 2, WGN = 2, SGM = 2; };
+template <> struct Bf16Path<3> { using Ops = Bf16WmOps;                 static constexpr int WGM = 2, WGN = 2, SGM = 2; };
+
+#if defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__)
+[[maybe_unused]] constexpr bool built_bf16_path(int p) { return p == 2 && (STRATA_NV_ARCH == 0 || STRATA_NV_ARCH >= 800); }
+#elif defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
+[[maybe_unused]] constexpr bool built_bf16_path(int p) { return p == 3 && STRATA_AMD_WMMA; }
+#else
+[[maybe_unused]] constexpr bool built_bf16_path(int p) { return p == 0 || p == 1; }
+#endif
+
+inline int detect_bf16_path(const sycl::device& d) {
+    if (no_xmx() || no_bf16_mma()) return -1;
+    if (has_form(d, MatrixForm::wmma)) return 3;
+    struct S { int m, n, k, sg; };
+    const S shapes[] = {{8, 16, 16, 16}, {8, 8, 16, 8}, {16, 16, 16, 32}};
+    for (int i = 0; i < 3; ++i) {
+        const S& s = shapes[i];
+        if (!xe::has_sub_group(d, (size_t) s.sg)) continue;
+        for (const auto& c : matrix_combinations(d)) {
+            const bool m = c.msize == (size_t) s.m || (c.msize == 0 && c.max_msize >= (size_t) s.m);
+            const bool n = c.nsize == (size_t) s.n || (c.nsize == 0 && c.max_nsize >= (size_t) s.n);
+            const bool k = c.ksize == (size_t) s.k || (c.ksize == 0 && c.max_ksize >= (size_t) s.k);
+            if (c.atype == mx::matrix_type::bf16 && c.btype == mx::matrix_type::bf16 &&
+                c.ctype == mx::matrix_type::fp32 && c.dtype == mx::matrix_type::fp32 && m && n && k)
+                return i;
+        }
+    }
+    return -1;
+}
+
+template <int P>
+struct FusedGrUpMixKernel {
+    using Path = Bf16Path<P>;
+    using Ops = typename Path::Ops;
+    static constexpr int TM = Ops::TM, TN = Ops::TN, TK = Ops::TK, SG = Ops::SG;
+    static constexpr int WGM = Path::WGM, WGN = Path::WGN, SGM = Path::SGM;
+    static constexpr int NSG = WGM * WGN;
+    static constexpr int WG = NSG * SG;
+    static constexpr int BM = WGM * SGM * TM;   // 64 (32 on P=1)
+    static constexpr int BN = WGN * TN;         // 32 (16 on P=1)
+    static constexpr int BK = 32;               // LR=320 is 10 * BK
+    static constexpr int LD = BK + 8;           // 40 (16-byte aligned, bank-conflict padded)
+    static constexpr size_t kABBytes = (size_t) (BM + HC * BN) * (size_t) LD * 2u;
+    static constexpr size_t kOutBytes = (size_t) NSG * (size_t) (SGM * TM * TN) * 4u;
+    static constexpr size_t kSmemBytes = kABBytes > kOutBytes ? kABBytes : kOutBytes;
+    static constexpr size_t kSmemV4 = (kSmemBytes + 15u) / 16u;
+
+    static_assert(LR % BK == 0 && N % BN == 0 && (SGM * TM * TN) % SG == 0);
+
+    const uint16_t* lo16;
+    const uint16_t* w_up;
+    const uint16_t* xn16;
+    float* mixed;
+    uint16_t* mixed16;
+    uint16_t* mixed_h;
+    uint16_t* mixed16_lo;
+    int64_t T;
+    sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem;
+
+    void body(sycl::nd_item<2> it) const {
+#if defined(__SYCL_DEVICE_ONLY__)
+        if constexpr (!built_bf16_path(P)) {
+            (void) it;
+            return;
+        } else {
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int64_t t0 = (int64_t) it.get_group(0) * BM;
+        const int64_t d0 = (int64_t) it.get_group(1) * BN;
+        const int tid = (int) it.get_local_id(1);
+        const int sg_id = (int) sg.get_group_linear_id();
+        const int lane = (int) sg.get_local_linear_id();
+        const int sg_m = sg_id / WGN;
+        const int sg_n = sg_id - sg_m * WGN;
+
+        auto* sm_bytes = reinterpret_cast<uint8_t*>(
+            smem.template get_multi_ptr<sycl::access::decorated::no>().get());
+        auto* s_a = reinterpret_cast<uint16_t*>(sm_bytes);
+        auto* s_b = s_a + (size_t) BM * LD;
+
+        typename Ops::C acc[HC][SGM];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+#pragma unroll
+            for (int mt = 0; mt < SGM; ++mt) Ops::zero(sg, acc[c][mt]);
+        }
+
+        constexpr int kBk8 = BK / 8;   // 4 vec<uint16_t, 8> per row
+        for (int k0 = 0; k0 < LR; k0 += BK) {
+            // 1. Load lo16 [BM, BK] once, shared across all 4 streams.
+            for (int idx = tid; idx < BM * kBk8; idx += WG) {
+                const int r = idx / kBk8;
+                const int c8 = idx - r * kBk8;
+                auto* dst = reinterpret_cast<sycl::vec<uint16_t, 8>*>(s_a + (size_t) r * LD + (size_t) c8 * 8u);
+                const int64_t t = t0 + r;
+                if (t < T) {
+                    *dst = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(
+                        lo16 + t * LR + (int64_t) (k0 + c8 * 8));
+                } else {
+                    *dst = sycl::vec<uint16_t, 8>((uint16_t) 0u);
+                }
+            }
+            // 2. Load w_up [4, BN, BK] for all 4 streams at column tile d0..d0+BN-1.
+            for (int idx = tid; idx < HC * BN * kBk8; idx += WG) {
+                const int row = idx / kBk8;
+                const int c8 = idx - row * kBk8;
+                const int c = row / BN;
+                const int dd = row - c * BN;
+                auto* dst = reinterpret_cast<sycl::vec<uint16_t, 8>*>(
+                    s_b + (size_t) row * LD + (size_t) c8 * 8u);
+                *dst = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(
+                    w_up + ((int64_t) c * N + d0 + dd) * LR + (int64_t) (k0 + c8 * 8));
+            }
+            sycl::group_barrier(grp);
+
+#pragma unroll
+            for (int kk = 0; kk < BK / TK; ++kk) {
+                typename Ops::A af[SGM];
+#pragma unroll
+                for (int mt = 0; mt < SGM; ++mt) {
+                    const int row_off = (sg_m * SGM + mt) * TM;
+                    Ops::load_a(sg, af[mt], s_a + (size_t) row_off * LD + (size_t) (kk * TK), LD);
+                }
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    typename Ops::Bc bf;
+                    const int b_row = c * BN + sg_n * TN;
+                    Ops::load_b(sg, bf, s_b + (size_t) b_row * LD + (size_t) (kk * TK), LD);
+#pragma unroll
+                    for (int mt = 0; mt < SGM; ++mt) Ops::mad(sg, acc[c][mt], af[mt], bf);
+                }
+            }
+            sycl::group_barrier(grp);
+        }
+
+        // Epilogue: reuse SLM to reduce all 4 streams in FP32 with xn16 * sigmoid(gated) -> mixed / mixed16 / mixed_h.
+        constexpr int kSgElems = SGM * TM * TN;
+        constexpr int kPerLane = kSgElems / SG;
+        float* s_out = reinterpret_cast<float*>(sm_bytes) + (size_t) sg_id * kSgElems;
+        float mix_acc[kPerLane];
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) mix_acc[i] = 0.0f;
+
+        const int64_t t_sg = t0 + (int64_t) (sg_m * SGM * TM);
+        const int64_t d_sg = d0 + (int64_t) (sg_n * TN);
+
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+#pragma unroll
+            for (int mt = 0; mt < SGM; ++mt) {
+                Ops::store(sg, acc[c][mt], s_out + (size_t) mt * static_cast<size_t>(TM) * TN, TN);
+            }
+            sycl::group_barrier(sg);
+#pragma unroll
+            for (int i = 0; i < kPerLane; ++i) {
+                const int idx = lane + i * SG;
+                const int rr = idx / TN;
+                const int cc = idx - rr * TN;
+                const int64_t t = t_sg + rr;
+                if (t < T) {
+                    const int64_t d = d_sg + cc;
+                    const uint16_t xh = xn16[t * D + (int64_t) c * N + d];
+                    const float xf = sycl::bit_cast<float>((uint32_t) xh << 16);
+                    mix_acc[i] = sycl::fma(xf, sigmoidf_(s_out[idx]), mix_acc[i]);
+                }
+            }
+            sycl::group_barrier(sg);
+        }
+
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int idx = lane + i * SG;
+            const int rr = idx / TN;
+            const int cc = idx - rr * TN;
+            const int64_t t = t_sg + rr;
+            if (t < T) {
+                const int64_t out_i = t * N + (d_sg + cc);
+                const float val = mix_acc[i] * (1.0f / (float) HC);
+                mixed[out_i] = val;
+                if (mixed16 != nullptr) {
+                    const uint16_t hb = bf16_from_f32(val);
+                    mixed16[out_i] = hb;
+                    if (mixed16_lo != nullptr) {
+                        mixed16_lo[out_i] = bf16_from_f32(val - sycl::bit_cast<float>((uint32_t) hb << 16));
+                    }
+                }
+                if (mixed_h != nullptr) {
+                    mixed_h[out_i] = f16_gpu::f16_from_f32(val);
+                }
+            }
+        }
+        }
+#else
+        (void) it;
+#endif
+    }
+
+    // Explicit work-group size attribute for non-GRF paths so intel/llvm v7.2.x does not cap AMD WMMA VGPRs at 1024 lanes.
+    [[sycl::reqd_work_group_size(1, WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<2> it) const requires(P != 0) { body(it); }
+    void operator()(sycl::nd_item<2> it) const requires(P == 0) { body(it); }
+    auto get(syclex::properties_tag) const requires(P == 0) {
+        return syclex::properties{sycl::ext::intel::experimental::grf_size<256>,
+                                  syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
+    }
+};
+
+template <int P>
+void launch_fused_gr_up_mix(sycl::queue& q, const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16,
+                            float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h,
+                            uint16_t* mixed16_lo) {
+    using K = FusedGrUpMixKernel<P>;
+    const size_t t_tiles = (size_t) ((T + K::BM - 1) / K::BM);
+    const size_t d_tiles = (size_t) (N / K::BN);
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem(sycl::range<1>(K::kSmemV4), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(t_tiles, d_tiles * (size_t) K::WG),
+                                         sycl::range<2>(1, (size_t) K::WG)),
+                       K{lo16, w_up, xn16, mixed, mixed16, mixed_h, mixed16_lo, T, smem});
+    });
+    if (!stream) core::Runtime::get().wait(ev, "fused_gr_up_mix_bf16");
+}
+
+}  // namespace
+
+bool fused_gr_up_mix_bf16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, float* mixed,
+                          uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    if (T <= 0) return true;
+    auto& q = queue_for(stream);
+    const int p = detect_bf16_path(q.get_device());
+    if (p == 0) {
+        launch_fused_gr_up_mix<0>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        return true;
+    }
+    if (p == 1) {
+        launch_fused_gr_up_mix<1>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        return true;
+    }
+    if (p == 2) {
+        launch_fused_gr_up_mix<2>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        return true;
+    }
+    if (p == 3) {
+        launch_fused_gr_up_mix<3>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        return true;
+    }
+    return false;
 }
 
 }  // namespace strata::kernels

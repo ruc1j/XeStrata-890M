@@ -11,7 +11,9 @@
 #include "ggml.h"
 #endif
 
+#include "strata/core/device.hpp"
 #include "strata/core/gpu.hpp"
+#include "strata/core/on_device.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -540,6 +542,11 @@ void test_replace_resident(bool pin) {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--rotation-gpu") {
+            // an integrated GPU keeps no expert RAM tier beside its cache (pin_complement), so nothing rotates there
+            if (strata::core::device_info(strata::core::current_device()).integrated) {
+                std::cout << "file_expert_source_test --rotation-gpu: SKIP (an integrated GPU has no expert RAM tier)\n";
+                return 77;
+            }
             test_rotating_source(false, true);
             test_rotating_source(true, true);
             test_rotating_source(true, false);
