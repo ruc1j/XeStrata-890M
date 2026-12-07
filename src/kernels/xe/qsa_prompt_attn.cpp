@@ -528,7 +528,7 @@ struct PromptAttnMma {
         const int32_t* sel = ids + qi * cap;
         const int n = steps[qi * kStepCount + kStepWidth];
         const size_t KH = 0, VH = (size_t) CH * KR, QH = 0, QL = (size_t) R * QS;
-        const size_t SG0 = (size_t) g * R * T16;   // this sub-group's output staging, a tile at a time
+        [[maybe_unused]] const size_t SG0 = (size_t) g * R * T16;   // this sub-group's output staging, a tile at a time
 
         // q as in PromptAttn: 12 heads + 4 zero rows, times 2^(14 - e), FP16 hi + lo
         float qm = 0.0f;
@@ -556,7 +556,8 @@ struct PromptAttnMma {
         }
         // output values a lane: element lane + SG * i (i < TPL) of each of the sub-group's four 16 x 16 tiles, in
         // o[nt * TPL + i]
-        constexpr int TPL = R * T16 / pm::SG, OPL = 4 * TPL;
+        constexpr int TPL = R * T16 / pm::SG;
+        [[maybe_unused]] constexpr int OPL = 4 * TPL;
 #if STRATA_AMD_WMMA
         // RDNA (XeStrata-890M): the output stays in the WMMA accumulator's layout (lane l column l % 16, element e row
         // row_of(l / 16, e)), so p.v's tiles are scaled and added in registers: no staging tile, no sub-group barriers

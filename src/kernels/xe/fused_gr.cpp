@@ -617,7 +617,8 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
         h.parallel_for(sycl::nd_range<1>((size_t) UPM_BLOCKS * THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             tok.stage(m, it);
             const sycl::sub_group sg = it.get_sub_group();
-            const int t = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
+            const int t = (int) it.get_local_id(0);
+            [[maybe_unused]] const int lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
             const int grp = (int) it.get_group(0);
             const int d0 = grp * UPM_COLS;
             if (t < T * HC) {
@@ -878,7 +879,8 @@ sycl::event gr_up_fast(sycl::queue& q, const GrMulti& m) {
 // The three in one launch by default (STRATA_HC_FUSE=0: three launches; gr_read_v2).
 // The scratch holds the partials (T x 20 x 324 floats), then the blocks' tickets.  Another summation order than
 // gr_read_q8 (rs inside the dot): not its bits.  STRATA_HC_V2=0: gr_read_q8.
-constexpr int V2_KC = 512, V2_NKC = D / V2_KC, V2_CPS = N / V2_KC;   // 20 chunks, 5 a stream
+constexpr int V2_KC = 512, V2_NKC = D / V2_KC;   // 20 chunks
+[[maybe_unused]] constexpr int V2_CPS = N / V2_KC;   // 5 a stream
 static_assert(V2_KC == 32 * 16 && N % V2_KC == 0, "the v2 down's geometry");
 // down rows a sub-group: 4, or 2 from 5 tokens on (the sub-group's sums stay within 16 values: 32 cost 2.5x 16)
 template <int T> constexpr int v2_rpw() { return T <= 4 ? 4 : 2; }
