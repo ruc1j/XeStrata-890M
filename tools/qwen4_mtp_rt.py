@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-# SPDX-License-Identifier: LGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+# SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 """tools/qwen4_mtp_rt.py - the MTP draft layer's runtime files (--mtp) from a qwen4exp file's in-file MTP block.
 
 The published Qwen4-35B-A3B files (llama.cpp's layout) carry one multi-token-prediction block after the trunk,

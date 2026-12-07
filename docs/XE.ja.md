@@ -10,9 +10,9 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 エンジンが GPU に求めること、移植した計算と検証の一覧をまとめます。
 使い方は [README](../README.ja.md) と [詳しい説明](DETAILS.ja.md)、ビルドの方法、setup の振る舞い、要るパッケージは [BUILD](BUILD.ja.md) にあります。
 
-XeStrata xe0.2.25-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
-移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.25（エンジンの版は 0.1.73、`781d7d5`）までの変更のうち、
-この fork に当たるものを取り込んでいます（[Strata 0.1.73 の取り込み](#strata-0173-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
+XeStrata xe0.2.28-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
+移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.28（エンジンの版は 0.1.75、`e654c31`）までの変更のうち、
+この fork に当たるものを取り込んでいます（[Strata 0.1.75 の取り込み](#strata-0175-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
 同じ SYCL のコードを intel/llvm で NVIDIA の GPU 向けにもコンパイルします（contrib-llvm のビルド、[ビルド](BUILD.ja.md#ビルド)）。
 upstream の CUDA のビルドは廃止してソースも消しました。
 CUDA のソースは upstream の Strata（`3ce2523`）に残っていて、Xe の各ソースは移植元の CUDA のファイル名をコメントに書いています。
@@ -348,6 +348,30 @@ upstream の Strata 0.2.10 の既定の drafter、DFlash2（incoai/Qwen3.8-Flash
 1 round に受け入れるトークンの数は MTP と同じほど（約 2.5）ですが、drafter 自身が 1 round に 7.8 ms かかり（5 層の Q4_0 の重み 0.5 GB を 890M の帯域で読む時間が大半）、MTP の約 4 ms より長いので、decode は 6〜7% 遅くなります。upstream が AMD の HIP で MTP より 4〜12% 速かったのは、帯域が 2.5〜6 倍のカード（Strix Halo、R9700）です。Issue #23（2026-10-24）の見積もり（drafter の重みの読みが MTP の 4 ms を超え、+2〜3% が上限）のとおりでした。drafter は下書きを変えるだけで、答えは verify が決めます。
 
 upstream が Strata-rdna3 から取り込んだ attention のカーネル（d31256b79）も、opt-in で移してあります（`STRATA_DF2_ATTN=3`）。Q と K と転置した V を FP16 でローカルメモリーに置き、S = Q K^T と O += P V を RDNA の行列命令（WMMA）で計算します。float64 の参照との差は出力の RMS の 0.2〜0.4% です（`dflash2_attention_parity`）。890M の交互 3 周（6 チャット、greedy、400 トークン）で、drafter は 7.89 / 7.72 / 7.72 ms から 7.61 / 7.57 / 7.56 ms/round になり、decode は 36.23 / 36.96 / 36.92 対 36.75 / 37.01 / 37.01 tok/s でした。同じ周の MTP は 40.81 / 42.27 / 42.02 tok/s です。答えは 3 周とも MTP と同じでした。drafter の時間の大半は重みを読む時間なので、attention を速くしても MTP との差は埋まりません。既定は FP32 のカーネルのままです。
+
+## Strata 0.1.75 の取り込み
+
+upstream の Strata 0.2.25 のあと（781d7d55a の先）から 0.2.28（エンジンの版は 0.1.75、2026-12-05、e654c3151）までの 476 コミット（merge を除きます。0.2.26 と 0.2.27 も含みます）を見ました。Qwen4-35B-A3B に関わる 283 件は 5 つの観点で、残りの 193 件は 1 件ずつ読みました。一覧は `.upstream-0175.md`（リポジトリの根、git の外）です。
+
+移したものは次のとおりです。
+
+- Looped アダプター: 要求ごとに深さ（`loop_passes`）と LoopCD-Hidden（`loop_cd_omega`、`loop_cd_thinking`）を選べます（0703867d1）。使い方は [DETAILS.ja.md](DETAILS.ja.md) の Qwen3.8-Flash-Next 以外のモデルの節にあります。fork の窓は記録したグラフを再生するので、深さが変わると窓のグラフを取り直します。会話のキャッシュの鍵（loop_key）は入れていません。fork では、アダプターを読み込むと会話のキャッシュを使わないためです。
+- serve: Qwen4-35B-A3B のチャットの方言（a0a042d26、ead77d885、2a1cf5423）。このモデルのテンプレートは `medium` を受けないので、`medium` を `high` に、`max` を `xhigh` に読み替えます。モデルカードのサンプリングも当たるようになりました。
+- エンジン: 学習時の文脈の長さを、モデルのファイルの `context_length` から読みます。Qwen4-35B-A3B（1,048,576）で、262,144 を超える `--max-context` に YaRN を勧める警告が出なくなりました（upstream が setup の選択肢を 1M に広げた 8198ce896 と同じ理由です）。
+- setup のダウンロード（0011cf3d3、d30eaa234、e5053c540、25d9e5165）: 1 回の要求を 1 GiB にし、終わりの片を手の空いた接続が重ねて読み、ほかより大幅に遅い接続を切って頼み直します。進み具合は、最後の 1 バイトが届くまで 100% と出しません。MTP の層の取得（`tools/mtp_fetch.py`）は、バイトが届くたびに進み具合を数えます。
+- setup: plain のモデルで画像の読み取り器を取れなくても、インストールを止めません（fffc7ec47）。
+- setup: `--calibrate` の結果に、測ったエンジンの版を記録します。版の違うエンジンには当てません（2ecab0153）。
+- MCP: `strata_install` の `kv` に、setup が受ける形式をすべて通します（ac19e898d）。
+- tools: `mtp_rt.py` が MTP の層の寸法をテンソルの形から読みます（30c86c596）。`qwen4_intake.py` が、公開された Qwen4-35B-A3B のファイルを読めます（5ddb28095）。
+
+入れていないものは次のとおりです。
+
+- upstream の新しい単体のエンジン strata-q4-lite（upstream の作者の `.strata` 形式の Qwen4-35B-A3B を動かす CUDA、HIP、SYCL の実装）と、その独自の符号（KEXP）、パッケージ、設定。fork は Unsloth の GGUF を、q4_lite の形でビルドした自分のエンジンで動かします（[MODELS.ja.md](MODELS.ja.md)）。
+- Looped アダプターの残り: cuBLAS を使う prefill、2 枚以上の GPU で層の分割の中を回る経路、Metal の実装、upstream の作者の Qwen4-35B-A3B 用のループのファイル（dual coda）。
+- 遅すぎる MTP の取得を打ち切って MTP なしで続ける動き（0011cf3d3 の一部）。fork の setup は、MTP の取得が失敗するとインストールを止めます。
+- KV の FP8（`--kv fp8`）、NVIDIA だけの変更（sm_61 と sm_70 のカーネル、Q4_OPT）、Metal（Mac）のエンジン、Windows だけの UMA の変更、upstream の SYCL のエンジン（Battlemage）。
+- Ling-3.2-Air、Hy4-Flash、Inkling-2-Mini の変更、app、AppImage とリリースの道具、upstream の CI と試験。
+- setup で Qwen4-35B-A3B を選べるようにすること。手順は [MODELS.ja.md](MODELS.ja.md) のままです。
 
 ## Strata 0.1.73 の取り込み
 

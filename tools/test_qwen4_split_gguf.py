@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-# SPDX-License-Identifier: LGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+# SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 """tools/qwen4_split_gguf.py: the trunk view keeps every source row and only the trunk; run
 python -m unittest discover -s tools -p test_qwen4_split_gguf.py."""
 import os

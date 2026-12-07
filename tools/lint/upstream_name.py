@@ -35,6 +35,8 @@ ALLOWED = [
     r'\bstrata_(?:version|commit)\b',
     # the .strata model format (upstream's, Inkling-2-Mini's files): its extension, its magic and the format's name
     r'\.strata\b', r'\bstrata-engine\b', r'Inkling-2-Mini-Strata\b', r'abliterated-Strata\b',
+    # upstream's standalone Qwen4-35B-A3B engine, which the documents name (XeStrata has no program of that name)
+    r'\bstrata-q4-lite\b',
     r'STRATA(?:\\+x?0+)?\\+x01', r'format=strata\b',
     # the marks inside files and the state setup keeps beside them, which older files carry
     r'\bstrata-(?:ple|embd|pack)\b', r'strata-pack v', r'# strata pack index', r'\.strata-(?:pip\.json|mcp)\b',
