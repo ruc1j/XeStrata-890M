@@ -640,6 +640,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/iq_mmq_part9.cpp src/kernels/xe/iq_mmq_part10.cpp
                                     src/kernels/xe/iq_mmq_part11.cpp src/kernels/xe/iq_mmq_part12.cpp
                                     src/kernels/xe/iq_mmq_part13.cpp src/kernels/xe/iq_mmq_part14.cpp
+                                    src/kernels/xe/iq_mmq_part15.cpp
                                     src/kernels/xe/flash_attn.cpp src/kernels/xe/flash_attn_bwd.cpp
                                     src/kernels/xe/qsa_prompt_attn_esimd.cpp
                                     src/kernels/xe/flash_attn_i8.cpp

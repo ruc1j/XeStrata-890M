@@ -105,6 +105,58 @@ struct Trit5Table {
 };
 constexpr Trit5Table kT5{};
 
+// S2_E8P's 256 x 8 magnitudes, built as upstream's build_e8p_codebook (src/q4lite/q4_codec.hpp) builds them
+struct E8pTable {
+    uint8_t v[2048]{};
+    constexpr E8pTable() {
+        int n = 0;
+        const auto put = [&](const int (&r)[8]) {
+            for (int j = 0; j < 8; ++j) v[n * 8 + j] = static_cast<uint8_t>(r[j]);
+            ++n;
+        };
+        { const int r[8] = {0, 0, 0, 0, 0, 0, 0, 0}; put(r); }
+        for (int a = 0; a < 8; ++a)
+            for (int b = a + 1; b < 8; ++b) { int r[8] = {0, 0, 0, 0, 0, 0, 0, 0}; r[a] = 2; r[b] = 2; put(r); }
+        { const int r[8] = {1, 1, 1, 1, 1, 1, 1, 1}; put(r); }
+        for (int a = 0; a < 8; ++a) { int r[8] = {0, 0, 0, 0, 0, 0, 0, 0}; r[a] = 4; put(r); }
+        for (int a = 0; a < 8; ++a)
+            for (int b = a + 1; b < 8; ++b)
+                for (int c = b + 1; c < 8; ++c)
+                    for (int d = c + 1; d < 8; ++d) {
+                        int r[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                        r[a] = r[b] = r[c] = r[d] = 2;
+                        put(r);
+                    }
+        for (int a = 0; a < 8; ++a) { int r[8] = {1, 1, 1, 1, 1, 1, 1, 1}; r[a] = 3; put(r); }
+        for (int a = 0; a < 8; ++a)   // six twos: the two zeros at a < b, in the order of the six twos' combinations
+            for (int b = a + 1; b < 8; ++b)
+                for (int c = b + 1; c < 8; ++c)
+                    for (int d = c + 1; d < 8; ++d)
+                        for (int e = d + 1; e < 8; ++e)
+                            for (int f = e + 1; f < 8; ++f) {
+                                int r[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                                r[a] = r[b] = r[c] = r[d] = r[e] = r[f] = 2;
+                                put(r);
+                            }
+        for (int a = 0; a < 8; ++a)
+            for (int b = a + 1; b < 8; ++b) { int r[8] = {1, 1, 1, 1, 1, 1, 1, 1}; r[a] = 3; r[b] = 3; put(r); }
+        for (int p4 = 0; p4 < 8; ++p4) {   // one 4 and two 2s at positions whose sum with the 4's is even
+            int rem[7] = {0, 0, 0, 0, 0, 0, 0}, k = 0;
+            for (int i = 0; i < 8; ++i)
+                if (i != p4) rem[k++] = i;
+            for (int i = 0; i < 7; ++i)
+                for (int j = i + 1; j < 7; ++j)
+                    if (((p4 + rem[i] + rem[j]) % 2) == 0) {
+                        int r[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                        r[p4] = 4; r[rem[i]] = 2; r[rem[j]] = 2;
+                        put(r);
+                    }
+        }
+        // the table has exactly 256 rows; a different count would leave rows of zeros or write past the end
+    }
+};
+constexpr E8pTable kE8p{};
+
 alignas(64) constexpr float kE2M1Lut[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
@@ -347,12 +399,16 @@ void dequant_sk_row_scalar(const uint8_t* raw, SkCode code, float* out, size_t n
         const uint8_t* pl = blk + 6;
         float* dst = out + s * QK_S;
 
-        if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+        if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+            code == SkCode::S2_E8P) {
             alignas(64) int8_t q_buf[256];
             float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
             const int8_t* q = nullptr;
             if (code == SkCode::S8_K) {
                 q = reinterpret_cast<const int8_t*>(pl);
+            } else if (code == SkCode::S2_E8P) {
+                unpack_e8p_sb(pl, q_buf);
+                q = q_buf;
             } else if (code == SkCode::S1_5) {
                 unpack_s15_sb(pl, q_buf);
                 q = q_buf;
@@ -393,12 +449,16 @@ float dot_sk_q8_1_row_scalar(const uint8_t* raw, SkCode code, const BlockQ8_1_G6
         const uint8_t* pl = blk + 6;
         const BlockQ8_1_G64* xb = x + s * NUM_SUB;
 
-        if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+        if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+            code == SkCode::S2_E8P) {
             alignas(64) int8_t q_buf[256];
             float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
             const int8_t* q = nullptr;
             if (code == SkCode::S8_K) {
                 q = reinterpret_cast<const int8_t*>(pl);
+            } else if (code == SkCode::S2_E8P) {
+                unpack_e8p_sb(pl, q_buf);
+                q = q_buf;
             } else if (code == SkCode::S1_5) {
                 unpack_s15_sb(pl, q_buf);
                 q = q_buf;
@@ -457,12 +517,16 @@ void gemm_sk_q8_1_rows_scalar(const uint8_t* weights, SkCode code, const BlockQ8
                 const uint8_t* u = blk + 2;
                 const uint8_t* pl = blk + 6;
 
-                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+                    code == SkCode::S2_E8P) {
                     alignas(64) int8_t q_buf[256];
                     float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
                     const int8_t* q = nullptr;
                     if (code == SkCode::S8_K) {
                         q = reinterpret_cast<const int8_t*>(pl);
+                    } else if (code == SkCode::S2_E8P) {
+                        unpack_e8p_sb(pl, q_buf);
+                        q = q_buf;
                     } else if (code == SkCode::S1_5) {
                         unpack_s15_sb(pl, q_buf);
                         q = q_buf;
@@ -526,12 +590,16 @@ void gemm_paired2_sk_q8_1_rows_scalar(const uint8_t* weights, SkCode code, const
                 const uint8_t* u = blk + 2;
                 const uint8_t* pl = blk + 6;
 
-                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+                    code == SkCode::S2_E8P) {
                     alignas(64) int8_t q_buf[256];
                     float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
                     const int8_t* q = nullptr;
                     if (code == SkCode::S8_K) {
                         q = reinterpret_cast<const int8_t*>(pl);
+                    } else if (code == SkCode::S2_E8P) {
+                        unpack_e8p_sb(pl, q_buf);
+                        q = q_buf;
                     } else if (code == SkCode::S1_5) {
                         unpack_s15_sb(pl, q_buf);
                         q = q_buf;
@@ -1055,12 +1123,16 @@ STRATA_SK_AVX2_FN void dequant_sk_row_avx2(const uint8_t* raw, SkCode code, floa
         const uint8_t* pl = blk + 6;
         float* dst = out + s * QK_S;
 
-        if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+        if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+            code == SkCode::S2_E8P) {
             alignas(64) int8_t q_buf[256];
             float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
             const int8_t* q = nullptr;
             if (code == SkCode::S8_K) {
                 q = reinterpret_cast<const int8_t*>(pl);
+            } else if (code == SkCode::S2_E8P) {
+                unpack_e8p_sb(pl, q_buf);
+                q = q_buf;
             } else if (code == SkCode::S1_5) {
                 unpack_s15_sb(pl, q_buf);
                 q = q_buf;
@@ -1113,12 +1185,16 @@ STRATA_SK_AVX2_FN float dot_sk_q8_1_row_avx2(const uint8_t* raw, SkCode code, co
         const uint8_t* pl = blk + 6;
         const BlockQ8_1_G64* xb = x + s * NUM_SUB;
 
-        if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+        if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+            code == SkCode::S2_E8P) {
             alignas(64) int8_t q_buf[256];
             float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
             const int8_t* q = nullptr;
             if (code == SkCode::S8_K) {
                 q = reinterpret_cast<const int8_t*>(pl);
+            } else if (code == SkCode::S2_E8P) {
+                unpack_e8p_sb(pl, q_buf);
+                q = q_buf;
             } else if (code == SkCode::S1_5) {
                 unpack_s15_sb(pl, q_buf);
                 q = q_buf;
@@ -1184,12 +1260,16 @@ STRATA_SK_AVX2_FN void gemm_sk_q8_1_rows_avx2(const uint8_t* weights, SkCode cod
                 const uint8_t* u = blk + 2;
                 const uint8_t* pl = blk + 6;
 
-                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+                    code == SkCode::S2_E8P) {
                     alignas(64) int8_t q_buf[256];
                     float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
                     const int8_t* q = nullptr;
                     if (code == SkCode::S8_K) {
                         q = reinterpret_cast<const int8_t*>(pl);
+                    } else if (code == SkCode::S2_E8P) {
+                        unpack_e8p_sb(pl, q_buf);
+                        q = q_buf;
                     } else if (code == SkCode::S1_5) {
                         unpack_s15_sb(pl, q_buf);
                         q = q_buf;
@@ -1260,12 +1340,16 @@ STRATA_SK_AVX2_FN void gemm_paired2_sk_q8_1_rows_avx2(const uint8_t* weights, Sk
                 const uint8_t* u = blk + 2;
                 const uint8_t* pl = blk + 6;
 
-                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+                    code == SkCode::S2_E8P) {
                     alignas(64) int8_t q_buf[256];
                     float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
                     const int8_t* q = nullptr;
                     if (code == SkCode::S8_K) {
                         q = reinterpret_cast<const int8_t*>(pl);
+                    } else if (code == SkCode::S2_E8P) {
+                        unpack_e8p_sb(pl, q_buf);
+                        q = q_buf;
                     } else if (code == SkCode::S1_5) {
                         unpack_s15_sb(pl, q_buf);
                         q = q_buf;
@@ -1653,12 +1737,16 @@ STRATA_SK_AVXVNNI_FN float dot_sk_q8_1_row_avxvnni(const uint8_t* raw, SkCode co
         const uint8_t* pl = blk + 6;
         const BlockQ8_1_G64* xb = x + s * NUM_SUB;
 
-        if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+        if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+            code == SkCode::S2_E8P) {
             alignas(64) int8_t q_buf[256];
             float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
             const int8_t* q = nullptr;
             if (code == SkCode::S8_K) {
                 q = reinterpret_cast<const int8_t*>(pl);
+            } else if (code == SkCode::S2_E8P) {
+                unpack_e8p_sb(pl, q_buf);
+                q = q_buf;
             } else if (code == SkCode::S1_5) {
                 unpack_s15_sb(pl, q_buf);
                 q = q_buf;
@@ -1725,12 +1813,16 @@ STRATA_SK_AVXVNNI_FN void gemm_sk_q8_1_rows_avxvnni(const uint8_t* weights, SkCo
                 const uint8_t* u = blk + 2;
                 const uint8_t* pl = blk + 6;
 
-                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+                    code == SkCode::S2_E8P) {
                     alignas(64) int8_t q_buf[256];
                     float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
                     const int8_t* q = nullptr;
                     if (code == SkCode::S8_K) {
                         q = reinterpret_cast<const int8_t*>(pl);
+                    } else if (code == SkCode::S2_E8P) {
+                        unpack_e8p_sb(pl, q_buf);
+                        q = q_buf;
                     } else if (code == SkCode::S1_5) {
                         unpack_s15_sb(pl, q_buf);
                         q = q_buf;
@@ -1802,12 +1894,16 @@ STRATA_SK_AVXVNNI_FN void gemm_paired2_sk_q8_1_rows_avxvnni(const uint8_t* weigh
                 const uint8_t* u = blk + 2;
                 const uint8_t* pl = blk + 6;
 
-                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25) {
+                if (code == SkCode::S8_K || code == SkCode::S1_5 || code == SkCode::S1_25 ||
+                    code == SkCode::S2_E8P) {
                     alignas(64) int8_t q_buf[256];
                     float fine[4] = {1.0f, 1.0f, 1.0f, 1.0f};
                     const int8_t* q = nullptr;
                     if (code == SkCode::S8_K) {
                         q = reinterpret_cast<const int8_t*>(pl);
+                    } else if (code == SkCode::S2_E8P) {
+                        unpack_e8p_sb(pl, q_buf);
+                        q = q_buf;
                     } else if (code == SkCode::S1_5) {
                         unpack_s15_sb(pl, q_buf);
                         q = q_buf;
@@ -1892,6 +1988,19 @@ SkIsa sk_isa() noexcept {
 }
 
 }  // namespace
+
+const uint8_t* e8p_codebook() noexcept { return kE8p.v; }
+
+void unpack_e8p_sb(const uint8_t* pl, int8_t q[256]) noexcept {
+    for (size_t l = 0; l < 32; ++l) {
+        const uint8_t* mag = kE8p.v + 8 * static_cast<size_t>(pl[2 * l]);
+        const unsigned sign = pl[2 * l + 1];
+        for (unsigned j = 0; j < 8; ++j) {
+            const int m = mag[j];
+            q[8 * l + j] = static_cast<int8_t>(((sign >> j) & 1u) != 0u ? -m : m);
+        }
+    }
+}
 
 const char* active_sk_isa() noexcept {
     switch (sk_isa()) {

@@ -488,13 +488,16 @@ int check_strata(int code, bool paired, int64_t N, int64_t K, const std::vector<
     Reader rd;
     rd.mt = (paired ? k::kStrataSkPaired : k::kStrataSk) + code;
     static char name[32];
-    std::snprintf(name, sizeof name, "S%d_K%s", code, paired ? " pairs" : "");
+    if (code == 1) std::snprintf(name, sizeof name, "S1.5");
+    else if (code == 7) std::snprintf(name, sizeof name, "S2_E8P");
+    else std::snprintf(name, sizeof name, "S%d_K%s", code, paired ? " pairs" : "");
     rd.name = name;
     rd.make = [=] {
         std::vector<uint8_t> w(bytes);
         std::uniform_int_distribution<int> byte(0, 255);
         std::uniform_real_distribution<float> d(0.002f, 0.02f);
-        for (uint8_t& b : w) b = (uint8_t) byte(rng());
+        // S1.5's bytes hold five base-3 digits: below 243
+        for (uint8_t& b : w) b = (uint8_t) (code == 1 ? byte(rng()) % 243 : byte(rng()));
         for (size_t at = 0; at < w.size(); at += sbb) {
             const ggml_fp16_t h = ggml_fp32_to_fp16(d(rng()));
             std::memcpy(&w[at], &h, 2);
@@ -1023,11 +1026,24 @@ int main(int argc, char** argv) try {
             bad += check_swiglu(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 160, c, il, 2.0f);
             bad += check_swiglu(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, 128, 512, c, il, 0.0f, strata::kernels::kActSitu);
         }
+    {   // S2_E8P's codebook: the bytes a .strata v1.2 file stores as sq.e8p_tables (FNV-1a of Qwen4-35B-A3B Compact's)
+        uint64_t h = 0xcbf29ce484222325ull;
+        const uint8_t* t = strata::quant::sk::e8p_codebook();
+        for (int i = 0; i < 2048; ++i) h = (h ^ t[i]) * 0x100000001b3ull;
+        const bool ok = h == 0x8e996a89912f97adull;
+        std::printf("  S2_E8P's codebook: %s\n", ok ? "ok" : "MISMATCH");
+        bad += ok ? 0 : 1;
+    }
     // .strata's readers (U6): S_K rows of 256s, the same in pairs (Inkling-2-Mini's w2: K 1152), Q8_ROW (K with a tail)
     for (const auto& c : {three, one}) {
         for (const int code : {2, 3, 4, 5, 6, 8}) {
             bad += check_strata(code, false, 128, 512, c);
             bad += check_strata(code, true, 128, 1152, c);
+        }
+        // .strata v1.2's codes of Qwen4-35B-A3B's routed experts: the down's 512 columns, the gate/up's 2048
+        for (const int code : {1, 7}) {
+            bad += check_strata(code, false, 128, 512, c);
+            bad += check_strata(code, false, 64, 2048, c);
         }
         bad += check_q8row(128, 160, c);
         bad += check_q8row(128, 512, c);

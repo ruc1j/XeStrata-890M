@@ -533,6 +533,7 @@ sycl::event product(sycl::queue& q, int t, const iq_mmq_xe::Product& p, const Iq
         STRATA_IQ_MMQ_TYPES_12(STRATA_MMQ_PART) return iq_mmq_xe::part12(q, t, p, ep, declined);
         STRATA_IQ_MMQ_TYPES_13(STRATA_MMQ_PART) return iq_mmq_xe::part13(q, t, p, ep, declined);
         STRATA_IQ_MMQ_TYPES_14(STRATA_MMQ_PART) return iq_mmq_xe::part14(q, t, p, ep, declined);
+        STRATA_IQ_MMQ_TYPES_15(STRATA_MMQ_PART) return iq_mmq_xe::part15(q, t, p, ep, declined);
         default:
             if (ep != nullptr) *declined = true;
             return {};
@@ -602,6 +603,7 @@ bool iq_mmq_type_ok(int t) {
         case 2: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14: case kNativeQ6KRows: case kNativeQ8Rows: case kBih3Planes: case kBih3Code:
         case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29: case 40: case 42: case 142:
         case kStrataSk + 2: case kStrataSk + 3: case kStrataSk + 4: case kStrataSk + 5: case kStrataSk + 6:
+        case kStrataSk + 1: case kStrataSk + 7:
         case kStrataSk + 8: case kStrataSkPaired + 2: case kStrataSkPaired + 3: case kStrataSkPaired + 4:
         case kStrataSkPaired + 5: case kStrataSkPaired + 6: case kStrataSkPaired + 8: case kStrataQ8Row:
         case kIqMmqFx + 16: case kIqMmqFx + 17: case kIqMmqFx + 18: case kIqMmqFx + 20: case kIqMmqFx + 21:
@@ -627,6 +629,8 @@ size_t iq_mmq_row_bytes(int t, int64_t cols) {
         case kStrataSk + 6: return dec_row_bytes<kStrataSk + 6>(cols);
         case kStrataSkPaired + 6: return dec_row_bytes<kStrataSkPaired + 6>(cols) / 2;   // half a pair's
         case kStrataSk + 8: return dec_row_bytes<kStrataSk + 8>(cols);
+        case kStrataSk + 1: return dec_row_bytes<kStrataSk + 1>(cols);
+        case kStrataSk + 7: return dec_row_bytes<kStrataSk + 7>(cols);
         case kStrataSkPaired + 8: return dec_row_bytes<kStrataSkPaired + 8>(cols) / 2;   // half a pair's
         case kStrataQ8Row: return dec_row_bytes<kStrataQ8Row>(cols);
         case 6: return (size_t) (cols / Dec<6>::QK) * Dec<6>::BSZ;

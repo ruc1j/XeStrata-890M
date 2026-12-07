@@ -36,7 +36,8 @@ inline constexpr int kBih3Planes = 0x58530003;
 inline constexpr int kBih3Code = 0x58530004;
 /// .strata's S_K rows (U6): kStrataSk + the S_K code (2 to 6, 8: S2_K .. S6_K, S8_K; quant/sk_codecs.hpp), a row's
 /// 256-value super-blocks as the file has them, read as int8 (2 q - (2^bits - 1), or S8_K's q) with half the
-/// sub-group's scale (S8_K: all of it).
+/// sub-group's scale (S8_K: all of it).  Codes 1 and 7 (S1.5's base-3 digits, S2_E8P's codebook rows and signs:
+/// .strata v1.2, Qwen4-35B-A3B's routed experts): their whole values with the sub-group's scale.
 inline constexpr int kStrataSk = 0x58530100;
 /// The same codes for rows in pairs (Inkling-2-Mini's w2: K % 256 == 128): rows 2r and 2r + 1 one stream of 2 K values
 /// in 2 K / 256 super-blocks, row 2r + 1 from value K on; a pair's bytes are the rows' stride twice (iq_mmq_row_bytes).

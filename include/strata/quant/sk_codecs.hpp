@@ -23,6 +23,8 @@ enum class SkCode : uint8_t {
     S4_K  = 4,  // 134 B (6 B hdr + 128 B 4-bit symmetric half-integer q in 0..15)
     S5_K  = 5,  // 166 B (6 B hdr + 160 B 5-bit symmetric half-integer q in 0..31)
     S6_K  = 6,  // 198 B (6 B hdr + 192 B 6-bit symmetric half-integer q in 0..63)
+    S2_E8P = 7, // 70 B  (6 B hdr + 32 x u16: codebook index in the low byte, signs in the high; 8 weights each;
+                //        .strata v1.2, Qwen4-35B-A3B's routed experts)
     S8_K  = 8,  // 262 B (6 B hdr + 256 B 8-bit signed int8 q in [-127..127])
     SF4      = 15, // Lossless NVFP4: E2M1 nibbles + F8_E4M3/16w block scales + F32 amax/denom (.strata v1.1)
     MX8      = 16, // Lossless MXFP8: F8_E4M3 weights + UE8M0/32w block scales (.strata v1.1)
@@ -51,6 +53,7 @@ constexpr size_t superblock_bytes(SkCode code) noexcept {
         case SkCode::S4_K:  return 134;
         case SkCode::S5_K:  return 166;
         case SkCode::S6_K:  return 198;
+        case SkCode::S2_E8P: return 70;
         case SkCode::S8_K:  return 262;
         default:            return 0;
     }
@@ -233,6 +236,13 @@ void situ_invsq_interleaved_f32(
     size_t n,
     float beta,
     float linear_beta) noexcept;
+
+// S2_E8P's codebook (upstream's build_e8p_codebook, src/q4lite/q4_codec.hpp; what a file stores as sq.e8p_tables):
+// 256 rows of 8 magnitudes 0..4, the E8 lattice's points of norm up to 12 by their absolute values.  A weight is its
+// row's magnitude, negated where the code's sign byte has the weight's bit.
+const uint8_t* e8p_codebook() noexcept;
+// A super-block's 256 values (-4..4) from its 64 payload bytes.
+void unpack_e8p_sb(const uint8_t* pl, int8_t q[256]) noexcept;
 
 // Scale float vector in-place: dst[i] *= scale for i in [0, n).
 void scale_f32_inplace(float* dst, size_t n, float scale) noexcept;

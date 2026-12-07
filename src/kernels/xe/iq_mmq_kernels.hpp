@@ -104,6 +104,7 @@ struct Product {
 #define STRATA_IQ_MMQ_TYPES_12(X) X(kStrataSk + 8) X(kStrataQ8Row) X(142)
 #define STRATA_IQ_MMQ_TYPES_13(X) X(kStrataSkPaired + 2) X(kStrataSkPaired + 3) X(kStrataSkPaired + 4)
 #define STRATA_IQ_MMQ_TYPES_14(X) X(kStrataSkPaired + 5) X(kStrataSkPaired + 6) X(kStrataSkPaired + 8)
+#define STRATA_IQ_MMQ_TYPES_15(X) X(kStrataSk + 1) X(kStrataSk + 7)
 // part n's product of type t (iq_mmq_grouped), or with ep its gate/up product's last step (iq_mmq_grouped_swiglu,
 // *declined where not taken)
 sycl::event part1(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
@@ -120,6 +121,7 @@ sycl::event part11(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* e
 sycl::event part12(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
 sycl::event part13(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
 sycl::event part14(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
+sycl::event part15(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
 }  // namespace strata::kernels::iq_mmq_xe
 
 // Internal to each source that includes this (as they were in iq_mmq.cpp alone): the device compiler keeps a
@@ -875,6 +877,115 @@ template<int C> struct DecSk {
     }
     static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) { return at_value(row, 32 * (int64_t) sb); }
 };
+// .strata v1.2's two codes of Qwen4-35B-A3B's routed experts (upstream's src/q4lite/q4_codec.hpp), in S_K's super-block
+// (fp16 D, four sub-group bytes u, eff = D u / 255; the values are whole numbers, so a block's scale is eff itself).
+// S1.5 (58 bytes): 52 payload bytes of five base-3 digits each, value j the digit j % 5 of byte j / 5 less one (the
+// last byte's four upper digits unused); a byte is below 243.
+struct DecSk15 {
+    static constexpr int QK = 256, BSZ = 58;
+    static Sub at_value(const uint8_t* s, int64_t v0) {
+        const uint8_t* blk = s + (size_t) (v0 / 256) * BSZ;
+        const int j0 = (int) (v0 % 256), g = j0 / 64;
+        const float u = (float) blk[2 + g];
+        const uint8_t* pl = blk + 6;
+        int by = j0 / 5, left = 5 - j0 % 5;
+        uint32_t cur = pl[by];
+        for (int i = 5 - left; i > 0; --i) cur /= 3u;   // the digits before value j0
+        Sub r;
+        for (int w = 0; w < 8; ++w) {
+            uint32_t word = 0;
+            for (uint32_t e = 0; e < 4; ++e) {
+                if (left == 0) { cur = pl[++by]; left = 5; }
+                const uint32_t q = cur / 3u;
+                word |= ((cur - 3u * q - 1u) & 0xFFu) << (8u * e);   // the digit less one as a byte
+                cur = q;
+                --left;
+            }
+            r.v[w] = word;
+        }
+        r.s0 = r.s1 = (float) *reinterpret_cast<const sycl::half*>(blk) * (u / 255.0f);
+        return r;
+    }
+    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) { return at_value(row, 32 * (int64_t) sb); }
+};
+// S2_E8P (70 bytes): 32 two-byte codes of eight values each, the low byte a row of the 256 x 8 codebook of magnitudes
+// 0..4 (kE8pGrid: quant/sk_codecs.cpp's e8p_codebook, eight bytes a word), bit j of the high byte value j's sign.
+struct E8pGrid {
+    uint64_t v[256]{};
+    constexpr E8pGrid() {
+        int n = 0;
+        const auto put = [&](const int (&r)[8]) {
+            uint64_t w = 0;
+            for (unsigned j = 0; j < 8; ++j) w |= (uint64_t) r[j] << (8u * j);
+            v[n++] = w;
+        };
+        { const int r[8] = {0, 0, 0, 0, 0, 0, 0, 0}; put(r); }
+        for (int a = 0; a < 8; ++a)
+            for (int b = a + 1; b < 8; ++b) { int r[8] = {0, 0, 0, 0, 0, 0, 0, 0}; r[a] = 2; r[b] = 2; put(r); }
+        { const int r[8] = {1, 1, 1, 1, 1, 1, 1, 1}; put(r); }
+        for (int a = 0; a < 8; ++a) { int r[8] = {0, 0, 0, 0, 0, 0, 0, 0}; r[a] = 4; put(r); }
+        for (int a = 0; a < 8; ++a)
+            for (int b = a + 1; b < 8; ++b)
+                for (int c = b + 1; c < 8; ++c)
+                    for (int d = c + 1; d < 8; ++d) {
+                        int r[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                        r[a] = r[b] = r[c] = r[d] = 2;
+                        put(r);
+                    }
+        for (int a = 0; a < 8; ++a) { int r[8] = {1, 1, 1, 1, 1, 1, 1, 1}; r[a] = 3; put(r); }
+        for (int a = 0; a < 8; ++a)
+            for (int b = a + 1; b < 8; ++b)
+                for (int c = b + 1; c < 8; ++c)
+                    for (int d = c + 1; d < 8; ++d)
+                        for (int e = d + 1; e < 8; ++e)
+                            for (int f = e + 1; f < 8; ++f) {
+                                int r[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                                r[a] = r[b] = r[c] = r[d] = r[e] = r[f] = 2;
+                                put(r);
+                            }
+        for (int a = 0; a < 8; ++a)
+            for (int b = a + 1; b < 8; ++b) { int r[8] = {1, 1, 1, 1, 1, 1, 1, 1}; r[a] = 3; r[b] = 3; put(r); }
+        for (int p4 = 0; p4 < 8; ++p4) {
+            int rem[7] = {0, 0, 0, 0, 0, 0, 0}, k = 0;
+            for (int i = 0; i < 8; ++i)
+                if (i != p4) rem[k++] = i;
+            for (int i = 0; i < 7; ++i)
+                for (int j = i + 1; j < 7; ++j)
+                    if (((p4 + rem[i] + rem[j]) % 2) == 0) {
+                        int r[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                        r[p4] = 4; r[rem[i]] = 2; r[rem[j]] = 2;
+                        put(r);
+                    }
+        }
+    }
+};
+inline constexpr E8pGrid kE8pGrid{};
+// the magnitudes g (0..4, a zero among them) negated where m is 0xFF: signed_bytes without its carry out of a zero
+inline uint32_t signed_bytes0(uint32_t g, uint32_t m) {
+    const uint32_t x = g ^ m;
+    return ((x & 0x7F7F7F7Fu) + (m & 0x01010101u)) ^ (x & 0x80808080u);
+}
+struct DecSkE8p {
+    static constexpr int QK = 256, BSZ = 70;
+    static Sub at_value(const uint8_t* s, int64_t v0) {
+        const uint8_t* blk = s + (size_t) (v0 / 256) * BSZ;
+        const int j0 = (int) (v0 % 256), g = j0 / 64;
+        const float u = (float) blk[2 + g];
+        const uint8_t* pl = blk + 6 + j0 / 4;   // two bytes a code of eight values
+        Sub r;
+        for (size_t l = 0; l < 4; ++l) {
+            const Int2 gp = grid_pair(kE8pGrid.v, pl[2 * l]);
+            const uint32_t sign = pl[2 * l + 1];
+            r.v[2 * l] = signed_bytes0((uint32_t) gp.x, sign_mask(sign));
+            r.v[2 * l + 1] = signed_bytes0((uint32_t) gp.y, sign_mask(sign >> 4u));
+        }
+        r.s0 = r.s1 = (float) *reinterpret_cast<const sycl::half*>(blk) * (u / 255.0f);
+        return r;
+    }
+    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) { return at_value(row, 32 * (int64_t) sb); }
+};
+template<> struct Dec<kStrataSk + 1> : DecSk15 {};
+template<> struct Dec<kStrataSk + 7> : DecSkE8p {};
 template<> struct Dec<kStrataSk + 2> : DecSk<2> {};
 template<> struct Dec<kStrataSk + 3> : DecSk<3> {};
 template<> struct Dec<kStrataSk + 4> : DecSk<4> {};
