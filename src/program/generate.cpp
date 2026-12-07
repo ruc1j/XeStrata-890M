@@ -5254,6 +5254,7 @@ int main(int argc, char** argv) {
     // the model file's rope keys (llama.cpp's names; the artifact ships none today)
     std::string gguf_rope_type;
     double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
+    double gguf_context_length = 0;   // the file's <arch>.context_length: the trained context where no rope key names one
     if (!o.native_preset.empty()) {
         // a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10; the model file
         // is the authority on its own MoE shape, and every other value it writes must be the geometry's
@@ -5292,6 +5293,7 @@ int main(int argc, char** argv) {
             gguf_rope_type = spec.rope_scaling_type;
             gguf_rope_factor = spec.rope_scaling_factor;
             gguf_rope_orig_ctx = spec.rope_scaling_orig_ctx;
+            gguf_context_length = (double) spec.context_length;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "xestrata generate: reading the model's expert shape from %s: %s\n",
                          o.native_preset.c_str(), e.what());
@@ -5394,6 +5396,11 @@ int main(int argc, char** argv) {
         else if (gguf_rope_base > 1.0) rope_cfg.freq_base = gguf_rope_base;
         if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
         else if (gguf_rope_orig_ctx >= 1) rope_cfg.orig_ctx = gguf_rope_orig_ctx;
+        // No rope.scaling.original_context_length in the file: the model's own context_length, as the plain engine
+        // takes it (PlainModel), not Flash-Next's 262144.  Qwen4-35B-A3B is trained over 1,048,576 positions, and a
+        // --max-context between the two drew the warning below with advice to add YaRN (upstream 8198ce896 raised its
+        // setup's menu for the same reason).  Flash-Next's files say 262144.
+        else if (gguf_context_length >= 1) rope_cfg.orig_ctx = gguf_context_length;
         rope_cfg.freq_scale_in = o.rope_freq_scale;
         rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
         rope_cfg.attn_factor = o.yarn_attn_factor;
