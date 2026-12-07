@@ -157,6 +157,23 @@ void bih3_r1q2_gemm_grouped_f16(const Bih3R1q2Layer& layer, bool down, const uin
                                 const int32_t* k, float* Y, int64_t ldy, const int32_t* bounds, int G,
                                 int64_t max_rows, void* stream);
 
+/// The head of a .strata v1.2 routed expert's blob (Qwen4-35B-A3B; NativeExpertLayout's `sk`): after it the expert as
+/// upstream's file has it, fp16 S_xd[n_ff], the gate rows and the up rows in gu_code (quant/sk_codecs.hpp's SkCode),
+/// and from dn_off (bytes from the blob's start) the down rows in dn_code.  `bytes`: the blob's, the head included.
+struct SkExpertHead {
+    uint8_t gu_code = 0, dn_code = 0;
+    uint8_t pad[2] = {0, 0};
+    uint32_t dn_off = 0;
+    uint32_t bytes = 0;
+    uint32_t reserved = 0;
+};
+static_assert(sizeof(SkExpertHead) == 16, "SkExpertHead is 16 bytes");
+/// The codes native_expert_grouped has rows for in an `sk` layout (S1.5, S3_K, S4_K, S2_E8P: the Compact build's).
+constexpr bool sk_expert_code_ok(int code) { return code == 1 || code == 3 || code == 4 || code == 7; }
+/// Bytes of an `sk` blob of these codes: the head, S_xd, 2 n_ff gate/up rows of n_embd values, n_embd down rows of
+/// n_ff values (0 for a code without a super-block); `dn_off`: where its down rows start.
+size_t sk_expert_blob_bytes(int gu_code, int dn_code, int64_t n_embd, int64_t n_ff, size_t* dn_off = nullptr);
+
 /// The layout of one native expert blob: [gate rows | up rows | down rows], raw GGUF blocks.
 struct NativeExpertLayout {
     int gu_type = -1, d_type = -1;
@@ -178,6 +195,10 @@ struct NativeExpertLayout {
     bool has_gate = true;               // false for 2-projection experts (up + down only; up_off == 0)
     float situ_beta = 4.0f;
     float situ_linear_beta = 25.0f;
+    // .strata v1.2's experts: each blob starts with an SkExpertHead and carries its own codes, so only n_embd and
+    // n_ff are read from here.  native_expert_grouped then takes the q8_1 of the rotated activation (H128 of x)
+    // and makes H128(swiglu / S_xd) for the down rows itself.
+    bool sk = false;
 };
 /// Whether `native_expert_grouped` has kernels for this gate/up and down type pair at these dimensions, and the
 /// prompt path's dequantizer takes both (checked for every layer at startup, before anything is allocated).

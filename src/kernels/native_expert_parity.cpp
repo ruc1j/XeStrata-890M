@@ -28,6 +28,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "ggml-cpu.h"
+#include "strata/core/gpu.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/matrix_report.hpp"
@@ -36,6 +37,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/nvfp4.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/quant/sk_codecs.hpp"
 
 #include "ggml.h"
 
@@ -1034,6 +1036,211 @@ static int benchmark_bih3_event() {
     return 0;
 }
 
+// .strata v1.2's routed experts at Qwen4-35B-A3B's shapes (native_expert_grouped's `sk` layout): random blobs of each
+// pair of codes the Compact build has, against the host's decode (quant/sk_codecs.cpp) in double.  The gate/up half is
+// checked through the q8_1 h the kernel leaves in its scratch (within half a step of H128(swiglu / S_xd) of the
+// reference, a step where the float sums round the other way), the down half from that h.  `bench`: the time of a
+// token's eight experts (five S1.5, two S2_E8P, one S3_K with S4_K, as the build mixes them), as expert_bench's.
+static int check_sk(void* s, bool bench) {
+    namespace k = strata::kernels;
+    namespace sk = strata::quant::sk;
+    namespace gpu = strata::gpu;
+    const int64_t D = 2048, I = 512;
+    const int test_pairs[8][2] = {{1, 1}, {7, 7}, {3, 4}, {4, 4}, {7, 7}, {1, 1}, {4, 4}, {3, 4}};
+    const int bench_pairs[8][2] = {{1, 1}, {1, 1}, {7, 7}, {1, 1}, {3, 4}, {1, 1}, {7, 7}, {1, 1}};
+    // SK_BENCH_PAIR=gu,dn: the bench with eight experts of one pair of codes
+    int one_pair[8][2];
+    bool one = false;
+    if (const char* e = bench ? std::getenv("SK_BENCH_PAIR") : nullptr) {
+        char* end = nullptr;
+        const long a = std::strtol(e, &end, 10);
+        if (end != e && *end == ',') {
+            const long b = std::strtol(end + 1, nullptr, 10);
+            for (auto& pr : one_pair) { pr[0] = (int) a; pr[1] = (int) b; }
+            one = true;
+        }
+    }
+    const auto& pairs = one ? one_pair : bench ? bench_pairs : test_pairs;
+    const int G = 8, T = bench ? 1 : 6;
+    std::mt19937 rng(20261208);  // NOLINT(cert-msc51-cpp,bugprone-random-generator-seed): reproducible parity input
+    std::vector<size_t> off((size_t) G + 1, 0), dn((size_t) G, 0);
+    for (int g = 0; g < G; ++g) {
+        const size_t bytes = k::sk_expert_blob_bytes(pairs[g][0], pairs[g][1], D, I, &dn[(size_t) g]);
+        if (bytes == 0) { std::printf("sk: no blob for codes %d/%d\n", pairs[g][0], pairs[g][1]); return 1; }
+        off[(size_t) g + 1] = off[(size_t) g] + bytes;
+    }
+    auto* pool = static_cast<uint8_t*>(gpu::alloc_host(off[(size_t) G]));
+    if (pool == nullptr) { std::printf("sk: host USM pool failed\n"); return 1; }
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> scale(0.002f, 0.02f), sxd(0.5f, 2.0f);
+    for (int g = 0; g < G; ++g) {
+        uint8_t* b = pool + off[(size_t) g];
+        const size_t bytes = off[(size_t) g + 1] - off[(size_t) g];
+        k::SkExpertHead head;
+        head.gu_code = (uint8_t) pairs[g][0];
+        head.dn_code = (uint8_t) pairs[g][1];
+        head.dn_off = (uint32_t) dn[(size_t) g];
+        head.bytes = (uint32_t) bytes;
+        std::memcpy(b, &head, sizeof head);
+        for (int64_t e = 0; e < I; ++e) {
+            const ggml_fp16_t h = ggml_fp32_to_fp16(sxd(rng));
+            std::memcpy(b + sizeof head + (size_t) e * 2, &h, 2);
+        }
+        // the rows: random payloads (S1.5's bytes below 243), each super-block's D a normal scale
+        const auto fill = [&](size_t from, size_t to, int code) {
+            const size_t sbb = sk::superblock_bytes((sk::SkCode) code);
+            for (size_t at = from; at + sbb <= to; at += sbb) {
+                for (size_t i = 0; i < sbb; ++i) b[at + i] = (uint8_t) (code == 1 && i >= 6 ? byte(rng) % 243 : byte(rng));
+                const ggml_fp16_t h = ggml_fp32_to_fp16(scale(rng));
+                std::memcpy(b + at, &h, 2);
+            }
+        };
+        const size_t rows0 = sizeof head + (size_t) I * 2;
+        fill(rows0, dn[(size_t) g], pairs[g][0]);
+        fill(dn[(size_t) g], dn[(size_t) g] + (size_t) D * (size_t) (I / 256) * sk::superblock_bytes((sk::SkCode) pairs[g][1]),
+             pairs[g][1]);
+    }
+    // the entries: group g has g % 6 + 1 of the T tokens (a group of more than a pass's four among them)
+    std::vector<unsigned long long> gptr((size_t) G);
+    std::vector<int32_t> gstart((size_t) G + 1, 0), ent_tok, ent_dst;
+    for (int g = 0; g < G; ++g) {
+        gptr[(size_t) g] = (unsigned long long) (pool + off[(size_t) g]);
+        const int n = bench ? 1 : g % 6 + 1;
+        for (int j = 0; j < n; ++j) {
+            ent_tok.push_back((g + j) % T);
+            ent_dst.push_back((int32_t) ent_dst.size());
+        }
+        gstart[(size_t) g + 1] = (int32_t) ent_tok.size();
+    }
+    const int E = (int) ent_tok.size();
+    std::vector<float> x((size_t) T * (size_t) D);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float& v : x) v = nd(rng);
+    const size_t xq_bytes = k::native_q8_1_rows_bytes((int) D, T);
+    const size_t scr_bytes = k::native_expert_scratch_bytes(E, I);
+    const size_t fa = (((size_t) E * (size_t) I * sizeof(float)) + 255) & ~(size_t) 255;
+    unsigned long long* d_gptr = nullptr;
+    int32_t *d_gstart = nullptr, *d_ng = nullptr, *d_tok = nullptr, *d_dst = nullptr;
+    float *d_x = nullptr, *d_out = nullptr;
+    uint8_t *d_xq = nullptr, *d_scr = nullptr;
+    gpu::alloc_device(&d_gptr, (size_t) G * 8);
+    gpu::alloc_device(&d_gstart, ((size_t) G + 1) * 4);
+    gpu::alloc_device(&d_ng, 4);
+    gpu::alloc_device(&d_tok, (size_t) E * 4);
+    gpu::alloc_device(&d_dst, (size_t) E * 4);
+    gpu::alloc_device(&d_x, x.size() * 4);
+    gpu::alloc_device(&d_xq, xq_bytes);
+    gpu::alloc_device(&d_scr, scr_bytes);
+    gpu::alloc_device(&d_out, (size_t) E * (size_t) D * 4);
+    gpu::copy(d_gptr, gptr.data(), (size_t) G * 8);
+    gpu::copy(d_gstart, gstart.data(), ((size_t) G + 1) * 4);
+    gpu::copy(d_ng, &G, 4);
+    gpu::copy(d_tok, ent_tok.data(), (size_t) E * 4);
+    gpu::copy(d_dst, ent_dst.data(), (size_t) E * 4);
+    gpu::copy(d_x, x.data(), x.size() * 4);
+    k::quantize_q8_1(d_x, d_xq, D, T, k::Q81Rule::Decode, s);
+    k::NativeExpertLayout L;
+    L.sk = true;
+    L.n_embd = D;
+    L.n_ff = I;
+    const auto run = [&] { k::native_expert_grouped(L, d_gptr, d_gstart, d_ng, d_dst, d_tok, G, E, d_xq, d_scr, d_out, s); };
+    run();
+    gpu::stream_sync(s);
+    int failures = 0;
+    if (bench) {
+        const int reps = 300;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; ++r) run();
+        gpu::stream_sync(s);
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+        std::printf("sk: T 1  experts %d  entries %d  %7.1f us  (%zu bytes of blobs, %.0f a blob)\n", G, E, us,
+                    off[(size_t) G], (double) off[(size_t) G] / G);
+    } else {
+        std::vector<float> out((size_t) E * (size_t) D);
+        std::vector<uint8_t> xq(xq_bytes), hq((size_t) E * (size_t) (I / 32) * 36);
+        gpu::copy(out.data(), d_out, out.size() * 4);
+        gpu::copy(xq.data(), d_xq, xq.size());
+        gpu::copy(hq.data(), d_scr + 3 * fa, hq.size());
+        // a q8_1 block: fp16 d, fp16 sum, 32 int8
+        const auto deq = [](const uint8_t* blocks, int64_t n, std::vector<double>& v, std::vector<double>* steps) {
+            v.resize((size_t) n);
+            if (steps != nullptr) steps->resize((size_t) n);
+            for (int64_t i = 0; i < n; ++i) {
+                const uint8_t* blk = blocks + (size_t) (i / 32) * 36;
+                ggml_fp16_t dh;
+                std::memcpy(&dh, blk, 2);
+                const double d = ggml_fp16_to_fp32(dh);
+                v[(size_t) i] = d * (double) (int8_t) blk[4 + i % 32];
+                if (steps != nullptr) (*steps)[(size_t) i] = d;
+            }
+        };
+        std::vector<float> wrow((size_t) std::max(D, I));
+        std::vector<double> xh, hh, step, gu((size_t) (2 * I)), href((size_t) I);
+        double worst_h = 0.0, worst_down = 0.0;
+        int64_t off_steps = 0, n_h = 0;
+        for (int g = 0; g < G; ++g) {
+            const uint8_t* b = pool + off[(size_t) g];
+            const auto gc = (sk::SkCode) pairs[g][0], dc = (sk::SkCode) pairs[g][1];
+            const size_t gu_row = (size_t) (D / 256) * sk::superblock_bytes(gc), d_row = (size_t) (I / 256) * sk::superblock_bytes(dc);
+            const uint8_t* rows = b + sizeof(k::SkExpertHead) + (size_t) I * 2;
+            for (int e = gstart[(size_t) g]; e < gstart[(size_t) g + 1]; ++e) {
+                deq(xq.data() + (size_t) ent_tok[(size_t) e] * (size_t) (D / 32) * 36, D, xh, nullptr);
+                for (int64_t r = 0; r < 2 * I; ++r) {
+                    sk::dequant_sk_row(rows + (size_t) r * gu_row, gc, wrow.data(), (size_t) D);
+                    double acc = 0.0;
+                    for (int64_t c = 0; c < D; ++c) acc += (double) wrow[(size_t) c] * xh[(size_t) c];
+                    gu[(size_t) r] = acc;
+                }
+                for (int64_t r = 0; r < I; ++r) {
+                    ggml_fp16_t sh;
+                    std::memcpy(&sh, b + sizeof(k::SkExpertHead) + (size_t) r * 2, 2);
+                    const double gv = gu[(size_t) r];
+                    href[(size_t) r] = gv / (1.0 + std::exp(-gv)) * gu[(size_t) (I + r)] / (double) ggml_fp16_to_fp32(sh);
+                }
+                for (int64_t blk = 0; blk < I; blk += 128) {   // H128, Sylvester order, 1 / sqrt(128)
+                    double* v = href.data() + blk;
+                    for (int h = 1; h < 128; h *= 2)
+                        for (int i = 0; i < 128; i += 2 * h)
+                            for (int j = i; j < i + h; ++j) {
+                                const double a = v[j], c = v[j + h];
+                                v[j] = a + c;
+                                v[j + h] = a - c;
+                            }
+                    for (int i = 0; i < 128; ++i) v[i] *= 0.08838834764831845;
+                }
+                deq(hq.data() + (size_t) e * (size_t) (I / 32) * 36, I, hh, &step);
+                for (int64_t r = 0; r < I; ++r) {
+                    const double d = std::fabs(hh[(size_t) r] - href[(size_t) r]) / std::max(step[(size_t) r], 1e-30);
+                    worst_h = std::max(worst_h, d);
+                    off_steps += d > 0.51 ? 1 : 0;
+                    ++n_h;
+                }
+                double num = 0.0, den = 0.0;
+                for (int64_t r = 0; r < D; ++r) {
+                    sk::dequant_sk_row(b + dn[(size_t) g] + (size_t) r * d_row, dc, wrow.data(), (size_t) I);
+                    double acc = 0.0;
+                    for (int64_t c = 0; c < I; ++c) acc += (double) wrow[(size_t) c] * hh[(size_t) c];
+                    const double diff = (double) out[(size_t) ent_dst[(size_t) e] * (size_t) D + (size_t) r] - acc;
+                    num += diff * diff;
+                    den += acc * acc;
+                }
+                worst_down = std::max(worst_down, std::sqrt(num / std::max(den, 1e-30)));
+            }
+        }
+        // h: within half a quantization step, a whole one where the kernel's float sums rounded the other way (rare)
+        const bool ok = worst_h <= 1.01 && off_steps * 200 <= n_h && worst_down <= 2e-5;
+        std::printf("sk (S1.5, S2_E8P, S3_K, S4_K; %d entries): h within %.3f steps (%lld of %lld above 0.51), "
+                    "down rel %.2e  %s\n", E, worst_h, (long long) off_steps, (long long) n_h, worst_down,
+                    ok ? "ok" : "FAIL");
+        failures += ok ? 0 : 1;
+    }
+    for (void* p : {(void*) d_gptr, (void*) d_gstart, (void*) d_ng, (void*) d_tok, (void*) d_dst, (void*) d_x,
+                    (void*) d_xq, (void*) d_scr, (void*) d_out, (void*) pool})
+        gpu::free(p);
+    return failures;
+}
+
+
 int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape): an uncaught error ends the check with its message
     setvbuf(stdout, nullptr, _IONBF, 0);   // keep the trail on a crash
     if (argc == 2 && std::string(argv[1]) == "--bih3-event-bench") return benchmark_bih3_event();
@@ -1041,6 +1248,8 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape): an unca
     if (argc == 2 && std::string(argv[1]) == "--bih3-grouped") return check_bih3_grouped(strata::parity::stream());
     if (argc == 2 && std::string(argv[1]) == "--bih3-bench") return check_bih3_mmvq(strata::parity::stream(), true);
     if (argc == 2 && std::string(argv[1]) == "--bf16-embd") return check_bf16_embd(strata::parity::stream());
+    if (argc == 2 && std::string(argv[1]) == "--sk") return check_sk(strata::parity::stream(), false);
+    if (argc == 2 && std::string(argv[1]) == "--sk-bench") return check_sk(strata::parity::stream(), true);
     if (argc == 3 && std::string(argv[1]) == "--synthetic") return check_synthetic(argv[2], strata::parity::stream());
     if (argc == 3 && std::string(argv[1]) == "--synthetic-hadamard")
         return check_synthetic(argv[2], strata::parity::stream(), true);

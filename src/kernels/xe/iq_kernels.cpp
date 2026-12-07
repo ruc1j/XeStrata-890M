@@ -53,6 +53,7 @@
 #include "cuda_intrinsics.hpp"
 #include "device_target.hpp"
 #include "iq_bits.hpp"
+#include "sk_rows.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "sm70_table.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_iq_kernels
@@ -4649,12 +4650,240 @@ void native_expert_latent_a_tune(const NativeExpertLayout& L, void* stream) {
     }
 }
 
+size_t sk_expert_blob_bytes(int gu_code, int dn_code, int64_t n_embd, int64_t n_ff, size_t* dn_off) {
+    const size_t gb = (size_t) sk_rows::sb_bytes(gu_code), db = (size_t) sk_rows::sb_bytes(dn_code);
+    if (gb == 0 || db == 0 || n_embd <= 0 || n_ff <= 0 || n_embd % 256 != 0 || n_ff % 256 != 0) return 0;
+    const size_t at = sizeof(SkExpertHead) + (size_t) n_ff * 2 + (size_t) (2 * n_ff) * (size_t) (n_embd / 256) * gb;
+    if (dn_off != nullptr) *dn_off = at;
+    // (eight bytes after the last row: sk_rows.hpp's load_u64 reads the aligned words around a block's bytes)
+    return (at + (size_t) n_embd * (size_t) (n_ff / 256) * db + 8 + 15) & ~(size_t) 15;
+}
+
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
     const size_t f = (size_t) cap * (size_t) n_ff * sizeof(float);
     return 3 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
 }
 
 namespace {
+// ---------------------------------------------------------------- .strata v1.2's routed experts (Qwen4-35B-A3B)
+// A blob is SkExpertHead (iq_kernels.hpp), then the expert as upstream's file has it (src/q4lite/q4_moe.hpp): fp16
+// S_xd[n_ff], the gate rows and the up rows (n_embd values each) in the head's gu_code, and at dn_off the down rows
+// (n_ff values each) in dn_code.  The weights are stored in the rotated basis (W H128 on the columns), so the gate/up
+// rows read the rotated activation (NativeFmt's had_gu, block 128, no signs), and the down rows read
+// H128(swiglu(gate, up) / S_xd).  An expert has its own codes, so a layer mixes them: the kernels take the code from
+// the group's blob and branch on it (a work-group is one group's, so the branch is the whole work-group's).
+// XeStrata-890M: written and measured on the 890M; other devices take the same kernels (unverified there).
+template<int C> struct SplitSk {
+    struct W { int v[8]; float d; };
+    static W load(const void* blk, int, int iqs, const sk_rows::Tables* t) {
+        const sk_rows::Block32 b = sk_rows::block32<C>(static_cast<const uint8_t*>(blk), 32 * iqs, t);
+        W r{};
+        for (int j = 0; j < 8; ++j) r.v[j] = (int) b.v[j];
+        r.d = b.s;
+        return r;
+    }
+    static float apply(const W& r, const block_q8_1* bq8_1, int iqs) {
+        const block_q8_1* chunk = bq8_1 + iqs;
+        int sumi = 0;
+        for (int j = 0; j < 8; ++j) sumi = dp4a(r.v[j], get_int_b4(chunk->qs, j), sumi);
+        return r.d * low_half(chunk->ds) * (float) sumi;
+    }
+};
+template<> struct Split<kStrataSk + 1> : SplitSk<1> {};
+template<> struct Split<kStrataSk + 3> : SplitSk<3> {};
+template<> struct Split<kStrataSk + 4> : SplitSk<4> {};
+template<> struct Split<kStrataSk + 7> : SplitSk<7> {};
+template<> struct Fmt<kStrataSk + 1> : FmtOf<kStrataSk + 1, sk_rows::sb_bytes(1), 256, 8, 1> {};
+template<> struct Fmt<kStrataSk + 3> : FmtOf<kStrataSk + 3, sk_rows::sb_bytes(3), 256, 8, 1> {};
+template<> struct Fmt<kStrataSk + 4> : FmtOf<kStrataSk + 4, sk_rows::sb_bytes(4), 256, 8, 1> {};
+template<> struct Fmt<kStrataSk + 7> : FmtOf<kStrataSk + 7, sk_rows::sb_bytes(7), 256, 8, 1> {};
+
+constexpr int kSkHead = (int) sizeof(SkExpertHead);
+constexpr float kSkNorm128 = 0.08838834764831845f;   // 1 / sqrt(128)
+
+// a row's sums for the code c (sk_code_ok): seg_dot_multi of the code's type
+template<int LPR, bool APU>
+inline void sk_seg_dot(int c, const sycl::sub_group& sg, const uint8_t* row, const ContigAct& x, int n, int nb,
+                       int seg_lane, float (&s)[kEntriesPass], const sk_rows::Tables* t) {
+    using Tb = sk_rows::Tables;
+    switch (c) {
+        case 1: seg_dot_multi<kStrataSk + 1, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
+        case 3: seg_dot_multi<kStrataSk + 3, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
+        case 4: seg_dot_multi<kStrataSk + 4, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
+        default: seg_dot_multi<kStrataSk + 7, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
+    }
+}
+
+// gate/up, SwiGLU, S_xd, H128 and q8_1 in one launch: a work-group takes 128 h values of one group (gate rows r0..,
+// up rows r0.., 256 weight rows) for kEntriesPass entries at a time, the entries' q8_1 activations in local memory as
+// launch_native_gu_fused_impl has them.  Then a sub-group an entry: a lane holds values k * 32 + lane (k 0..3) of the
+// 128, the Walsh-Hadamard steps of distance 1..16 are exchanges between lanes, those of 32 and 64 are between a
+// lane's own four; each k is one q8_1 block of h.
+// NSG sub-groups a work-group (GU_ROWS; on the 890M 16 and 32 were no faster: a token's eight experts of S1.5 took
+// 125 us at 8, 134 at 16, 131 at 32).  The two tables of sk_rows.hpp are copied into local memory first.
+constexpr int kSkGuRows = 256;
+constexpr int kSkTableWords = (int) (sizeof(sk_rows::Tables) / 8);
+template<int LPR, bool APU, int NSG>
+sycl::event launch_sk_gu_fused(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                               const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
+                               const block_q8_1* xq, int64_t n_embd, int64_t n_ff, block_q8_1* hq) {
+    constexpr int RPW = kWarp / LPR, WG = NSG * kWarp;
+    static_assert(kSkGuRows % (NSG * RPW) == 0, "whole passes");
+    static_assert(kEntriesPass <= NSG, "a sub-group an entry");
+    const int xb = (int) (n_embd / 32);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> res(sycl::range<1>((size_t) kEntriesPass * kSkGuRows), h);
+        sycl::local_accessor<uint64_t, 1> tabs(sycl::range<1>((size_t) kSkTableWords), h);
+        sycl::local_accessor<sycl::int4, 1> sx4(sycl::range<1>(((size_t) kEntriesPass * xb * 9 + 3) / 4), h);   // 36-byte blocks
+        h.parallel_for(sycl::nd_range<2>({cap_groups, (size_t) (n_ff / 128) * WG}, {1, WG}),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, WG),
+                                                  sycl::reqd_sub_group_size(kWarp)]] {
+            const int g = (int) it.get_group(0);
+            if (g >= *n_groups) return;   // the whole work-group
+            const sycl::sub_group sg = it.get_sub_group();
+            const int tid = (int) it.get_local_id(1);
+            const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+            const int seg_lane = lane % LPR;
+            uint64_t* tb = tabs.template get_multi_ptr<sycl::access::decorated::no>().get();
+            {   // (read after the barrier that follows the first copy of x)
+                const auto* tsrc = reinterpret_cast<const uint64_t*>(&sk_rows::kTables);
+                for (int i = tid; i < kSkTableWords; i += WG) tb[i] = tsrc[i];
+            }
+            const auto* tp = reinterpret_cast<const sk_rows::Tables*>(tb);
+            auto* sx_v4 = sx4.template get_multi_ptr<sycl::access::decorated::no>().get();
+            int* sx = reinterpret_cast<int*>(sx_v4);
+            const auto* sxb = reinterpret_cast<const block_q8_1*>(sx_v4);
+            const uint8_t* blob = global_blob(grp_ptr[g]);
+            const int gc = (int) blob[0];
+            const size_t gu_row = (size_t) (n_embd / 256) * (size_t) sk_rows::sb_bytes(gc);
+            const auto* sxd = reinterpret_cast<const sycl::half*>(blob + kSkHead);
+            const uint8_t* rows = blob + kSkHead + (size_t) n_ff * 2;
+            const size_t up_off = (size_t) n_ff * gu_row;
+            const int nb = (int) (n_embd / 256), hb = (int) (n_ff / 32);
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            const int r0 = (int) it.get_group(1) * 128;
+            const ContigAct xs{sxb, xb};
+            for (int c0 = e0; c0 < e1; c0 += kEntriesPass) {
+                const int cn = sycl::min(kEntriesPass, e1 - c0);
+                // (the APU rows skip this barrier, as launch_native_gu_fused_impl's: the pass before reads res only)
+                if constexpr (!APU) sycl::group_barrier(it.get_group());
+                for (int j = 0; j < cn; ++j) {
+                    const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+                    if (xb % 4 == 0 && (((uintptr_t) src) & 15u) == 0u) {
+                        const int n4 = xb * 9 / 4;
+                        const auto* s4 = reinterpret_cast<const sycl::int4*>(src);
+                        sycl::int4* d4 = sx_v4 + (size_t) j * n4;
+                        for (int i = tid; i < n4; i += WG) d4[i] = s4[i];
+                    } else {
+                        for (int i = tid; i < xb * 9; i += WG) sx[j * xb * 9 + i] = src[i];
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                for (int p = 0; p < kSkGuRows / (NSG * RPW); ++p) {
+                    const int i = (p * NSG + warp) * RPW + lane / LPR;   // gate row r0 + i, or up row r0 + i - 128
+                    const uint8_t* wr = rows + (i < 128 ? (size_t) 0 : up_off) + (size_t) (r0 + i % 128) * gu_row;
+                    float s[kEntriesPass];
+                    sk_seg_dot<LPR, APU>(gc, sg, wr, xs, cn, nb, seg_lane, s, tp);
+                    if (seg_lane == 0) {
+#pragma unroll
+                        for (int j = 0; j < kEntriesPass; ++j)
+                            if (j < cn) res[j * kSkGuRows + i] = s[j];
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (warp < cn) {   // entry c0 + warp's 128 values of h
+                    float hv[4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int v = k * 32 + lane;
+                        hv[k] = canon::silu_mul(res[warp * kSkGuRows + v], res[warp * kSkGuRows + 128 + v]) /
+                                (float) sxd[r0 + v];
+                    }
+                    for (uint32_t d = 1; d < 32; d *= 2) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const float o = strata_shfl_xor(sg, hv[k], (int) d);
+                            hv[k] = ((uint32_t) lane & d) != 0 ? o - hv[k] : hv[k] + o;
+                        }
+                    }
+                    const float a0 = hv[0] + hv[1], a1 = hv[0] - hv[1], a2 = hv[2] + hv[3], a3 = hv[2] - hv[3];
+                    hv[0] = a0 + a2; hv[1] = a1 + a3; hv[2] = a0 - a2; hv[3] = a1 - a3;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        auto* y = reinterpret_cast<uint8_t*>(hq + (size_t) (c0 + warp) * hb + (size_t) (r0 / 32 + k));
+                        q8act::q8_1_block<q8act::Canon<32>>(sg, hv[k] * kSkNorm128, y, lane);
+                    }
+                }
+            }
+        });
+    });
+}
+
+// down: launch_native_down_impl's rows with the group's code
+template<int LPR, bool APU>
+sycl::event launch_sk_down(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                           const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                           const block_q8_1* hq, int64_t n_embd, int64_t n_ff, float* out) {
+    constexpr int RPW = kWarp / LPR;
+    const size_t xgroups = (size_t) ((n_embd + (int64_t) 8 * RPW - 1) / ((int64_t) 8 * RPW));
+    return q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<uint64_t, 1> tabs(sycl::range<1>((size_t) kSkTableWords), h);
+    h.parallel_for(sycl::nd_range<2>({cap_groups, xgroups * 8 * kWarp}, {1, (size_t) 8 * kWarp}),
+                          [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, 8 * kWarp),
+                                                     sycl::reqd_sub_group_size(kWarp)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+        uint64_t* tb = tabs.template get_multi_ptr<sycl::access::decorated::no>().get();
+        {
+            const auto* tsrc = reinterpret_cast<const uint64_t*>(&sk_rows::kTables);
+            for (int i = (int) it.get_local_id(1); i < kSkTableWords; i += 8 * kWarp) tb[i] = tsrc[i];
+        }
+        sycl::group_barrier(it.get_group());
+        const auto* tp = reinterpret_cast<const sk_rows::Tables*>(tb);
+        const int r0 = ((int) it.get_group(1) * 8 + warp) * RPW;
+        if (r0 >= n_embd) return;                                          // the whole sub-group
+        const int r = r0 + lane / LPR, seg_lane = lane % LPR;
+        const bool valid = r < n_embd;
+        const int nb = valid ? (int) (n_ff / 256) : 0, hb = (int) (n_ff / 32);
+        for (int g = (int) it.get_group(0); g < *n_groups; g += (int) it.get_group_range(0)) {
+            const uint8_t* blob = global_blob(grp_ptr[g]);
+            const auto* head = reinterpret_cast<const SkExpertHead*>(blob);
+            const int dc = (int) head->dn_code;
+            const size_t d_row = (size_t) (n_ff / 256) * (size_t) sk_rows::sb_bytes(dc);
+            const uint8_t* wr = blob + head->dn_off + (size_t) (valid ? r : 0) * d_row;
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; e += kEntriesPass) {
+                const int n = sycl::min(kEntriesPass, e1 - e);
+                const ContigAct xs{hq + (size_t) e * hb, hb};
+                float s[kEntriesPass];
+                sk_seg_dot<LPR, APU>(dc, sg, wr, xs, n, nb, seg_lane, s, tp);
+                if (valid && seg_lane == 0) {
+#pragma unroll
+                    for (int j = 0; j < kEntriesPass; ++j)
+                        if (j < n) out[(size_t) ent_dst[e + j] * n_embd + r] = s[j];
+                }
+            }
+        }
+    });
+    });
+}
+
+template<bool APU>
+void sk_expert_grouped_rows(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                            int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out,
+                            void* stream, sycl::queue& q) {
+    // (native_expert_scratch_bytes' layout: the q8_1 h after three float planes this path does not write)
+    const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
+    block_q8_1* hq = reinterpret_cast<block_q8_1*>((uint8_t*) scratch + 3 * fa);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    const size_t cgs = (size_t) cap_groups;
+    launch_sk_gu_fused<gu_lpr<APU>(), APU, GU_ROWS>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L.n_embd, L.n_ff, hq);
+    const sycl::event e = launch_sk_down<STRATA_DOWN_SMALL_LPR, APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq,
+                                                                    L.n_embd, L.n_ff, out);
+    sync_if_needed(stream, e, "native_expert_grouped");
+}
+
 template<bool APU>
 void expert_grouped_rows(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
@@ -4817,6 +5046,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t grid_groups, int mode8_override) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     auto& q = queue_for(stream);   // in order: the launches below follow one another
+    if (L.sk) {   // .strata v1.2's experts: their own two launches (the grids a row per possible group)
+        if (apu_rows(q))
+            sk_expert_grouped_rows<true>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                         x_q8_1, scratch, out, stream, q);
+        else
+            sk_expert_grouped_rows<false>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                          x_q8_1, scratch, out, stream, q);
+        return;
+    }
     if (apu_rows(q))
         expert_grouped_rows<true>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1,
                                   scratch, out, stream, grid_groups, mode8_override, q);

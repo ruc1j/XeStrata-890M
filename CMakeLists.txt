@@ -2555,6 +2555,8 @@ if(STRATA_NATIVE_EXPERTS)
     # the BF16 token embedding (--embd-gguf) gathered and dequantized bit for bit: synthetic, so in CTest
     add_test(NAME native_expert_parity_bf16_embd COMMAND native_expert_parity --bf16-embd)
     # bih3 R1Q2 matrix rows, K=2..14, against the scalar CPU reference
+    add_test(NAME native_expert_parity_sk COMMAND native_expert_parity --sk)
+    set_tests_properties(native_expert_parity_sk PROPERTIES TIMEOUT 120)
     add_test(NAME native_expert_parity_bih3_mmvq COMMAND native_expert_parity --bih3-mmvq)
     set_tests_properties(native_expert_parity_bih3_mmvq PROPERTIES TIMEOUT 120)
     add_test(NAME native_expert_parity_bih3_grouped COMMAND native_expert_parity --bih3-grouped)
