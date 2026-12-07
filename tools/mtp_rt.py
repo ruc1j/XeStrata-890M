@@ -27,8 +27,7 @@ from _paths import add_gguf_py  # noqa: E402
 add_gguf_py()
 import gguf  # noqa: E402
 
-H, FF, NE = 2560, 640, 512
-BLOB = 3 * (H * FF * 18 // 64)
+H, FF = 2560, 640           # Flash-Next's hidden and expert width: blob_of's defaults (main() reads the file's own)
 Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
       "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
       "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"}
@@ -73,10 +72,14 @@ def main() -> int:
     tens = {t.name: t for t in r.tensors}
     gu = np.asarray(tens["mtp.layers.0.mlp.experts.gate_up_proj"].data)
     dn = np.asarray(tens["mtp.layers.0.mlp.experts.down_proj"].data)
-    assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
+    # The sizes come from the tensors (gu: [ne, 2*ff, row], dn: [ne, h, row]): Flash-Next's 512 / 640 / 2560 above, or
+    # another model's (upstream 30c86c596; Qwen4-35B-A3B's are 256 / 512 / 2048).
+    ne, ff, h = int(gu.shape[0]), int(gu.shape[1]) // 2, int(dn.shape[1])
+    # Q2_0 rows: 64-element blocks of 18 bytes (Flash-Next: 720 = 2560/64*18 and 180 = 640/64*18)
+    assert gu.shape == (ne, 2 * ff, h // 64 * 18) and dn.shape == (ne, h, ff // 64 * 18), (gu.shape, dn.shape)
     with open(out / "experts.bin", "wb") as f:
-        for e in range(NE):
-            f.write(blob_of(gu[e], dn[e]))
+        for e in range(ne):
+            f.write(blob_of(gu[e], dn[e], h, ff))
     lines = []
     off = 0
     with open(out / "dense.bin", "wb") as f:
@@ -105,7 +108,7 @@ def main() -> int:
             lines.append(f"{short} {kind} {rows} {cols} {off} {len(raw)}")
             off += len(raw)
     (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"experts.bin {NE * BLOB} B, dense.bin {off} B, {len(lines)} tensors -> {out}")
+    print(f"experts.bin {ne * 3 * (h * ff * 18 // 64)} B, dense.bin {off} B, {len(lines)} tensors -> {out}")
     for line in lines:
         print("  " + line)
     return 0
