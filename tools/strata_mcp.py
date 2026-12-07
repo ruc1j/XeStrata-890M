@@ -1173,8 +1173,10 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                         "description": "let the model read images (~0.9 GB more download). Default yes where "
                                        "the model can read them: yes = the reader for this card (the CPU under 24 GB "
                                        "of VRAM, the GPU from 24 GB), gpu / cpu = that reader, no = text only"},
-             "kv": {"type": "string", "enum": ["int8", "q4_0", "k8v4"],
-                    "description": "KV cache precision above 8K context (default int8)"},
+             # setup.py's --kv choices (OPTIONS "kv"; tools/test_strata_mcp.py holds the two together): with three of
+             # them here, fp16 ended in "kv must be one of ..." before setup ran (upstream ac19e898d)
+             "kv": {"type": "string", "enum": ["i6r", "i4r", "int8", "q4_0", "k8v4", "fp16"],
+                    "description": "KV cache precision above 8K context (default: what setup picks for the GPU)"},
              "gpu": {"type": "integer", "minimum": 0, "maximum": 63,
                      "description": "the Intel GPU, numbered in PCI order as setup --check lists them (default: "
                                     "the one with the most VRAM)"},

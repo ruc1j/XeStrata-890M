@@ -591,6 +591,18 @@ class Helpers(unittest.TestCase):
                    if f["family"] == "unsloth")
         self.assertEqual({x["model"]: x["on_this_pc"] for x in fam["sizes"]}["UD-IQ4_XS"], "may run slower")
 
+    def test_every_kv_format_setup_takes_reaches_setup(self):
+        # the schema listed int8, q4_0 and k8v4 only, so fp16 ended in `kv must be one of ...` before setup ran
+        # (upstream ac19e898d): the enum is setup's own list of --kv choices
+        s = M.Strata(HERE.parent)
+        models, families, contexts, _src = s.tables()
+        tool = next(t for t in M.tool_defs(models, families, contexts) if t["name"] == "strata_install")
+        schema = tool["inputSchema"]
+        words = [c[0] for c in next(o for o in s.setup_module().OPTIONS if o["name"] == "kv")["choices"]]
+        self.assertEqual(schema["properties"]["kv"]["enum"], words)
+        for word in words:
+            M.check_schema(schema, {"kv": word})          # raises ToolError for a word the schema refuses
+
     def test_recommendation_follows_ram(self):
         s = M.Strata(HERE.parent)
         gpu = [{"index": 0, "name": "x", "vram_gb": 24.0, "usable": True, "vendor": "intel"}]
