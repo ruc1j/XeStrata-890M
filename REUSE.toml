@@ -219,3 +219,17 @@ path = ["third_party/main/ernie-5.5/encoding_ernie.py", "third_party/main/ernie-
         "third_party/main/ernie-5.5/LICENSE"]
 SPDX-FileCopyrightText = "2026 Baidu (https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)"
 SPDX-License-Identifier = "Apache-2.0"
+
+# Qwen's own files of Qwen4-35B-A3B, unchanged (PROVENANCE.md), and the prompts its reference encoder wrote for upstream
+# Strata's cases, which upstream keeps under the same license (its notices/QWEN4-35B-A3B-APACHE-2.0.txt)
+[[annotations]]
+path = ["third_party/main/qwen4-35b-a3b/chat_template.jinja", "third_party/main/qwen4-35b-a3b/tokenizer_config.json",
+        "third_party/main/qwen4-35b-a3b/generation_config.json", "third_party/main/qwen4-35b-a3b/LICENSE"]
+SPDX-FileCopyrightText = "2026 Alibaba Cloud (https://huggingface.co/Qwen/Qwen4-35B-A3B)"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = ["third_party/main/qwen4-35b-a3b/golden.json"]
+SPDX-FileCopyrightText = ["2026 Alibaba Cloud (https://huggingface.co/Qwen/Qwen4-35B-A3B)",
+                          "2026 Niko1221 and the Strata contributors"]
+SPDX-License-Identifier = "Apache-2.0"

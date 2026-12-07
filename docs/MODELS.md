@@ -155,6 +155,13 @@ On the Radeon 890M (UD-IQ4_XS, all 10,240 expert slots in RAM), decode was 42.8 
 (6 chats, greedy, 200 tokens), and prefill 581 tok/s at 6,794 tokens and 559 tok/s at 27,264 tokens.  With MTP, about
 half of the tokens came from accepted drafts, and the greedy answers are the same as without MTP.
 
+serve recognises Qwen4-35B-A3B from the pack's chat template.  That template takes only the efforts off, low, high and
+xhigh, so a request's `medium` is read as `high` and `max` as `xhigh`.
+The levels shown in the web page and `/health` are none, low, high and max, with high the default.
+A request that names no sampling gets the model card's values (thinking: temperature 1.0, top_p 0.95, top_k 20; not
+thinking: 0.7, 0.8, 20 with presence_penalty 1.5).
+The config's `"effort_position": "end"` is not used for this model.
+
 ## Image, video, and translation models
 
 - **Image generation, editing, and SVG:** Qwen-Image-2.1, Mage-Flow, MageTrail, HunyuanImage 3.0, MOSS-Image, Anima,

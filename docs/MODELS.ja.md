@@ -119,6 +119,11 @@ Thinking Machines の 1.8B 稼働モデル（128 エキスパート、3 周ル�
 Radeon 890M（UD-IQ4_XS、エキスパートの 10,240 枠すべてを RAM に置く）では、decode が MTP ありで 42.8 tok/s、なしで 30.1 tok/s（6 つの会話、greedy、200 トークン）、
 prefill が 6,794 トークンで 581 tok/s、27,264 トークンで 559 tok/s でした。MTP ありでは、出したトークンの半分ほどが下書きから採用され、greedy の答えは MTP なしと同じです。
 
+serve は、pack のチャットテンプレートから Qwen4-35B-A3B を見分けます。このテンプレートが受ける思考の深さは off、low、high、xhigh だけなので、要求の `medium` は `high` に、`max` は `xhigh` に読み替えます。
+画面と `/health` に出る段階は none、low、high、max で、既定は high です。
+サンプリングを指定しない要求には、モデルカードの値を使います（思考ありは temperature 1.0、top_p 0.95、top_k 20、思考なしは 0.7、0.8、20 と presence_penalty 1.5）。
+設定の `"effort_position": "end"` は、このモデルでは使われません。
+
 ## 画像・動画・翻訳モデル
 
 - **画像生成・編集・SVG**: Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima、P-H3-Image（Mode C 既定 ON）、Nemotron-Labs-Image-30B-A3B（英語特化・NVIDIA 非商用）、Tools タブの **Unlimited-SVG**（MIT）。詳細は [IMAGE.ja.md](IMAGE.ja.md)。

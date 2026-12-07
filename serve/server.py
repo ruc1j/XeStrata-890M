@@ -88,6 +88,7 @@ from serve import downgrades  # noqa: E402
 from serve import model_terms  # noqa: E402
 from serve import notices  # noqa: E402
 from serve import envvars, ernie5_5_kind, inkling_dialect, inkling_kind  # noqa: E402
+from serve import qwen4_dialect  # noqa: E402
 from serve import autotune  # noqa: E402
 from serve import search as search_api  # noqa: E402
 from serve import skills as skills_api  # noqa: E402
@@ -5205,6 +5206,11 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
     if pos == "start":
         return None
+    if qwen4_dialect.config_is_qwen4(cfg):
+        # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, at
+        # every level, default high) and the prompt must be exactly the template's, so the level never moves to the
+        # end (upstream 2a1cf5423); EFFORT_TEXT's sentences are Qwen3.8-Flash-Next's
+        return None
     try:
         with open(exe, "rb") as f:
             known = b"--tail-role-token" in f.read()
@@ -7476,12 +7482,15 @@ class Service:
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         default_effort = not off and effort in (None, "", "xhigh", "high")
+        # Qwen4-35B-A3B's level stays in its template's first system turn (effort_end_args): the template the server
+        # renders decides, also where the engine was started with the flag
+        effort_end = self.effort_end and not getattr(self.template, "qwen4", False)
         # a client's transient reminder as the LAST user message (trailing_reminder) goes into the trailing system
         # turn as well, so the checkpoint in front of it covers the conversation and the next turn reuses it
-        reminder = trailing_reminder(messages) if self.effort_end else None
+        reminder = trailing_reminder(messages) if effort_end else None
         if reminder is not None:
             messages = messages[:-1]
-        if not self.effort_end or (reminder is None and default_effort):
+        if not effort_end or (reminder is None and default_effort):
             return self.template.render(messages, tools=tools, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "reasoning")}
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
@@ -7948,8 +7957,9 @@ class Service:
             effort = kwargs.get("reasoning_effort")
             off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "reasoning")}
-                  if self.effort_end and (getattr(self, "inkling", False) or off
-                                          or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+                  if self.effort_end and not getattr(self.template, "qwen4", False)
+                  and (getattr(self, "inkling", False) or off or effort not in (None, "", "xhigh", "high"))
+                  else dict(kwargs))
             kw["add_generation_prompt"] = False
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
@@ -15562,6 +15572,10 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.8-Flash-Next (and Gyro, the same base model)
     "qwen4exp": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
                  "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    # Qwen4-35B-A3B (the q4_lite shape of qwen4exp): upstream ead77d885's two sets; the thinking one is the model's
+    # generation_config.json (third_party/main/qwen4-35b-a3b)
+    "qwen4exp_q4_lite": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+                         "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
     # Qwen3.6-35B-A3B and Qwen3.5-9B: the general-task sets (the cards' precise-coding set is temperature 0.6,
     # presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
@@ -15593,17 +15607,20 @@ MODEL_CARD_SAMPLING = {
 GREEDY_FOR_DRAFTS = ("qwen35moe",)
 
 
-def card_family(cfg: dict) -> str | None:
+def card_family(cfg: dict, template=None) -> str | None:
     """Which MODEL_CARD_SAMPLING set a config's model takes: Qwen3.8-Flash-Next and its variants (Swift, Gyro: upstream
     gives every qwen4exp file the set, "qwen4exp"), Qwen3.6-35B-A3B and Qwen3.5-9B ("qwen35moe"), HauhauCS's Qwen3.5-9B
     ("hauhaucs"), Ornith-1.5 ("ornith"), dealignai's Ornith-1.5 ("dealignai"), GLM-5.3-Flash ("glm5"),
     Inkling-2-Mini ("inkling2_loop"); None for llm-jp (its card names no sampling), which stays greedy unless the
     request or the config's `sampling` block says otherwise.  By the model's name (setup's served_name, or its name
-    before 2026-11-09), as the architecture alone does not tell Qwen3.6 from Ornith."""
+    before 2026-11-09), as the architecture alone does not tell Qwen3.6 from Ornith; Qwen4-35B-A3B
+    ("qwen4exp_q4_lite") by its chat template (`template`, the server's ChatTemplate), whatever the config names it."""
     if ernie5_5_kind.is_ernie5_5(cfg):
         return ernie5_5_kind.ARCH
     if inkling_kind.is_inkling(cfg):
         return "inkling2_loop"
+    if getattr(template, "qwen4", False):
+        return "qwen4exp_q4_lite"
     name = str(cfg.get("model_name") or "qwen3.8-flash-next").lower()
     if "ernie" in name:
         return ernie5_5_kind.ARCH
@@ -16339,7 +16356,7 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         svc.tokenizer_dir = str(tpath.resolve())
     svc.public_urls = True                             # #28: a request's image URL only from a public address
     if a.engine == "xestrata" and not image_only:       # the model card's sampling when nothing else is said
-        svc.model_arch = card_family(cfg)
+        svc.model_arch = card_family(cfg, template)
     svc.answer_room = cfg.get("answer_room") is not False
     svc.mtp_greedy = cfg.get("mtp_greedy") is True and "--mtp" in eargs   # opt-in, off by default
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default

@@ -16,3 +16,7 @@ tests/data/native_experts/** -text
 
 # vendored KaTeX: the files are hashed byte for byte (PROVENANCE.json), never convert their line endings.
 third_party/main/katex/** -text
+
+# Qwen's own Qwen4-35B-A3B files: hashed byte for byte (PROVENANCE.md) and CRLF as Qwen publishes them, so the *.jinja
+# rule above must not reach the template.
+third_party/main/qwen4-35b-a3b/** -text

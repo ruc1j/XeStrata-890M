@@ -35,6 +35,7 @@ from urllib.parse import unquote
 import jinja2
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from serve import envvars
+from serve import qwen4_dialect
 
 LOGGER = logging.getLogger(__name__)
 # The earlier turns' thinking kept where a template drops it unless asked (Qwen3.6-35B-A3B's preserve_thinking; the
@@ -102,15 +103,18 @@ class ChatTemplate:
         self.inkling = "<|content_invoke_tool_json|>" in self.source
         # GigaChat 4's template switches reasoning with `reasoning` (default True) rather than `enable_thinking`
         self.reasoning_switch = "if reasoning is not defined" in self.source
+        # Qwen4-35B-A3B's template (serve/qwen4_dialect.py): its efforts are off, low, high and xhigh, and it raises
+        # on medium, which Qwen3.8-Flash-Next's takes
+        self.qwen4 = qwen4_dialect.is_qwen4_template(self.source)
         self.caps = self._detect_caps()
         self.thinking = self._thinking_levels()
 
     def _thinking_levels(self) -> dict:
         """The thinking levels this template takes, by their own names, and the one a request that names none gets
         (/health's "thinking", the web page's buttons): GLM-5.3-Flash's low, high and max; Harmony's (llm-jp-4.1's)
-        low, medium and high, medium its default; Qwen3.8-Flash-Next's low, medium and high (xhigh); Inkling-2-Mini's
-        none, low, medium and high with low default; a template that only turns its thinking on and off, on; none at
-        all, no levels."""
+        low, medium and high, medium its default; Qwen3.8-Flash-Next's low, medium and high (xhigh); Qwen4-35B-A3B's
+        low, high and max (xhigh), high its default; Inkling-2-Mini's none, low, medium and high with low default; a
+        template that only turns its thinking on and off, on; none at all, no levels."""
         if self.inkling:
             from serve import inkling_dialect
             return {"levels": ["none", "low", "medium", "high"], "default": inkling_dialect.normalize_effort(None)}
@@ -118,6 +122,8 @@ class ChatTemplate:
             return {"levels": ["none", "low", "high", "max"], "default": "max"}
         if self.harmony:
             return {"levels": ["none", "low", "medium", "high"], "default": "medium"}
+        if self.qwen4:                     # no medium; max is the template's xhigh (EFFORT)
+            return {"levels": ["none", "low", "high", "max"], "default": "high"}
         if "reasoning_effort" in self.source:
             return {"levels": ["none", "low", "medium", "high"], "default": "high"}
         if "enable_thinking" in self.source or self.reasoning_switch:
@@ -160,6 +166,8 @@ class ChatTemplate:
             kwargs = {**kwargs, "reasoning_effort": {"low": "low", "medium": "high", "high": "high"}.get(str(effort))}
         elif self.harmony and kwargs.get("reasoning_effort") == "xhigh":   # Harmony's efforts: low, medium and high
             kwargs = {**kwargs, "reasoning_effort": "high"}
+        elif self.qwen4:                   # its efforts: off, low, high (the default) and xhigh; medium is high
+            kwargs = qwen4_dialect.template_kwargs(kwargs)
         if self.reasoning_switch and "reasoning" not in kwargs and "enable_thinking" in kwargs:
             kwargs = {**kwargs, "reasoning": kwargs["enable_thinking"] is not False}
         text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
