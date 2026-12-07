@@ -269,6 +269,32 @@ class SetupIntegration(unittest.TestCase):
         other = dict(written, args=CAL.with_arg(written["args"], "--max-context", "131072"))
         self.assertIsNone(self.S.saved_calibration(other))
 
+    def test_a_calibration_carries_its_engine_and_another_engine_does_not_get_it(self):
+        # upstream 2ecab0153: a measurement made on an older engine was applied after every update
+        exe = Path(self.tmp.name) / "xestrata-engine"
+        exe.write_bytes(b"\0junk\0engine=xe0.2.25-1\nmodel=\0")
+        cfg_path = Path(self.tmp.name) / "xestrata-q2_0.json"
+        cfg = {"exe": str(exe), "args": list(BASE), "model_name": "qwen3.8-flash-next-q2_0"}
+        cfg_path.write_text(json.dumps(cfg))
+        CAL.run = lambda c, say=print, start_engine=None: {"settings": {"--pcie-frac": "0.20"},
+                                                           "report": {"tok_s": 61.2}}
+        self.assertTrue(self.S.calibrate_config(cfg_path))
+        saved = self.S.saved_calibration(cfg)
+        self.assertEqual(saved["engine"], "xe0.2.25-1")
+        self.assertIsNone(self.S.calibration_stale(saved, self.S.calibration_engine(cfg)))
+        exe.write_bytes(b"engine=xe0.2.28-1\n")
+        why = self.S.calibration_stale(saved, self.S.calibration_engine(cfg))
+        self.assertIn("xe0.2.25-1", why)
+        self.assertIn("xe0.2.28-1", why)
+
+    def test_a_calibration_with_no_engine_is_an_older_one_and_an_unreadable_engine_judges_nothing(self):
+        entry = {"settings": {"--pcie-frac": "0.20"}, "date": "2026-11-01"}
+        self.assertIn("earlier engine", self.S.calibration_stale(entry, "xe0.2.28-1"))
+        self.assertIsNone(self.S.calibration_stale(entry, None))
+        self.assertIsNone(self.S.calibration_stale(None, "xe0.2.28-1"))
+        self.assertIsNone(self.S.calibration_engine({"exe": str(Path(self.tmp.name) / "no-such-engine")}))
+        self.assertIsNone(self.S.calibration_engine({}))
+
     def test_failed_calibration_keeps_defaults(self):
         cfg_path = Path(self.tmp.name) / "xestrata-q2_0.json"
         cfg_path.write_text(json.dumps({"exe": "x", "args": list(BASE), "model_name": "m"}))

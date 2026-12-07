@@ -10206,9 +10206,11 @@ def calibrate_config(cfg_path: Path) -> bool:
     cfg["args"] = CAL.apply(cfg["args"], res["settings"])
     write_config(cfg_path, cfg)
     st = load_settings()
+    engine = calibration_engine(cfg)                   # the engine it was measured on: another one does not get it
     st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": res["settings"],
                                                            "tok_s": res["report"].get("tok_s"),
-                                                           "date": time.strftime("%Y-%m-%d")}
+                                                           "date": time.strftime("%Y-%m-%d"),
+                                                           **({"engine": engine} if engine else {})}
     save_settings(st)
     if res["settings"]:
         ok("tuned for this PC: " + ", ".join(f"{k} {v}" for k, v in res["settings"].items())
@@ -10254,6 +10256,32 @@ def bench_config(cfg_path: Path, data: Path, verbose: bool, original: str | None
 def saved_calibration(cfg: dict) -> dict | None:
     """The settings an earlier calibration found for this PC and model, if any."""
     return saved_for("calibration", cfg)
+
+
+def calibration_engine(cfg: dict) -> str | None:
+    """The engine a calibration belongs to: the version the config's engine carries (xe<upstream>-<revision>, the
+    `engine=` line compiled into the binary).  None when it cannot be read; nothing is judged then."""
+    exe = cfg.get("exe")
+    if not isinstance(exe, str) or not exe:
+        return None
+    try:
+        m = re.search(rb"engine=((?:xe)?\d+(?:\.\d+)+(?:-\d+)?)\n", Path(exe).read_bytes())
+    except OSError:
+        return None
+    return m.group(1).decode() if m else None
+
+
+def calibration_stale(entry: dict | None, engine: str | None) -> str | None:
+    """Why a saved calibration `entry` is not applied on its own to the engine `engine` (calibration_engine), or None
+    when it may be (upstream 2ecab0153: a measurement made on an older engine was applied on every setup run after
+    an update, whatever the new engine's defaults).  An entry that names no engine was measured on an earlier one."""
+    if not entry or not engine:
+        return None
+    mine = entry.get("engine")
+    if mine == engine:
+        return None
+    old = f"engine {mine}" if isinstance(mine, str) and mine else "an earlier engine"
+    return f"the tuning saved for this PC was measured on {old}; this engine is {engine}"
 
 
 def repoint_engine(cfg_path: Path, cfg: dict) -> dict:
@@ -12207,6 +12235,11 @@ def finish_setup(a, cfg: dict, tag: str, port: int, adopted: Path | None, images
         cfg["route_tail_skip_default"] = route_tail_skip_value(a.route_tail_skip)
     keep_old_names(cfg, cfg_path if cfg_path.is_file() else adopted)
     cal = saved_calibration(cfg) if tune else None
+    stale = calibration_stale(cal, calibration_engine(cfg)) if cal is not None else None
+    if stale:                                          # (what the person wrote into the config is never touched here)
+        warn(f"{stale}, so it is not used now. Measure again with {SETUP_CMD} --calibrate (about 15-30 minutes); "
+             "this version's defaults are used meanwhile")
+        cal = None
     if cal is not None:
         sys.path.insert(0, str(ROOT / "tools"))
         import calibrate as CAL
