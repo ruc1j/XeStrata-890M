@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # the checkout, for serve/envvars.py
@@ -151,6 +152,7 @@ def get(url, start=None, end=None, retries=6):
     once (NetFailure); once bytes came, a failed range is tried `retries` times (#3214, Strata's form).  The CDN address
     gets one connection try: a failure there asks the original address again."""
     for attempt in range(retries):
+        counted = 0        # bytes of this try already in the progress line (taken back when the try fails)
         try:
             used = _final(url)
             req = urllib.request.Request(used, headers={"User-Agent": "xestrata-mtp-fetch"})
@@ -160,22 +162,39 @@ def get(url, start=None, end=None, retries=6):
                                         tries=1 if used != url else 2, check_memory=not _ANY_BYTES[0]) as r:
                 if start is not None:
                     check_range(r.status, r.headers.get("Content-Range"), start, end)
-                data = r.read()
+                progress = _PROGRESS[0]
+                if progress is None or start is None:
+                    data = r.read()
+                else:
+                    # the progress line counts bytes as they arrive, not when a whole range is done: a 16 MiB range at
+                    # 40 KB/s takes 7 minutes, and a line that moved only then looked like a hang (upstream 0011cf3d3)
+                    buf = bytearray()
+                    while True:
+                        block = r.read(256 << 10)
+                        if not block:
+                            break
+                        buf += block
+                        counted += len(block)
+                        progress.add(len(block))
+                    data = bytes(buf)
                 landed = getattr(r, "geturl", lambda: url)()
             if start is not None and len(data) != end - start + 1:
                 raise IOError("short range read: %d of %d" % (len(data), end - start + 1))
+            counted = 0    # the range is whole: its bytes stay counted
             if used == url and landed and landed != url:
                 with _cdn_lock:
                     _cdn[url] = (landed, time.monotonic() + CDN_TTL)
             _ANY_BYTES[0] = True
             return data
         except download_core.NetFailure:   # the rule's window is spent before any answer: no retry (serve/download.py)
+            _uncount(counted)
             with _cdn_lock:
                 _cdn.pop(url, None)
             if not _ANY_BYTES[0] or attempt == retries - 1:
                 raise
             time.sleep(min(2 ** attempt, 16))
         except Exception as e:  # network errors are retried, then surfaced
+            _uncount(counted)
             with _cdn_lock:
                 _cdn.pop(url, None)
             if attempt == retries - 1 or permanent_http_error(e):
@@ -184,21 +203,40 @@ def get(url, start=None, end=None, retries=6):
             print("retry %s: %s" % (url, e), file=sys.stderr)
 
 
+_PROGRESS: list = [None]    # the Progress of this fetch: get() counts the bytes of a range as they arrive
+
+
+def _uncount(n):
+    """A failed try's bytes leave the progress line again (the try is asked for again from its start)."""
+    if n and _PROGRESS[0] is not None:
+        _PROGRESS[0].add(-n)
+
+
 class Progress:
     """One line a couple of seconds, `MTP draft layer: 1.23 / 5.04 GB (24%)`: the form
     of setup's own download line, so the app's progress parser (tools/strata_mcp.py
-    install_progress) shows it.  `done` counts what an earlier run already has."""
+    install_progress) shows it.  `done` counts what an earlier run already has.  Bytes are added as they arrive
+    (get()), so the line moves while a slow range is still coming; `last_byte` is what the StallNote reads."""
     LABEL = "MTP draft layer"
 
-    def __init__(self, total, done=0, every=2.0, out=None):
+    def __init__(self, total, done=0, every=2.0, out=None, clock=time.monotonic):
         self.total, self.done, self.every, self.out = total, done, every, out or sys.stderr
+        self.clock = clock
         self.last = 0.0
+        self.last_byte = clock()
         self.lock = threading.Lock()
 
     def add(self, n):
         with self.lock:
             self.done += n
+            if n > 0:
+                self.last_byte = self.clock()
             self.show()
+
+    def set(self, done):
+        """What is on the disk, after a try that lost ranges it had read ahead (they were counted as they came)."""
+        with self.lock:
+            self.done = done
 
     def show(self, force=False):
         now = time.monotonic()
@@ -207,8 +245,39 @@ class Progress:
         self.last = now
         if self.total > 0:
             done = max(0, min(self.done, self.total))
-            print("  %s: %6.2f / %.2f GB (%d%%)" % (self.LABEL, done / 1e9, self.total / 1e9, 100 * done // self.total),
-                  file=self.out, flush=True)
+            # rounded down: never 100% before the last byte (setup.py's progress_figures)
+            pct = 100 if done >= self.total else min(99, 100 * done // self.total)
+            gb = self.total / 1e9 if done >= self.total else int(done / 1e7) / 100
+            print("  %s: %6.2f / %.2f GB (%d%%)" % (self.LABEL, gb, self.total / 1e9, pct), file=self.out, flush=True)
+
+
+STALL_SAY_S = 30.0          # no byte for this long: a line says so (once a minute)
+
+
+class StallNote(threading.Thread):
+    """Says so when no byte has come for STALL_SAY_S seconds, once a minute (upstream 0011cf3d3's watchdog, #7918:
+    hours of a silent line on a throttled host).  It only says so: upstream also ends a fetch that crawls or stalls
+    for good, because its draft layer is optional; XeStrata's setup stops without the layer, so the fetch goes on."""
+
+    def __init__(self, progress, source, every=5.0, out=None):
+        super().__init__(daemon=True, name="mtp-stall-note")
+        self.p, self.source, self.every, self.out = progress, source, every, out or sys.stderr
+        self.stop = threading.Event()
+        self.said = -1e9
+
+    def check(self):
+        now = self.p.clock()
+        idle = now - self.p.last_byte
+        if idle < STALL_SAY_S or now - self.said < 60:
+            return None
+        self.said = now
+        words = "no data for %d s from %s: the connection is stalled; it keeps trying" % (idle, self.source)
+        print("  [!]  %s" % words, file=self.out, flush=True)
+        return words
+
+    def run(self):
+        while not self.stop.wait(self.every):
+            self.check()
 
 
 def lock_folder(out, wait=900.0):
@@ -328,6 +397,17 @@ def pinned():
     return REVISION == PINNED_REVISION and REPO != OTHER_REPO
 
 
+def pick_chunk(nbytes, workers):
+    """The size of one range request.  Many small ranges cost a request each (seconds before the first byte on Hugging
+    Face's Xet CDN, and a TCP slow start); the tensor is cut so that each connection gets about one range: 64 MiB for
+    a 1 GiB tensor over 16 connections, at most 256 MiB, at least 16 MiB.  One connection: 64 MiB as before
+    (upstream 0011cf3d3)."""
+    if workers <= 1:
+        return 64 << 20
+    per = -(-nbytes // workers)
+    return max(16 << 20, min(256 << 20, -(-per // (1 << 20)) * (1 << 20)))
+
+
 def sha256_of(path):
     return download_core.sha256_file(path)
 
@@ -413,17 +493,22 @@ def fetch(out, only):
     os.makedirs(tdir, exist_ok=True)
     manifest = []
     workers = connections()
-    chunk = (16 if workers > 1 else 64) << 20
     todo = [r for r in rows if not only or only in r["name"]]
-    have_all = 0
+    on_disk = {}           # tensor -> its bytes on the disk, as the progress line counts them
     for r in todo:
         tp = os.path.join(tdir, r["name"] + ".bin")
-        if os.path.exists(tp):
-            have_all += min(os.path.getsize(tp), r["bytes"])
-    progress = Progress(sum(r["bytes"] for r in todo), have_all)
+        on_disk[r["name"]] = min(os.path.getsize(tp), r["bytes"]) if os.path.exists(tp) else 0
+    progress = Progress(sum(r["bytes"] for r in todo), sum(on_disk.values()))
+    _PROGRESS[0] = progress
     progress.show(force=True)
+    source = urllib.parse.urlsplit(REPO).netloc or REPO
+    print("  The draft layer's tensors: %d (%.2f GB), read from %s"
+          % (len(todo), sum(r["bytes"] for r in todo) / 1e9, source), file=sys.stderr, flush=True)
+    note = StallNote(progress, source)
+    note.start()
     for r in todo:
         path = os.path.join(tdir, r["name"] + ".bin")
+        chunk = pick_chunk(r["bytes"], workers)
         want = SHA256.get(r["name"]) if pinned() else None
         if os.path.exists(path) and not same and (
                 want is None or os.path.getsize(path) != r["bytes"] or sha256_of(path) != want):
@@ -437,10 +522,12 @@ def fetch(out, only):
             try:
                 with open(path, "ab") as f:
                     pos = r["start"] + have
+                    # what is on the disk: a try that failed lost the ranges it had read ahead, counted as they came
+                    on_disk[r["name"]] = have
+                    progress.set(sum(on_disk.values()))
                     for data in ranged(REPO + r["shard"], pos, r["end"], chunk, workers):
                         f.write(data)
-                        pos += len(data)
-                        progress.add(len(data))
+                        pos += len(data)        # (the progress line was fed by get(), as the bytes arrived)
             except (OSError, urllib.error.URLError) as e:
                 if isinstance(e, download_core.NetFailure) and not _ANY_BYTES[0]:
                     # a host that spent the rule's window (serve/download.py) before any answer: the plain sentence,
@@ -464,7 +551,6 @@ def fetch(out, only):
             digest = sha256_of(path)
             if want is None or digest == want:
                 break
-            progress.done -= os.path.getsize(path)
             os.remove(path)                         # wrong bytes (#327): the whole tensor again, once
             attempt += 1
             if attempt > 1:
@@ -474,8 +560,10 @@ def fetch(out, only):
                 sys.exit("%s: sha256 %s is not the checkpoint's %s - the download source sends wrong data (a mirror "
                          "that ignores Range requests?)" % (r["name"], digest, want))
             print("%s: wrong bytes (sha256 %s...), fetching it again" % (r["name"], digest[:12]), file=sys.stderr)
+        on_disk[r["name"]] = r["bytes"]
         manifest.append(dict(r, file=os.path.relpath(path, out), sha256=digest))
         print("%s done" % r["name"], file=sys.stderr, flush=True)
+    note.stop.set()
     progress.show(force=True)
     with open(os.path.join(out, "mtp-manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1)

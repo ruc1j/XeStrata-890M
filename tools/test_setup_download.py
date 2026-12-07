@@ -131,13 +131,17 @@ class Server:
             h.send_header("Content-Length", str(len(body)))
             h.end_headers()
             cut = fault[1] if fault and fault[0] == "cut" else None
+            # ("slow", seconds per 16 KiB): a throttled connection (a real wait: small_pieces() patches time.sleep out)
+            slow = fault[1] if fault and fault[0] == "slow" else None
             try:
                 for i in range(0, len(body), 16384):
                     if cut is not None and i >= cut:
                         h.connection.shutdown(2)           # the connection drops in the middle of the body
                         return
                     h.wfile.write(body[i:i + 16384])
-                    if self.delay:
+                    if slow:
+                        threading.Event().wait(slow)
+                    elif self.delay:
                         (_real_sleep if self.real_delay else time.sleep)(self.delay)
             except OSError:
                 pass
@@ -678,8 +682,8 @@ class Runs(unittest.TestCase):
     def test_the_last_pieces_are_asked_for_one_by_one(self):
         st = setup._Pieces(CHUNK * 100, set(), conns=4)
         todo = list(range(100))
-        self.assertEqual(setup._take_run(st, todo), [0, 1, 2, 3])
-        with mock.patch.object(setup, "DL_RUN", 4):
+        with mock.patch.object(setup, "DL_RUN", 4):      # (setup's own is 32: 1 GiB requests)
+            self.assertEqual(setup._take_run(st, todo), [0, 1, 2, 3])
             self.assertEqual(setup._take_run(st, list(range(60, 100))), [60, 61, 62, 63])
             self.assertEqual(setup._take_run(st, list(range(93, 100))), [93])      # fewer than two rounds left
             self.assertEqual(setup._take_run(st, [5, 9, 10]), [5])                  # only neighbours go together
