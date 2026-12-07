@@ -270,6 +270,29 @@ On the 890M against the build before the merge (0a732cb2c; IQ2_XS, `--spec 4`, K
   table in local memory is gone (`iq_mmq_parity --bench`, 8 rows: 542 against 753 us).
 - the answers after a long prompt: the 64 tokens after the 3,378- and 14,456-token prompts are the same as before.
 
+After the merge the experts' int8 product (RDNA's WMMA) was reworked: the forms the fork had were put onto upstream's
+new body.
+
+- The grid table is in local memory. The weights' loads and their decode are apart, and the next step's loads are
+  issued before the products (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q2_0).
+- The products are computed one row tile at a time.
+- In gfx1150's device code a tile of 64 rows or more takes the body for fewer rows, not upstream's double-buffered
+  one. With upstream's body the products of 64 rows an expert and more took 10-22% longer on the 890M. The other
+  architectures keep upstream's body.
+- In gfx1150's device code the choice, made while the kernel runs, of reading IQ2_S's signs from a table
+  (`XESTRATA_IQ2S_SLM_OPT`) is gone and the signs are computed. With the choice made at run time the table's loads
+  stayed in every decode.
+
+On the 890M the 3,378-token prefill ran 343.1 tok/s before the merge, 327.5 right after it and 336.4 after the rework.
+The experts' gate/up product took 2,403, 2,903 and 2,521 ms in that order (`XESTRATA_PREFILL_TIMING=1`).
+The products at 8, 32 and 64 rows an expert, before the merge against after the rework: IQ2_XXS 478 against 515, 784
+against 834 and 1,212 against 1,277 us; IQ2_S 580 against 629, 940 against 991 and 1,371 against 1,408 us; IQ1_M 575
+against 574, 913 against 947 and 1,366 against 1,393 us (`iq_mmq_parity --bench`, down in Q2_0).
+IQ2_XS: 543 against 575, 848 against 983 and 1,421 against 1,459 us; right after the merge it was 756, 1,047 and
+1,802 us.
+After the rework the answers after a long prompt differ from those before the merge. The difference is one of
+rounding: the errors of `iq_mmq_parity --selftest` are of the same size as right after the merge.
+
 Checked: the free and contrib-llvm builds, CTest (14 of 274 skipped, the others pass), the serve Python tests (1,957,
 28 skipped), the tools tests (799, 30 skipped), and no lint findings the merge added. CTest skipped one test for
 Windows only, one because an integrated GPU has no experts' RAM tier, one that needs a second GPU, and 11 that need

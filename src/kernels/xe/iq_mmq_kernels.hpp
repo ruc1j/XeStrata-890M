@@ -200,6 +200,34 @@ struct Sub {
 };
 // the grid bytes (below 128) negated where m is 0xFF
 inline uint32_t signed_bytes(uint32_t g, uint32_t m) { return (g ^ m) + (m & 0x01010101u); }
+// The i-quant decoders the expert products meet most (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M, Q2_0) in two parts
+// (XeStrata-890M): load gathers a block's bytes (Raw), decode makes the Sub from them and the type's grid table (the
+// global one, or the RDNA body's copy in local memory), so that a lane's blocks of a step have their loads in flight
+// together before any decode; get is the two in sequence on the global table.  The unaligned words are read as the
+// aligned words around them and joined by a shift, without get_int2_b2's branch.  Measured on the 890M, IQ2_XS
+// experts of 64 rows: each decode's loads were issued and waited for one after another (flat_load, s_waitcnt
+// vmcnt(0), then the grid's).
+struct Dw3 { uint32_t w0, w1, w2; };
+inline Dw3 load_dw3(const void* p) {   // the aligned words around 8 bytes at a 2-byte aligned address
+    const uintptr_t a = (uintptr_t) p;
+    const uint32_t* w = (const uint32_t*) (a & ~(uintptr_t) 3);
+    return {w[0], w[1], w[(a & 2) ? 2 : 1]};
+}
+inline U2 join8(const Dw3& w, const void* p) {   // those 8 bytes as two words
+    return ((uintptr_t) p & 2) ? U2{(w.w0 >> 16) | (w.w1 << 16), (w.w1 >> 16) | (w.w2 << 16)} : U2{w.w0, w.w1};
+}
+struct Dw2 { uint32_t w0, w1; };
+inline Dw2 load_dw2(const void* p) {   // the aligned words around 4 bytes at a 2-byte aligned address
+    const uintptr_t a = (uintptr_t) p;
+    const uint32_t* w = (const uint32_t*) (a & ~(uintptr_t) 3);
+    return {w[0], w[(a & 2) ? 1 : 0]};
+}
+inline uint32_t join4(const Dw2& w, const void* p) { return ((uintptr_t) p & 2) ? (w.w0 >> 16) | (w.w1 << 16) : w.w0; }
+template<typename T, typename = void> struct split_dec : std::false_type {};
+template<typename T> struct split_dec<T, std::void_t<typename T::Raw>> : std::true_type {};
+// the decoder's raw words where it splits its load from its decode, else a placeholder (never read)
+template<typename T, typename = void> struct raw_of { using type = int; };
+template<typename T> struct raw_of<T, std::void_t<typename T::Raw>> { using type = typename T::Raw; };
 // 4-element SWAR unpack for NVFP4 E2M1 codes (avoids 8x software byte_perm on targets without hardware prmt).
 [[maybe_unused]] inline uint32_t nvfp4_swar4(uint32_t nib4) {
     const uint32_t x = nib4 & 0x07070707u;
@@ -244,20 +272,29 @@ inline uint32_t signed_bytes(uint32_t g, uint32_t m) { return (g ^ m) + (m & 0x0
 template<int TY> struct Dec;
 template<> struct Dec<16> {   // IQ2_XXS: d (0.5 + ls) / 4
     static constexpr int QK = 256, BSZ = (int) sizeof(block_iq2_xxs);
-    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+    using Grid = uint64_t;
+    static constexpr int GRID_BYTES = (int) sizeof(iq2xxs_grid);
+    static const Grid* table() { return iq2xxs_grid; }
+    struct Raw { Dw3 q; uint16_t d; };
+    static Raw load(const uint8_t* row, int sb, size_t) {
         const block_iq2_xxs* b = reinterpret_cast<const block_iq2_xxs*>(row) + sb / 8;
-        const int ib = sb % 8;
-        const uint32_t q2 = (uint32_t) get_int_b2(b->qs, 2 * ib), aux = (uint32_t) get_int_b2(b->qs, 2 * ib + 1);
+        return {load_dw3(b->qs + 4 * (sb % 8)), sycl::bit_cast<uint16_t>(b->d)};
+    }
+    static Sub decode(const Raw& w, const uint8_t* row, int sb, size_t, const Grid* grid) {
+        const block_iq2_xxs* b = reinterpret_cast<const block_iq2_xxs*>(row) + sb / 8;
+        const U2 pk = join8(w.q, b->qs + 4 * (sb % 8));
+        const uint32_t q2 = pk.x, aux = pk.y;
         Sub r;
         for (int k = 0; k < 8; k += 2) {
-            const Int2 gp = grid_pair(iq2xxs_grid, byte_of(q2, k / 2));
+            const Int2 gp = grid_pair(grid, byte_of(q2, k / 2));
             const uint32_t s8 = ksigns_byte((uint8_t) (aux >> (7 * k / 2)));
             r.v[k] = signed_bytes((uint32_t) gp.x, sign_mask(s8));
             r.v[k + 1] = signed_bytes((uint32_t) gp.y, sign_mask(s8 >> 4));
         }
-        r.s0 = r.s1 = (float) b->d * (float) (2 * (aux >> 28) + 1) * 0.125f;
+        r.s0 = r.s1 = (float) sycl::bit_cast<sycl::half>(w.d) * (float) (2 * (aux >> 28) + 1) * 0.125f;
         return r;
     }
+    static Sub get(const uint8_t* row, int sb, size_t rb) { return decode(load(row, sb, rb), row, sb, rb, table()); }
 };
 template<> struct Dec<18> {   // IQ3_XXS: d (0.5 + ls) / 2
     static constexpr int QK = 256, BSZ = (int) sizeof(block_iq3_xxs);
@@ -337,44 +374,65 @@ template<> struct Dec<21> {   // IQ3_S: d (1 + 2 ls)
 };
 template<> struct Dec<17> {   // IQ2_XS: d (0.5 + ls) / 4, a scale per 16
     static constexpr int QK = 256, BSZ = (int) sizeof(block_iq2_xs);
-    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+    using Grid = uint64_t;
+    static constexpr int GRID_BYTES = (int) sizeof(iq2xs_grid);
+    static const Grid* table() { return iq2xs_grid; }
+    struct Raw { Dw3 q; uint16_t d; uint8_t sc; };
+    static Raw load(const uint8_t* row, int sb, size_t) {
         const block_iq2_xs* b = reinterpret_cast<const block_iq2_xs*>(row) + sb / 8;
         const int ib = sb % 8;
-        const U2 pk = get_int2_b2(b->qs, 2 * ib);
+        return {load_dw3(b->qs + 4 * ib), sycl::bit_cast<uint16_t>(b->d), b->scales[ib]};
+    }
+    static Sub decode(const Raw& w, const uint8_t* row, int sb, size_t, const Grid* grid) {
+        const block_iq2_xs* b = reinterpret_cast<const block_iq2_xs*>(row) + sb / 8;
+        const U2 pk = join8(w.q, b->qs + 4 * (sb % 8));
         const uint32_t packed[2] = {pk.x, pk.y};
         Sub r;
         for (int l = 0; l < 8; l += 2) {
             const uint16_t q2 = half_of(packed[l / 4], (l / 2) % 2);
-            const Int2 gp = grid_pair(iq2xs_grid, q2 & 0x1FF);
+            const Int2 gp = grid_pair(grid, q2 & 0x1FF);
             const uint32_t s8 = ksigns_byte((uint8_t) (q2 >> 9));
             r.v[l] = signed_bytes((uint32_t) gp.x, sign_mask(s8));
             r.v[l + 1] = signed_bytes((uint32_t) gp.y, sign_mask(s8 >> 4));
         }
-        const float d = (float) b->d;
-        r.s0 = d * (float) (2 * (b->scales[ib] & 0x0F) + 1) * 0.125f;
-        r.s1 = d * (float) (2 * (b->scales[ib] >> 4) + 1) * 0.125f;
+        const float d = (float) sycl::bit_cast<sycl::half>(w.d);
+        r.s0 = d * (float) (2 * (w.sc & 0x0F) + 1) * 0.125f;
+        r.s1 = d * (float) (2 * (w.sc >> 4) + 1) * 0.125f;
         return r;
     }
+    static Sub get(const uint8_t* row, int sb, size_t rb) { return decode(load(row, sb, rb), row, sb, rb, table()); }
 };
 template<> struct Dec<22> {   // IQ2_S: d (0.5 + ls) / 4, a scale per 16
     static constexpr int QK = 256, BSZ = (int) sizeof(block_iq2_s);
-    static Sub get(const uint8_t* row, int sb, size_t /*row_bytes*/, bool compact = false) {
+    using Grid = uint64_t;
+    static constexpr int GRID_BYTES = (int) sizeof(iq2s_grid);
+    static const Grid* table() { return iq2s_grid; }
+    struct Raw { Dw2 q, sg; uint16_t d; uint8_t qh, sc; };
+    static Raw load(const uint8_t* row, int sb, size_t) {
         const block_iq2_s* b = reinterpret_cast<const block_iq2_s*>(row) + sb / 8;
         const int ib = sb % 8;
-        const uint32_t qs = (uint32_t) get_int_b2(b->qs, ib);
-        const int qh = b->qh[ib];
-        const uint32_t signs = (uint32_t) get_int_b2(b->qs, QK_K / 32 + ib);
+        return {load_dw2(b->qs + 4 * ib), load_dw2(b->qs + QK_K / 8 + 4 * ib), sycl::bit_cast<uint16_t>(b->d), b->qh[ib],
+                b->scales[ib]};
+    }
+    static Sub decode(const Raw& w, const uint8_t* row, int sb, size_t, const Grid* grid, bool compact = false) {
+        const block_iq2_s* b = reinterpret_cast<const block_iq2_s*>(row) + sb / 8;
+        const int ib = sb % 8;
+        const uint32_t qs = join4(w.q, b->qs + 4 * ib), signs = join4(w.sg, b->qs + QK_K / 8 + 4 * ib);
+        const int qh = w.qh;
         Sub r;
         for (int l = 0; l < 8; l += 2) {
-            const Int2 gp = grid_pair(iq2s_grid, byte_of(qs, l / 2) | ((qh << (8 - l)) & 0x300));
+            const Int2 gp = grid_pair(grid, byte_of(qs, l / 2) | ((qh << (8 - l)) & 0x300));
             const uint32_t s8 = byte_of(signs, l / 2);
             r.v[l] = signed_bytes((uint32_t) gp.x, compact ? iq2s_sign_masks[s8 & 15] : sign_mask(s8));
             r.v[l + 1] = signed_bytes((uint32_t) gp.y, compact ? iq2s_sign_masks[s8 >> 4] : sign_mask(s8 >> 4));
         }
-        const float d = (float) b->d;
-        r.s0 = d * (float) (2 * (b->scales[ib] & 0x0F) + 1) * 0.125f;
-        r.s1 = d * (float) (2 * (b->scales[ib] >> 4) + 1) * 0.125f;
+        const float d = (float) sycl::bit_cast<sycl::half>(w.d);
+        r.s0 = d * (float) (2 * (w.sc & 0x0F) + 1) * 0.125f;
+        r.s1 = d * (float) (2 * (w.sc >> 4) + 1) * 0.125f;
         return r;
+    }
+    static Sub get(const uint8_t* row, int sb, size_t rb, bool compact = false) {
+        return decode(load(row, sb, rb), row, sb, rb, table(), compact);
     }
 };
 template<> struct Dec<20> {   // IQ4_NL: d
@@ -409,19 +467,29 @@ template<> struct Dec<23> {   // IQ4_XS: d (ls - 32)
 };
 template<> struct Dec<42> {   // Q2_0: d (code - 1), 64 values a block
     static constexpr int QK = 64, BSZ = (int) sizeof(block_q2_0);
-    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+    using Grid = uint32_t;
+    static constexpr int GRID_BYTES = 0;
+    static const Grid* table() { return nullptr; }
+    struct Raw { Dw3 q; uint16_t d; };
+    static Raw load(const uint8_t* row, int sb, size_t) {
         const block_q2_0* b = reinterpret_cast<const block_q2_0*>(row) + sb / 2;
-        const uint16_t* qs = reinterpret_cast<const uint16_t*>(b->qs) + (ptrdiff_t) (sb % 2) * 4;
+        return {load_dw3(b->qs + 8 * (sb % 2)), sycl::bit_cast<uint16_t>(b->d)};
+    }
+    static Sub decode(const Raw& w, const uint8_t* row, int sb, size_t, const Grid*) {
+        const block_q2_0* b = reinterpret_cast<const block_q2_0*>(row) + sb / 2;
+        const U2 pk = join8(w.q, b->qs + 8 * (sb % 2));
+        const uint32_t packed[2] = {pk.x, pk.y};
         Sub r;
         for (int j = 0; j < 4; ++j) {
-            const uint32_t q = qs[j];
+            const uint32_t q = half_of(packed[j / 2], j % 2);
             const int k = 2 * j;
             r.v[k] = q2_0_bytes(q & 0xFFu);
             r.v[k + 1] = q2_0_bytes(q >> 8);
         }
-        r.s0 = r.s1 = (float) b->d;
+        r.s0 = r.s1 = (float) sycl::bit_cast<sycl::half>(w.d);
         return r;
     }
+    static Sub get(const uint8_t* row, int sb, size_t rb) { return decode(load(row, sb, rb), row, sb, rb, nullptr); }
 };
 
 struct BlockPq20 { sycl::half d; uint8_t qs[32]; };
@@ -465,26 +533,39 @@ template<> struct Dec<19> {   // IQ1_S: d (2 ls + 1) (grid +- 1/8), one scale an
 
 template<> struct Dec<29> {   // IQ1_M: d (2 ls + 1) (grid +- 1/8), a scale per 16
     static constexpr int QK = 256, BSZ = (int) sizeof(block_iq1_m);
-    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+    using Grid = uint32_t;
+    static constexpr int GRID_BYTES = (int) sizeof(iq1s_grid_gpu);
+    static const Grid* table() { return iq1s_grid_gpu; }
+    struct Raw { Dw2 q; Dw3 sc; uint16_t qh; };
+    static Raw load(const uint8_t* row, int sb, size_t) {
         const block_iq1_m* b = reinterpret_cast<const block_iq1_m*>(row) + sb / 8;
         const int ib = sb % 8;
+        return {load_dw2(b->qs + 4 * ib), load_dw3(b->scales),
+                (uint16_t) (b->qh[2 * ib] | (b->qh[2 * ib + 1] << 8))};
+    }
+    static Sub decode(const Raw& w, const uint8_t* row, int sb, size_t, const Grid* grid) {
+        const block_iq1_m* b = reinterpret_cast<const block_iq1_m*>(row) + sb / 8;
+        const int ib = sb % 8;
+        const uint32_t qs = join4(w.q, b->qs + 4 * ib);
+        const U2 scw = join8(w.sc, b->scales);
+        const uint16_t sc[4] = {half_of(scw.x, 0), half_of(scw.x, 1), half_of(scw.y, 0), half_of(scw.y, 1)};
         Sub r;
         for (int k = 0; k < 8; k += 2) {
             const int l = k / 2;
-            const int qh = b->qh[2 * ib + l / 2] >> (4 * (l % 2));
-            const uint32_t g = iq1s_grid_gpu[b->qs[4 * ib + l] | ((qh & 0x07) << 8)];
+            const int qh = w.qh >> (4 * l);
+            const uint32_t g = grid[byte_of(qs, l) | ((qh & 0x07) << 8)];
             // the grid's nibbles (0 .. 2, the value + 1) as 8 (value +- 1/8): carry-free SWAR (8 nibble + (128 + 7/9 - 16)) ^ 0x80
             const uint32_t c = qh & 0x08 ? 0x77777777u : 0x79797979u;
             r.v[k] = (((g & 0x0F0F0F0Fu) << 3) + c) ^ 0x80808080u;
             r.v[k + 1] = ((((g >> 4) & 0x0F0F0F0Fu) << 3) + c) ^ 0x80808080u;
         }
-        const uint16_t* sc = reinterpret_cast<const uint16_t*>(b->scales);
         const float d = iq1m_scale(sc) * 0.125f;
         const int ls = sc[ib / 2] >> (6 * (ib % 2));
         r.s0 = d * (float) (2 * (ls & 0x07) + 1);
         r.s1 = d * (float) (2 * ((ls >> 3) & 0x07) + 1);
         return r;
     }
+    static Sub get(const uint8_t* row, int sb, size_t rb) { return decode(load(row, sb, rb), row, sb, rb, table()); }
 };
 
 template<> struct Dec<8> {   // Q8_0: d
@@ -900,6 +981,13 @@ constexpr bool half_scales() {
 }
 template<int TY>
 constexpr bool has_min() { return TY == 7 || TY == 12 || TY == 13; }
+template<int TY, bool = split_dec<Dec<TY>>::value> struct GridOf { using type = uint32_t; };
+template<int TY> struct GridOf<TY, true> { using type = typename Dec<TY>::Grid; };
+template<int TY>
+constexpr int grid_bytes() {
+    if constexpr (split_dec<Dec<TY>>::value) return Dec<TY>::GRID_BYTES;
+    else return 0;
+}
 template<int TY>
 constexpr bool fx_form() {
     return TY == kIqMmqFx + 16 || TY == kIqMmqFx + 17 || TY == kIqMmqFx + 18 || TY == kIqMmqFx + 20 ||
@@ -1006,6 +1094,12 @@ struct Kernel {
                          // EP: the tile's FP32 outputs over the start of local memory
                          static constexpr int LOCAL =
                              EP ? (BODY_LOCAL > WM * WN * 4 ? BODY_LOCAL : WM * WN * 4) : BODY_LOCAL;
+    // RDNA's WMMA body keeps the type's grid table in local memory past the rest (XeStrata-890M): the decode's second
+    // loads (the grid's pairs, behind the block's bytes) from there instead of global memory.  launch gives the body
+    // LOCAL_GRID where the device takes it (amd_wmma).
+    static constexpr bool SPLIT = split_dec<Dec<TY>>::value;
+    static constexpr int GRID_BYTES = grid_bytes<TY>();
+    static constexpr int GRID_OFF = LOCAL, LOCAL_GRID = GRID_BYTES > 0 ? up128(GRID_OFF + GRID_BYTES) : LOCAL;
     static_assert(!EP || !FX, "the fixed-point sums take no last step in the kernel");
     static_assert(!EP || WN == 128, "EP: 64 gate/up pairs a tile (wrow, split_up)");
     // the joint_matrix body stages its tiles out at ST_OFF, past the EP tile (the 128-row tile, NSGM 4, is WMMA's alone:
@@ -1030,9 +1124,20 @@ struct Kernel {
     int64_t total_rows = 0, n_out = 0;
     static constexpr bool IQ2S = TY == 22 || TY == kIqMmqFx + 22;
     bool iq2s_opt = false;
+    // IQ2_S's sign masks from the table (iq2s_sign_masks) instead of computed.  Not in gfx1150's device code
+    // (XeStrata-890M): the choice is made while the kernel runs, so the table's loads stood in every decode beside
+    // the computed masks, eight a block of 32 (iq_mmq_parity --bench, IQ2_S gate/up with Q2_0 down at 8 rows an
+    // expert: 745 us with the table's loads, 629 without)
+    bool iq2s_table() const { return !STRATA_AMD_GFX1150 && iq2s_opt; }
     Sub decode(const uint8_t* row, int sb) const {
-        if constexpr (IQ2S) return Dec<TY>::get(row, sb, row_bytes, iq2s_opt);
+        if constexpr (IQ2S) return Dec<TY>::get(row, sb, row_bytes, iq2s_table());
         else return Dec<TY>::get(row, sb, row_bytes);
+    }
+    // a split decoder's decode of the raw words w, on the grid table at gl (XeStrata-890M)
+    Sub decode_raw(const typename raw_of<Dec<TY>>::type& w, const uint8_t* row, int sb,
+                   const typename GridOf<TY>::type* gl) const {
+        if constexpr (IQ2S) return Dec<TY>::decode(w, row, sb, row_bytes, gl, iq2s_table());
+        else return Dec<TY>::decode(w, row, sb, row_bytes, gl);
     }
     const uint64_t* run_map = nullptr;   // optional GPU-built compact (expert, m0) tile list
     const uint32_t* run_count = nullptr;
@@ -1907,9 +2012,42 @@ struct Kernel {
                         }
                 fx_tops(lid, lanes, row0, rows, m0, n0, wx, ta, tw);
             }
+            // The body of a tile of 64 rows or more.  Upstream's keeps the decoded weights and scales of two steps of 64
+            // K in local memory and loads the activations straight into registers (below).  gfx1150's device code
+            // (the Radeon 890M, XeStrata-890M) takes the body for fewer rows there too: with upstream's the experts'
+            // products of 64 rows an expert and more took 10-22% longer on the 890M (iq_mmq_parity --bench, us a
+            // launch at 64 / 128 / 256 rows an expert, upstream's body against this one: IQ2_XS 1802 / 3275 / 6598
+            // against 1473 / 2857 / 5670, IQ3_XXS 1457 / 2735 / 5297 against 1253 / 2395 / 4837).  The other
+            // architectures keep upstream's.
+            constexpr bool DBUF = !FX && WM >= 64 && !STRATA_AMD_GFX1150;
+            // the type's grid table into local memory (GRID_OFF; XeStrata-890M), before the first step's decode
+            [[maybe_unused]] const typename GridOf<TY>::type* gl = nullptr;
+            if constexpr (GRID_BYTES > 0 && !DBUF) {
+                u32x4* g = reinterpret_cast<u32x4*>(local_as<uint8_t>(base + GRID_OFF).get());
+                const u32x4* t = reinterpret_cast<const u32x4*>(Dec<TY>::table());
+                for (int v = lid; v < GRID_BYTES / 16; v += lanes) g[v] = t[v];
+                gl = reinterpret_cast<const typename GridOf<TY>::type*>(g);
+                sycl::group_barrier(it.get_group());
+            }
 
             const int64_t kb = K / 32;   // activation scales a row
-            if constexpr (!FX && WM >= 64) {
+            // the split decoders' raw words of a step of the body for fewer rows (KC), a lane's share
+            constexpr int DV = WN * NB, DPL = (DV + lanes - 1) / lanes;
+            [[maybe_unused]] typename raw_of<Dec<TY>>::type raw[DPL];
+            [[maybe_unused]] auto load_raw = [&](auto dec, int64_t k0) {   // generic: a split decoder's alone
+                using D = decltype(dec);
+                const bool last = TAIL && k0 + KC > K;
+#pragma unroll
+                for (int u = 0; u < DPL; ++u) {
+                    const int v = lid + u * lanes;
+                    if (DV % lanes != 0 && v >= DV) break;
+                    const int nn = v / NB, b = v % NB;
+                    const int64_t wr = wrow(n0, nn);
+                    if ((!ntail || wr < n_out) && (!last || k0 / 32 + b < kb))
+                        raw[u] = D::load(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes);
+                }
+            };
+            if constexpr (DBUF) {
                 // Double-buffered 64-K LDS for decoded weights & scales (1 barrier/step) + direct global->register
                 // loads of activations with single-tile int32 accumulator (keeps live VGPRs under RDNA's 128-VGPR
                 // 2-wave threshold to eliminate WM=64 register spills).
@@ -2023,30 +2161,49 @@ struct Kernel {
                     }
                     buf = nb;
                 }
-            } else
-            for (int64_t k0 = ks * kspan; k0 < sycl::min(K, (ks + 1) * kspan); k0 += KC) {
+            } else {
+            // The weights' raw words of a step are loaded one step ahead (XeStrata-890M): the step decodes the words
+            // the last one loaded and issues the next step's loads before its products, so the loads' latency is
+            // behind the products instead of in front of the decode.  The step's own copies have compile-time counts
+            // a lane.
+            constexpr int AV = WM * (KC / 16), SV = WM * NB;
+            constexpr int APL = (AV + lanes - 1) / lanes, SPL = (SV + lanes - 1) / lanes;
+            const int64_t kbeg = ks * kspan, kend = sycl::min(K, (ks + 1) * kspan);
+            if constexpr (SPLIT)
+                if (kbeg < kend) load_raw(Dec<TY>{}, kbeg);
+            for (int64_t k0 = kbeg; k0 < kend; k0 += KC) {
                 sycl::group_barrier(it.get_group());   // the last step's tiles are read
                 const bool last = TAIL && k0 + KC > K;   // TAIL: a last step past K, zeros past it
-                for (int v = lid; v < WM * (KC / 16); v += lanes) {
+                for (int u = 0; u < APL; ++u) {
+                    const int v = lid + u * lanes;
+                    if (AV % lanes != 0 && v >= AV) break;
                     const int rr = v / (KC / 16), c = v % (KC / 16) * 16;
                     const int64_t row = m0 + rr;
                     u32x4 val = {0u, 0u, 0u, 0u};
                     if (row < rows && (!last || k0 + c < K)) val = *reinterpret_cast<const u32x4*>(xq + (row0 + row) * K + k0 + c);
                     *reinterpret_cast<u32x4*>(al + rr * LDA + c) = val;
                 }
-                for (int v = lid; v < WM * NB; v += lanes) {
+#pragma unroll
+                for (int u = 0; u < SPL; ++u) {
+                    const int v = lid + u * lanes;
+                    if (SV % lanes != 0 && v >= SV) break;
                     const int b = v / WM, rr = v % WM;
                     const int64_t row = m0 + rr;
                     xsl[v] = row < rows && (!last || k0 / 32 + b < kb) ? xs[(row0 + row) * kb + k0 / 32 + b] : 0.0f;
                     if constexpr (MIN) xul[v] = row < rows && (!last || k0 / 32 + b < kb) ? xu[(row0 + row) * kb + k0 / 32 + b] : 0.0f;
                 }
-                for (int v = lid; v < WN * NB; v += lanes) {
+#pragma unroll
+                for (int u = 0; u < DPL; ++u) {
+                    const int v = lid + u * lanes;
+                    if (DV % lanes != 0 && v >= DV) break;
                     const int nn = v / NB, b = v % NB;
                     const int64_t wr = wrow(n0, nn);
                     const bool in_n = !ntail || wr < n_out;
-                    const Sub d = in_n && (!last || k0 / 32 + b < kb)
-                                      ? decode(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b)
-                                      : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
+                    Sub d{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
+                    if (in_n && (!last || k0 / 32 + b < kb)) {
+                        if constexpr (SPLIT) d = decode_raw(raw[u], dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, gl);
+                        else d = decode(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b);
+                    }
                     u32x4* o = reinterpret_cast<u32x4*>(bl + nn * LDB + b * 32);
                     o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
                     o[1] = u32x4{d.v[4], d.v[5], d.v[6], d.v[7]};
@@ -2054,40 +2211,38 @@ struct Kernel {
                     wsl[(2 * b + 1) * WN + nn] = d.s1;
                     if constexpr (MIN || FXH) wml[b * WN + nn] = d.m;
                 }
+                if constexpr (SPLIT)
+                    if (k0 + KC < kend) load_raw(Dec<TY>{}, k0 + KC);   // the next step's words, behind the products
                 sycl::group_barrier(it.get_group());
                 for (int b = 0; b < NB; ++b) {
-                    float xsr[SGM][8];   // the rows' scales of the block, in the accumulator's row order
-                    for (int i = 0; i < SGM; ++i)
-                        for (int el = 0; el < 8; ++el) xsr[i][el] = xsl[b * WM + ms + i * TM + row_of(el)];
-                    for (int h = 0; h < (HALF ? 2 : 1); ++h) {
-                        i8v ci[SGM][SGN];
-                        for (int i = 0; i < SGM; ++i)
-                            for (int j = 0; j < SGN; ++j) ci[i][j] = i8v{0, 0, 0, 0, 0, 0, 0, 0};
-                        for (int kk = HALF ? h * TK : 0; kk < (HALF ? h * TK + TK : 32); kk += TK) {
-                            frag a[SGM], bm[SGN];
-                            for (int i = 0; i < SGM; ++i)
-                                a[i] = *reinterpret_cast<const frag*>(al + (ms + i * TM + lo) * LDA + b * 32 + kk + hi * KOFF);
-                            for (int j = 0; j < SGN; ++j)
-                                bm[j] = *reinterpret_cast<const frag*>(bl + (ns + j * TN + lo) * LDB + b * 32 + kk + hi * KOFF);
-                            for (int i = 0; i < SGM; ++i)
-                                for (int j = 0; j < SGN; ++j)
-                                    ci[i][j] = xe::wmma::mad_s8(a[i], bm[j], ci[i][j]);
-                        }
-                        for (int j = 0; j < SGN; ++j) {
-                            const float ws = wsl[(2 * b + h) * WN + ns + j * TN + lo];   // this lane's column's
-                            if constexpr (FX) {   // ws: the integer scale
-                                for (int i = 0; i < SGM; ++i)
-                                    for (int el = 0; el < 8; ++el) isum[i][j][el] += (int32_t) ws * ci[i][j][el];
-                                continue;
+                    // The sub-group's rows one tile at a time (XeStrata-890M): its int32 tiles, the rows' scales and
+                    // the A fragment of one row tile at a time, B's fragments loaded again for each, and the scales
+                    // applied with one fma (ws xsr) c + acc.  With the row tiles' int32 tiles and scales live together
+                    // the 32-row tile spilled 7-70 VGPRs on gfx1150 (IQ2_XXS)
+                    for (int h = 0; h < (HALF ? 2 : 1); ++h)
+                        for (int i = 0; i < SGM; ++i) {
+                            float xsr[8];   // the rows' scales of the block, in the accumulator's row order
+                            for (int el = 0; el < 8; ++el) xsr[el] = xsl[b * WM + ms + i * TM + row_of(el)];
+                            i8v ci[SGN];
+                            for (int j = 0; j < SGN; ++j) ci[j] = i8v{0, 0, 0, 0, 0, 0, 0, 0};
+                            for (int kk = HALF ? h * TK : 0; kk < (HALF ? h * TK + TK : 32); kk += TK) {
+                                const frag a = *reinterpret_cast<const frag*>(al + (ms + i * TM + lo) * LDA + b * 32 + kk + hi * KOFF);
+                                for (int j = 0; j < SGN; ++j) {
+                                    const frag bm = *reinterpret_cast<const frag*>(bl + (ns + j * TN + lo) * LDB + b * 32 + kk + hi * KOFF);
+                                    ci[j] = xe::wmma::mad_s8(a, bm, ci[j]);
+                                }
                             }
-                            for (int i = 0; i < SGM; ++i)
+                            for (int j = 0; j < SGN; ++j) {
+                                const float ws = wsl[(2 * b + h) * WN + ns + j * TN + lo];   // this lane's column's
+                                if constexpr (FX) {   // ws: the integer scale
+                                    for (int el = 0; el < 8; ++el) isum[i][j][el] += (int32_t) ws * ci[j][el];
+                                    continue;
+                                }
                                 for (int el = 0; el < 8; ++el)
-                                    // the conversion, not exact_float's two instructions: full rate on RDNA, the
-                                    // same value (a block's sum is below 2^22).  Not with a scale per 16: those
-                                    // bodies then spilled 103-105 VGPRs on the RX 9060 XT (IQ2_XS, Q6_K)
-                                    acc[i][j][el] += ws * xsr[i][el] * (HALF ? exact_float(ci[i][j][el]) : (float) ci[i][j][el]);
+                                    // (float) c: one full-rate conversion on RDNA (exact below 2^24, as exact_float)
+                                    acc[i][j][el] = sycl::fma(ws * xsr[el], (float) ci[j][el], acc[i][j][el]);
+                            }
                         }
-                    }
                     if constexpr (FX)
                         if ((k0 / 32 + b) % FXG == FXG - 1) {   // the group's sums into int64
 
@@ -2097,7 +2252,7 @@ struct Kernel {
                                 int as[SGM][8];
                                 for (int i = 0; i < SGM; ++i)
                                     for (int el = 0; el < 8; ++el) {
-                                        const canon::FxPart p = canon::fx_part(xsr[i][el]);
+                                        const canon::FxPart p = canon::fx_part(xsl[b * WM + ms + i * TM + row_of(el)]);
                                         am[i][el] = p.m;
                                         as[i][el] = p.e - ta[ms + i * TM + row_of(el)] + canon::kFxHead;
                                     }
@@ -2122,6 +2277,7 @@ struct Kernel {
                                     acc[i][j][el] -= wm * xul[b * WM + ms + i * TM + row_of(el)];
                         }
                 }
+            }
             }
             // straight out, the rows past the expert's last not written
             ep_barrier(it);
@@ -2364,8 +2520,11 @@ sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, si
             kspan = span;
         }
     }
+    // RDNA's WMMA body takes the type's grid table past the rest of its local memory (LOCAL_GRID; XeStrata-890M)
+    const size_t local = !DP4A && IS == 0 && KT::GRID_BYTES > 0 && xe::amd_wmma(q.get_device()) ? (size_t) KT::LOCAL_GRID
+                                                                                                : (size_t) KT::LOCAL;
     if constexpr (EP)
-        if (part != nullptr || (uint64_t) KT::LOCAL > q.get_device().get_info<sycl::info::device::local_mem_size>()) {
+        if (part != nullptr || (uint64_t) local > q.get_device().get_info<sycl::info::device::local_mem_size>()) {
             *declined = true;
             return {};
         }
@@ -2388,7 +2547,7 @@ sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, si
         }
     }
     sycl::event e = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>((size_t) KT::LOCAL), h);
+        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(local), h);
         const size_t wg = (size_t) KT::LANES;
         KT k{static_cast<const uint8_t*>(w), wtab, woff, expert_bytes, row_bytes, x8, xs, xu, w_cols, bounds, ids, dst,
              ld_dst, tiles_m, tiles_n, lm};

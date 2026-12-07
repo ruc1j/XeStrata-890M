@@ -741,7 +741,11 @@ int bench() {
                             {"llmjp-q4_k_m", GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, 2560, 960},
                             {"qwen-iq2_xs", GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, 2560, 640},
                             {"qwen-iq3_xxs", GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, 2560, 640},
-                            {"qwen-iq2_xs-q2_0", GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, (ggml_type) 42, 2560, 640}};
+                            {"qwen-iq2_xs-q2_0", GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, (ggml_type) 42, 2560, 640},
+                            // the Qwen3.8-Flash-Next GSQ-RCO packs' gate/up types (IQ2_XXS, IQ2_S and IQ1_M by layer)
+                            {"rco-iq2_xxs", GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, (ggml_type) 42, 2560, 640},
+                            {"rco-iq2_s", GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S, (ggml_type) 42, 2560, 640},
+                            {"rco-iq1_m", GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_M, (ggml_type) 42, 2560, 640}};
     constexpr int G = 16;
     for (const Combo& c : combos) {
         const int64_t N = c.N, FF = c.FF;
