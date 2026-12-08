@@ -1124,13 +1124,13 @@ def own_ram_gb() -> float:
 
 
 # ------------------------------------------------------------------------------------------------ the tools
-MODEL_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,48}"
+MODEL_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
 
 
 def tool_defs(models: dict, families: dict, contexts: list) -> list:
     port = {"type": "integer", "minimum": 1024, "maximum": 65535,
             "description": "the server's port (default: the installed model's port, usually 8095)"}
-    installed_model = {"type": "string", "pattern": MODEL_ID_PATTERN, "maxLength": 49,
+    installed_model = {"type": "string", "pattern": MODEL_ID_PATTERN, "maxLength": 128,
                        "description": "an installed model's id as strata_status lists it (e.g. 'q2_0', "
                                       "'coder-iq1_m', 'swift-iq3_xxs'); default: the most recently used one"}
     ro = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}

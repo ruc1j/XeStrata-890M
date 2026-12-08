@@ -338,6 +338,19 @@ class Validation(FakeRoot):
         self.assertRejected("strata_benchmark", {"max_tokens": 100000}, "between")
         self.assertRejected("strata_stop", {"force": "yes"}, "true or false")
 
+    def test_the_id_of_a_custom_build_with_a_long_name_is_accepted(self):
+        """upstream c92bbb157: setup writes `custom-<a slug of up to 48 characters>` (55 characters at most) and the
+        tools capped an installed model's id at 49, so strata_start and strata_logs could not name it."""
+        long_id = "custom-" + "qwen4-35b-a3b-gsq-rco-iq3-xxs-enpitsu-ja-test-of-48"[:48]
+        self.assertEqual(len(long_id), 55)
+        tools = {t["name"]: t for t in M.tool_defs({}, {}, [])}
+        for name in ("strata_start", "strata_logs"):
+            M.check_schema(tools[name]["inputSchema"], {"model": long_id})
+        with self.assertRaises(M.ToolError):
+            M.check_schema(tools["strata_start"]["inputSchema"], {"model": "a" * 129})
+        with self.assertRaises(M.ToolError):
+            M.check_schema(tools["strata_start"]["inputSchema"], {"model": "../x"})
+
     def test_engine_log_outside_is_not_read(self):
         self.write_config("q2_0", log=str(Path(self.tmp.name).parent / "elsewhere.log"))
         res, err = self.call("strata_logs", {"source": "engine", "model": "q2_0"})
