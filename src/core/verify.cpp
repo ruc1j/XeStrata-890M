@@ -2156,7 +2156,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         // the shared expert is of the unrotated input, so a folded layer rewrites it from the rotated rows (the same
         // stream, after the shared expert has read it; a shared expert on the side branch does not read it there, qdedup
         // above).
-        if (const auto& lay = strata::kernels::cpu::expert_layout(); lay.native && lay.fmt[(size_t) l].had_gu) {
+        if (const auto& lay = strata::kernels::cpu::expert_layout(); lay.native && lay.fmt[(size_t) l].sk) {
+            // .strata v1.2's experts: H128 and the q8_1 in one launch (no signs)
+            strata::kernels::sk_quantize_act(xm, win_.nat_xq(tb), N, n, cs);
+        } else if (lay.native && lay.fmt[(size_t) l].had_gu) {
             hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, lay.fmt[(size_t) l].had_block, had_sx_, cs);
             quantize_q8_1(nat_xr_ + (size_t) tb * N, win_.nat_xq(tb), N, n, Q81Rule::Canon, cs);
         } else if (!qdedup) {

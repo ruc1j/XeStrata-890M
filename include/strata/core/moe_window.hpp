@@ -251,6 +251,7 @@ private:
     int64_t staging_blobs_ = kStagingBlobs;
     int64_t max_ff_ = 0;
     bool mixed_ = false;
+    bool sk_ = false;                    ///< .strata v1.2's experts (their codes in each blob)
     bool dyn_scratch_ = false;
     bool segmented_ = false;
     const std::vector<strata::gpu::Graph*>* segs_ = nullptr;

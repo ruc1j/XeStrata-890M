@@ -162,6 +162,36 @@ A request that names no sampling gets the model card's values (thinking: tempera
 thinking: 0.7, 0.8, 20 with presence_penalty 1.5).
 The config's `"effort_position": "end"` is not used for this model.
 
+### Upstream's `.strata` builds
+
+The Compact, Balanced and Ultra builds upstream publishes at
+[strata-engine/Qwen4-35B-A3B-Strata](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata) (format strata_v1.2)
+run on the same engine.  The experts' weights are computed on the GPU in the file's own quantization.  Each expert has
+its own, so the pack holds experts of different sizes one after another.
+
+1. Fetch one `.strata` file (Balanced is 22.6 GB).  The PLE table is Unsloth's shard 2, or
+   `Qwen4-35B-A3B-PLE-Q4.gguf` of the same repository.
+1. Turn the dense tensors into a GGUF with `terminal/tools/qwen4_strata_to_gguf.py` of upstream's source:
+   `python3 qwen4_strata_to_gguf.py --strata <.strata> --hf-dir <tokenizer folder> --ple-gguf <a GGUF with the PLE constants> --out <dense GGUF>`
+   (3.6 GB for Balanced).  `--hf-dir` is a folder with the three files of the repository's `tokenizer/` in
+   `tokenizer-compat/` and `generation_config.json` above it.  `--ple-gguf` only reads the header's `qwen4exp.ple.*`
+   keys, so the trunk-only file of step 3 above serves.
+1. Make the pack: `python3 tools/iq_pack.py --gguf <dense GGUF> --out <pack> --compat-bf16`, then
+   `python3 tools/qwen4_strata_pack.py --strata <.strata> --out <pack>` repacks the experts (an `experts.v2.bin` of
+   19.5 GB for Balanced), and the profile is
+   `python3 tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out <pack>/expert-profile.bin`.
+   Once the pack is made the `.strata` file is not needed.
+1. Give the engine `--pack <pack> --native <dense GGUF> --native-dense-gguf <dense GGUF> --ple-gguf <the PLE table's GGUF>
+   --expert-profile <pack>/expert-profile.bin --expert-cache 10240 --prefill auto --kv int8 --spec 2`.
+   Every expert is computed on the GPU, so `--expert-cache` is 10240 (all of them).  The MTP folder written from
+   Unsloth's file in step 4 above serves as it is
+   (`--mtp <MTP folder> --spec 4 --spec-min-p 0.5 --mtp-hnorm pooled`).
+
+On a Radeon 890M (Balanced), decode ran at 37.8 tok/s with the MTP and 26.4 tok/s without (six chats, greedy, 200
+tokens), prefill at 445 tok/s for 3,389 tokens and 443 tok/s for 14,468.  The greedy answers are the same with and
+without the MTP.  The same file on upstream's standalone engine (HIP) gave 27.3 and 23.9 tok/s of decode and 285 and
+280 tok/s of prefill.
+
 ## Image, video, and translation models
 
 - **Image generation, editing, and SVG:** Qwen-Image-2.1, Mage-Flow, MageTrail, HunyuanImage 3.0, MOSS-Image, Anima,

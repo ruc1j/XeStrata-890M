@@ -138,8 +138,56 @@ template<int C> inline uint32_t sk_word(const uint8_t* pl, uint32_t j0, uint32_t
     }
 }
 
+/// N words from p at any address, as the aligned words around them joined by shifts (an unaligned word is read a byte
+/// at a time; 32-bit steps only: on the 890M the 64-bit joins of load_u64 cost more than the loads they saved).  The
+/// aligned word after the last is read too, so up to three bytes before p and seven after the N words are read.
+template<int N> inline void load_words(const uint8_t* p, uint32_t (&out)[N]) {
+    const uintptr_t a = (uintptr_t) p;
+    const uint32_t* w = (const uint32_t*) (a & ~(uintptr_t) 3);
+    const uint32_t sh = (uint32_t) (a & 3u) * 8u;
+    uint32_t prev = w[0];
+    for (int i = 0; i < N; ++i) {
+        const uint32_t next = w[i + 1];
+        out[i] = (prev >> sh) | ((next << 1u) << (31u - sh));   // (sh 0: the second term is 0)
+        prev = next;
+    }
+}
+
+/// The 32 values from value j0 of an S_K payload (C 2 to 6, 8) read as whole words (load_words: the decode's rows,
+/// whose blobs have bytes to spare after their last row): the same bytes as sk_word's.
+template<int C> inline void sk_words(const uint8_t* pl, uint32_t j0, uint32_t (&v)[8]) {
+    if constexpr (C == 8) {
+        load_words<8>(pl + j0, v);
+    } else {
+        constexpr uint32_t half = C == 2 ? 3u : C == 3 ? 7u : C == 4 ? 15u : C == 5 ? 31u : 63u;
+        if constexpr (C == 2 || C == 3) {   // two bits a value: a byte a word
+            uint32_t q[2];
+            load_words<2>(pl + (j0 >> 2u), q);
+            for (uint32_t w = 0; w < 8; ++w) v[w] = spread2((q[w / 4] >> (8u * (w % 4))) & 0xFFu);
+        } else {                            // four bits a value: two bytes a word
+            uint32_t q[4];
+            load_words<4>(pl + (j0 >> 1u), q);
+            for (size_t w = 0; w < 4; ++w) {
+                v[2 * w] = spread4(q[w] & 0xFFFFu);
+                v[2 * w + 1] = spread4(q[w] >> 16u);
+            }
+        }
+        if constexpr (C == 3 || C == 5) {   // a high bit a value: four bits a word
+            uint32_t hi[1];
+            load_words<1>(pl + (C == 3 ? 64 : 128) + (j0 >> 3u), hi);
+            for (uint32_t w = 0; w < 8; ++w) v[w] |= spread1((hi[0] >> (4u * w)) & 15u) << (C == 3 ? 2u : 4u);
+        }
+        if constexpr (C == 6) {             // two high bits a value: a byte a word
+            uint32_t hi[2];
+            load_words<2>(pl + 128 + (j0 >> 2u), hi);
+            for (uint32_t w = 0; w < 8; ++w) v[w] |= spread2((hi[w / 4] >> (8u * (w % 4))) & 0xFFu) << 4u;
+        }
+        for (uint32_t w = 0; w < 8; ++w) v[w] = ((v[w] << 1u) + (128u - half) * 0x01010101u) ^ 0x80808080u;
+    }
+}
+
 /// The 32 values from value j0 (a multiple of 32, below 256) of the super-block at blk, code C; `t`: the tables (the
-/// global ones, or a kernel's copy):
+/// global ones, or a kernel's copy); WIDE: codes 2 to 6 and 8 by sk_words (codes 1 and 7 read whole words either way):
 ///  1 (S1.5): 52 payload bytes of five base-3 digits each, value j the digit j % 5 of byte j / 5 less one (a byte is
 ///            below 243); the scale is eff.  The eight bytes from byte j0 / 5 hold the 32 values: their digits from
 ///            the table as two-bit codes in one stream, then Q2_0's bytes (code - 1).
@@ -148,7 +196,7 @@ template<int C> inline uint32_t sk_word(const uint8_t* pl, uint32_t j0, uint32_t
 ///  7 (S2_E8P): 32 two-byte codes of eight values each, the low byte a row of the codebook, bit j of the high byte
 ///            value j's sign; the scale is eff.
 ///  8 (S8_K): its int8 q_j; the scale is eff.
-template<int C> inline Block32 block32(const uint8_t* blk, int j0, const Tables* t = &kTables) {
+template<int C, bool WIDE = false> inline Block32 block32(const uint8_t* blk, int j0, const Tables* t = &kTables) {
     const uint32_t v0 = (uint32_t) j0;
     const float u = (float) blk[2 + (v0 >> 6u)];
     const float eff = (float) *reinterpret_cast<const sycl::half*>(blk) * (u / 255.0f);
@@ -165,16 +213,19 @@ template<int C> inline Block32 block32(const uint8_t* blk, int j0, const Tables*
         for (uint32_t w = 0; w < 8; ++w) r.v[w] = iq_bits::q2_0_bytes((uint32_t) (codes >> (8u * w)) & 0xFFu);
         r.s = eff;
     } else if constexpr (C == 7) {
-        const uint64_t cd = load_u64(pl + (v0 >> 2u));   // two bytes a code of eight values
+        uint32_t cd[2];   // two bytes a code of eight values
+        load_words<2>(pl + (v0 >> 2u), cd);
         for (size_t l = 0; l < 4; ++l) {
-            const uint32_t c = (uint32_t) (cd >> (16u * (uint32_t) l));
+            const uint32_t c = cd[l / 2] >> (16u * (uint32_t) (l % 2));
             const iq_bits::Int2 gp = iq_bits::grid_pair(t->e8p, (int) (c & 0xFFu));
             r.v[2 * l] = signed_bytes0((uint32_t) gp.x, iq_bits::sign_mask(c >> 8u));
             r.v[2 * l + 1] = signed_bytes0((uint32_t) gp.y, iq_bits::sign_mask(c >> 12u));
         }
         r.s = eff;
     } else {
-        for (uint32_t w = 0; w < 8; ++w) r.v[w] = sk_word<C>(pl, v0, w);
+        if constexpr (WIDE) sk_words<C>(pl, v0, r.v);
+        else
+            for (uint32_t w = 0; w < 8; ++w) r.v[w] = sk_word<C>(pl, v0, w);
         r.s = C == 8 ? eff : eff * 0.5f;
     }
     return r;

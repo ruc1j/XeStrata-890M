@@ -37,6 +37,7 @@
 #include "bih3.hpp"
 #include "strata/kernels/exact.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/cpu/native_expert.hpp"
 #include "xe_shuffle.hpp"
 #include "strata/kernels/expert_act.hpp"
 #include "iq_gemv.hpp"
@@ -4651,12 +4652,8 @@ void native_expert_latent_a_tune(const NativeExpertLayout& L, void* stream) {
 }
 
 size_t sk_expert_blob_bytes(int gu_code, int dn_code, int64_t n_embd, int64_t n_ff, size_t* dn_off) {
-    const size_t gb = (size_t) sk_rows::sb_bytes(gu_code), db = (size_t) sk_rows::sb_bytes(dn_code);
-    if (gb == 0 || db == 0 || n_embd <= 0 || n_ff <= 0 || n_embd % 256 != 0 || n_ff % 256 != 0) return 0;
-    const size_t at = sizeof(SkExpertHead) + (size_t) n_ff * 2 + (size_t) (2 * n_ff) * (size_t) (n_embd / 256) * gb;
-    if (dn_off != nullptr) *dn_off = at;
-    // (eight bytes after the last row: sk_rows.hpp's load_u64 reads the aligned words around a block's bytes)
-    return (at + (size_t) n_embd * (size_t) (n_ff / 256) * db + 8 + 15) & ~(size_t) 15;
+    static_assert(sizeof(SkExpertHead) == 16, "native_sk_blob_bytes counts a head of 16 bytes");
+    return cpu::native_sk_blob_bytes(gu_code, dn_code, n_embd, n_ff, dn_off);
 }
 
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
@@ -4671,12 +4668,13 @@ namespace {
 // (n_ff values each) in dn_code.  The weights are stored in the rotated basis (W H128 on the columns), so the gate/up
 // rows read the rotated activation (NativeFmt's had_gu, block 128, no signs), and the down rows read
 // H128(swiglu(gate, up) / S_xd).  An expert has its own codes, so a layer mixes them: the kernels take the code from
-// the group's blob and branch on it (a work-group is one group's, so the branch is the whole work-group's).
+// the group's blob and branch on it (a work-group is one group's, so the branch is the whole work-group's): codes 1
+// to 8 (the Compact build's S1.5, S2_E8P, S3_K and S4_K; Balanced's and Ultra's S3_K to S8_K).
 // XeStrata-890M: written and measured on the 890M; other devices take the same kernels (unverified there).
 template<int C> struct SplitSk {
     struct W { int v[8]; float d; };
     static W load(const void* blk, int, int iqs, const sk_rows::Tables* t) {
-        const sk_rows::Block32 b = sk_rows::block32<C>(static_cast<const uint8_t*>(blk), 32 * iqs, t);
+        const sk_rows::Block32 b = sk_rows::block32<C, true>(static_cast<const uint8_t*>(blk), 32 * iqs, t);
         W r{};
         for (int j = 0; j < 8; ++j) r.v[j] = (int) b.v[j];
         r.d = b.s;
@@ -4690,16 +4688,39 @@ template<int C> struct SplitSk {
     }
 };
 template<> struct Split<kStrataSk + 1> : SplitSk<1> {};
+template<> struct Split<kStrataSk + 2> : SplitSk<2> {};
 template<> struct Split<kStrataSk + 3> : SplitSk<3> {};
 template<> struct Split<kStrataSk + 4> : SplitSk<4> {};
+template<> struct Split<kStrataSk + 5> : SplitSk<5> {};
+template<> struct Split<kStrataSk + 6> : SplitSk<6> {};
 template<> struct Split<kStrataSk + 7> : SplitSk<7> {};
+template<> struct Split<kStrataSk + 8> : SplitSk<8> {};
 template<> struct Fmt<kStrataSk + 1> : FmtOf<kStrataSk + 1, sk_rows::sb_bytes(1), 256, 8, 1> {};
+template<> struct Fmt<kStrataSk + 2> : FmtOf<kStrataSk + 2, sk_rows::sb_bytes(2), 256, 8, 1> {};
 template<> struct Fmt<kStrataSk + 3> : FmtOf<kStrataSk + 3, sk_rows::sb_bytes(3), 256, 8, 1> {};
 template<> struct Fmt<kStrataSk + 4> : FmtOf<kStrataSk + 4, sk_rows::sb_bytes(4), 256, 8, 1> {};
+template<> struct Fmt<kStrataSk + 5> : FmtOf<kStrataSk + 5, sk_rows::sb_bytes(5), 256, 8, 1> {};
+template<> struct Fmt<kStrataSk + 6> : FmtOf<kStrataSk + 6, sk_rows::sb_bytes(6), 256, 8, 1> {};
 template<> struct Fmt<kStrataSk + 7> : FmtOf<kStrataSk + 7, sk_rows::sb_bytes(7), 256, 8, 1> {};
+template<> struct Fmt<kStrataSk + 8> : FmtOf<kStrataSk + 8, sk_rows::sb_bytes(8), 256, 8, 1> {};
 
 constexpr int kSkHead = (int) sizeof(SkExpertHead);
 constexpr float kSkNorm128 = 0.08838834764831845f;   // 1 / sqrt(128)
+
+// The Walsh-Hadamard transform of 128 values a sub-group holds, lane l the values k * 32 + l (k 0..3): the steps of
+// distance 1..16 are exchanges between lanes, those of 32 and 64 between a lane's own four.  Sylvester order, not
+// yet normalised (kSkNorm128).
+inline void sk_h128(const sycl::sub_group& sg, int lane, float (&hv)[4]) {
+    for (uint32_t d = 1; d < 32; d *= 2) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float o = strata_shfl_xor(sg, hv[k], (int) d);
+            hv[k] = ((uint32_t) lane & d) != 0 ? o - hv[k] : hv[k] + o;
+        }
+    }
+    const float a0 = hv[0] + hv[1], a1 = hv[0] - hv[1], a2 = hv[2] + hv[3], a3 = hv[2] - hv[3];
+    hv[0] = a0 + a2; hv[1] = a1 + a3; hv[2] = a0 - a2; hv[3] = a1 - a3;
+}
 
 // a row's sums for the code c (sk_code_ok): seg_dot_multi of the code's type
 template<int LPR, bool APU>
@@ -4708,9 +4729,13 @@ inline void sk_seg_dot(int c, const sycl::sub_group& sg, const uint8_t* row, con
     using Tb = sk_rows::Tables;
     switch (c) {
         case 1: seg_dot_multi<kStrataSk + 1, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
+        case 2: seg_dot_multi<kStrataSk + 2, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
         case 3: seg_dot_multi<kStrataSk + 3, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
         case 4: seg_dot_multi<kStrataSk + 4, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
-        default: seg_dot_multi<kStrataSk + 7, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
+        case 5: seg_dot_multi<kStrataSk + 5, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
+        case 6: seg_dot_multi<kStrataSk + 6, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
+        case 7: seg_dot_multi<kStrataSk + 7, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
+        default: seg_dot_multi<kStrataSk + 8, LPR, kEntriesPass, false, APU, ContigAct, Tb, false>(sg, row, x, n, nb, nb, seg_lane, s, t); break;
     }
 }
 
@@ -4799,15 +4824,7 @@ sycl::event launch_sk_gu_fused(sycl::queue& q, size_t cap_groups, const unsigned
                         hv[k] = canon::silu_mul(res[warp * kSkGuRows + v], res[warp * kSkGuRows + 128 + v]) /
                                 (float) sxd[r0 + v];
                     }
-                    for (uint32_t d = 1; d < 32; d *= 2) {
-#pragma unroll
-                        for (int k = 0; k < 4; ++k) {
-                            const float o = strata_shfl_xor(sg, hv[k], (int) d);
-                            hv[k] = ((uint32_t) lane & d) != 0 ? o - hv[k] : hv[k] + o;
-                        }
-                    }
-                    const float a0 = hv[0] + hv[1], a1 = hv[0] - hv[1], a2 = hv[2] + hv[3], a3 = hv[2] - hv[3];
-                    hv[0] = a0 + a2; hv[1] = a1 + a3; hv[2] = a0 - a2; hv[3] = a1 - a3;
+                    sk_h128(sg, lane, hv);
 #pragma unroll
                     for (int k = 0; k < 4; ++k) {
                         auto* y = reinterpret_cast<uint8_t*>(hq + (size_t) (c0 + warp) * hb + (size_t) (r0 / 32 + k));
@@ -5039,6 +5056,87 @@ void expert_grouped_rows(const NativeExpertLayout& L, const unsigned long long* 
     sync_if_needed(stream, e, "native_expert_grouped");
 }
 }  // namespace
+
+namespace {
+// the 32 values from value j0 of the super-block at blk in the code c (1 to 8), on the global tables
+inline sk_rows::Block32 sk_block32_any(int c, const uint8_t* blk, int j0) {
+    switch (c) {
+        case 1: return sk_rows::block32<1>(blk, j0);
+        case 2: return sk_rows::block32<2, true>(blk, j0);
+        case 3: return sk_rows::block32<3, true>(blk, j0);
+        case 4: return sk_rows::block32<4, true>(blk, j0);
+        case 5: return sk_rows::block32<5, true>(blk, j0);
+        case 6: return sk_rows::block32<6, true>(blk, j0);
+        case 7: return sk_rows::block32<7>(blk, j0);
+        default: return sk_rows::block32<8, true>(blk, j0);
+    }
+}
+}  // namespace
+
+void sk_dequant_expert_f16(const uint8_t* blob, int64_t n_embd, int64_t n_ff, uint16_t* gu, uint16_t* d, void* stream) {
+    require(n_embd > 0 && n_ff > 0 && n_embd % 256 == 0 && n_ff % 256 == 0, "sk_dequant_expert_f16");
+    auto& q = queue_for(stream);
+    // an item a block of 32 values: the 2 n_ff gate/up rows' blocks, then the n_embd down rows'
+    const int64_t gu_blocks = 2 * n_ff * (n_embd / 32), d_blocks = n_embd * (n_ff / 32);
+    auto* gu_h = reinterpret_cast<sycl::half*>(gu);
+    auto* d_h = reinterpret_cast<sycl::half*>(d);
+    const sycl::event e = q.parallel_for(sycl::range<1>((size_t) (gu_blocks + d_blocks)), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0];
+        const auto* head = reinterpret_cast<const SkExpertHead*>(blob);
+        const auto* sxd = reinterpret_cast<const sycl::half*>(blob + kSkHead);
+        if (i < gu_blocks) {
+            const int gc = (int) head->gu_code;
+            const int64_t row = i / (n_embd / 32), b = i % (n_embd / 32);   // the stored row: gate rows, then up rows
+            const size_t row_bytes = (size_t) (n_embd / 256) * (size_t) sk_rows::sb_bytes(gc);
+            const uint8_t* blk = blob + kSkHead + (size_t) n_ff * 2 + (size_t) row * row_bytes +
+                                 (size_t) (b / 8) * (size_t) sk_rows::sb_bytes(gc);
+            const sk_rows::Block32 v = sk_block32_any(gc, blk, (int) (b % 8) * 32);
+            const bool up = row >= n_ff;
+            const int64_t r = up ? row - n_ff : row;
+            const float s = up ? v.s / (float) sxd[r] : v.s;
+            sycl::half* out = gu_h + (size_t) (2 * r + (up ? 1 : 0)) * (size_t) n_embd + (size_t) b * 32;
+            for (uint32_t j = 0; j < 32; ++j)
+                out[j] = (sycl::half) ((float) (int8_t) (v.v[j / 4] >> (8u * (j % 4))) * s);
+        } else {
+            const int dc = (int) head->dn_code;
+            const int64_t k = i - gu_blocks, row = k / (n_ff / 32), b = k % (n_ff / 32);
+            const size_t row_bytes = (size_t) (n_ff / 256) * (size_t) sk_rows::sb_bytes(dc);
+            const uint8_t* blk = blob + head->dn_off + (size_t) row * row_bytes +
+                                 (size_t) (b / 8) * (size_t) sk_rows::sb_bytes(dc);
+            const sk_rows::Block32 v = sk_block32_any(dc, blk, (int) (b % 8) * 32);
+            sycl::half* out = d_h + (size_t) row * (size_t) n_ff + (size_t) b * 32;
+            for (uint32_t j = 0; j < 32; ++j)
+                out[j] = (sycl::half) ((float) (int8_t) (v.v[j / 4] >> (8u * (j % 4))) * v.s);
+        }
+    });
+    sync_if_needed(stream, e, "sk_dequant_expert_f16");
+}
+
+void sk_quantize_act(const float* x, void* x_q8_1, int64_t n_embd, int64_t rows, void* stream) {
+    if (rows <= 0 || n_embd <= 0) return;
+    if (n_embd % 128 != 0) throw core::DeviceError("sk_quantize_act: n_embd is not a multiple of 128");
+    auto& q = queue_for(stream);
+    const int64_t per_row = n_embd / 128, n_sg = rows * per_row;   // a sub-group a block of 128
+    auto* xq = static_cast<block_q8_1*>(x_q8_1);
+    const sycl::event e = q.parallel_for(
+        sycl::nd_range<1>((size_t) ((n_sg + 7) / 8) * 8 * kWarp, (size_t) 8 * kWarp),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(8 * kWarp), sycl::reqd_sub_group_size(kWarp)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t b = (int64_t) it.get_group(0) * 8 + (int64_t) sg.get_group_linear_id();
+            if (b >= n_sg) return;   // the whole sub-group
+            const int lane = (int) sg.get_local_linear_id();
+            const float* xv = x + (size_t) b * 128;   // (rows are n_embd floats one after another)
+            float hv[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) hv[k] = xv[k * 32 + lane];
+            sk_h128(sg, lane, hv);
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                q8act::q8_1_block<q8act::Canon<32>>(sg, hv[k] * kSkNorm128,
+                                                    reinterpret_cast<uint8_t*>(xq + (size_t) b * 4 + (size_t) k), lane);
+        });
+    sync_if_needed(stream, e, "sk_quantize_act");
+}
 
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,

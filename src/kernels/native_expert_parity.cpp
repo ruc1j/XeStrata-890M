@@ -1046,8 +1046,14 @@ static int check_sk(void* s, bool bench) {
     namespace sk = strata::quant::sk;
     namespace gpu = strata::gpu;
     const int64_t D = 2048, I = 512;
-    const int test_pairs[8][2] = {{1, 1}, {7, 7}, {3, 4}, {4, 4}, {7, 7}, {1, 1}, {4, 4}, {3, 4}};
-    const int bench_pairs[8][2] = {{1, 1}, {1, 1}, {7, 7}, {1, 1}, {3, 4}, {1, 1}, {7, 7}, {1, 1}};
+    // (the pairs the builds have: Compact 1/1, 7/7, 3/4, 4/4; Balanced 4/5, 6/6, 3/4, 5/6, 6/8; and 2/2, 8/8)
+    const int test_pairs[12][2] = {{1, 1}, {7, 7}, {3, 4}, {4, 4}, {4, 5}, {6, 6}, {5, 6}, {6, 8}, {2, 2}, {8, 8}, {7, 7}, {1, 1}};
+    // the bench's token: the pairs by how often the build's profile says they are hit (SK_BENCH_MIX=compact: 1/1 and
+    // 7/7 three each, 3/4 two; else Balanced: 6/6 three, 4/5 two, 6/8, 5/6 and 3/4 one each)
+    const char* mix = bench ? std::getenv("SK_BENCH_MIX") : nullptr;
+    const bool compact_mix = mix != nullptr && std::strcmp(mix, "compact") == 0;
+    const int compact_pairs[8][2] = {{7, 7}, {1, 1}, {3, 4}, {7, 7}, {1, 1}, {4, 4}, {7, 7}, {3, 4}};
+    const int balanced_pairs[8][2] = {{6, 6}, {4, 5}, {6, 8}, {6, 6}, {5, 6}, {4, 5}, {6, 6}, {3, 4}};
     // SK_BENCH_PAIR=gu,dn: the bench with eight experts of one pair of codes
     int one_pair[8][2];
     bool one = false;
@@ -1060,8 +1066,8 @@ static int check_sk(void* s, bool bench) {
             one = true;
         }
     }
-    const auto& pairs = one ? one_pair : bench ? bench_pairs : test_pairs;
-    const int G = 8, T = bench ? 1 : 6;
+    const int (*pairs)[2] = one ? one_pair : !bench ? test_pairs : compact_mix ? compact_pairs : balanced_pairs;
+    const int G = bench ? 8 : 12, T = bench ? 1 : 6;
     std::mt19937 rng(20261208);  // NOLINT(cert-msc51-cpp,bugprone-random-generator-seed): reproducible parity input
     std::vector<size_t> off((size_t) G + 1, 0), dn((size_t) G, 0);
     for (int g = 0; g < G; ++g) {
@@ -1227,9 +1233,80 @@ static int check_sk(void* s, bool bench) {
                 worst_down = std::max(worst_down, std::sqrt(num / std::max(den, 1e-30)));
             }
         }
+        // sk_quantize_act: the q8_1 of H128(x) within half a step of the host's transform
+        double worst_x = 0.0;
+        {
+            gpu::copy(d_x, x.data(), x.size() * 4);
+            k::sk_quantize_act(d_x, d_xq, D, T, s);
+            gpu::stream_sync(s);
+            gpu::copy(xq.data(), d_xq, xq.size());
+            std::vector<double> ref((size_t) D), got, st;
+            for (int t = 0; t < T; ++t) {
+                for (int64_t c = 0; c < D; ++c) ref[(size_t) c] = x[(size_t) t * (size_t) D + (size_t) c];
+                for (int64_t blk = 0; blk < D; blk += 128) {
+                    double* v = ref.data() + blk;
+                    for (int h = 1; h < 128; h *= 2)
+                        for (int i = 0; i < 128; i += 2 * h)
+                            for (int j = i; j < i + h; ++j) {
+                                const double a = v[j], c = v[j + h];
+                                v[j] = a + c;
+                                v[j + h] = a - c;
+                            }
+                    for (int i = 0; i < 128; ++i) v[i] *= 0.08838834764831845;
+                }
+                deq(xq.data() + (size_t) t * (size_t) (D / 32) * 36, D, got, &st);
+                for (int64_t c = 0; c < D; ++c)
+                    worst_x = std::max(worst_x, std::fabs(got[(size_t) c] - ref[(size_t) c]) / std::max(st[(size_t) c], 1e-30));
+            }
+        }
+        // sk_dequant_expert_f16: each group's FP16 matrices against the host's decode (the up rows over S_xd)
+        double worst_dq = 0.0;
+        {
+            uint16_t *d_gu = nullptr, *d_d = nullptr;
+            gpu::alloc_device(&d_gu, (size_t) (2 * I) * (size_t) D * 2);
+            gpu::alloc_device(&d_d, (size_t) D * (size_t) I * 2);
+            std::vector<uint16_t> gu16((size_t) (2 * I) * (size_t) D), d16((size_t) D * (size_t) I);
+            for (int g = 0; g < G; ++g) {
+                const uint8_t* b = pool + off[(size_t) g];
+                const auto gc = (sk::SkCode) pairs[g][0], dc = (sk::SkCode) pairs[g][1];
+                const size_t gu_row = (size_t) (D / 256) * sk::superblock_bytes(gc), d_row = (size_t) (I / 256) * sk::superblock_bytes(dc);
+                k::sk_dequant_expert_f16(b, D, I, d_gu, d_d, s);
+                gpu::stream_sync(s);
+                gpu::copy(gu16.data(), d_gu, gu16.size() * 2);
+                gpu::copy(d16.data(), d_d, d16.size() * 2);
+                const uint8_t* rows = b + sizeof(k::SkExpertHead) + (size_t) I * 2;
+                for (int64_t r = 0; r < 2 * I; r += 37) {   // a sample of the rows
+                    sk::dequant_sk_row(rows + (size_t) r * gu_row, gc, wrow.data(), (size_t) D);
+                    const bool up = r >= I;
+                    ggml_fp16_t sh;
+                    std::memcpy(&sh, b + sizeof(k::SkExpertHead) + (size_t) (up ? r - I : r) * 2, 2);
+                    const double div = up ? (double) ggml_fp16_to_fp32(sh) : 1.0;
+                    const uint16_t* got = gu16.data() + (size_t) (2 * (up ? r - I : r) + (up ? 1 : 0)) * (size_t) D;
+                    for (int64_t c = 0; c < D; ++c) {
+                        const double want = (double) wrow[(size_t) c] / div;
+                        worst_dq = std::max(worst_dq, std::fabs((double) ggml_fp16_to_fp32(got[c]) - want) / std::max(std::fabs(want), 1e-4));
+                    }
+                }
+                for (int64_t r = 0; r < D; r += 53) {
+                    sk::dequant_sk_row(b + dn[(size_t) g] + (size_t) r * d_row, dc, wrow.data(), (size_t) I);
+                    for (int64_t c = 0; c < I; ++c) {
+                        const double want = wrow[(size_t) c];
+                        worst_dq = std::max(worst_dq, std::fabs((double) ggml_fp16_to_fp32(d16[(size_t) r * (size_t) I + (size_t) c]) - want) /
+                                                          std::max(std::fabs(want), 1e-4));
+                    }
+                }
+            }
+            gpu::free(d_gu);
+            gpu::free(d_d);
+        }
+        // (a step where the kernel's float sums rounded the other way, as h below; FP16: 11 bits)
+        const bool ok_x = worst_x <= 0.6, ok_dq = worst_dq <= 1e-3;
+        std::printf("sk: sk_quantize_act within %.3f steps  %s; sk_dequant_expert_f16 rel %.2e  %s\n", worst_x,
+                    ok_x ? "ok" : "FAIL", worst_dq, ok_dq ? "ok" : "FAIL");
+        failures += (ok_x ? 0 : 1) + (ok_dq ? 0 : 1);
         // h: within half a quantization step, a whole one where the kernel's float sums rounded the other way (rare)
         const bool ok = worst_h <= 1.01 && off_steps * 200 <= n_h && worst_down <= 2e-5;
-        std::printf("sk (S1.5, S2_E8P, S3_K, S4_K; %d entries): h within %.3f steps (%lld of %lld above 0.51), "
+        std::printf("sk (codes 1 to 8; %d entries): h within %.3f steps (%lld of %lld above 0.51), "
                     "down rel %.2e  %s\n", E, worst_h, (long long) off_steps, (long long) n_h, worst_down,
                     ok ? "ok" : "FAIL");
         failures += ok ? 0 : 1;

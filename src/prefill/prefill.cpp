@@ -1888,6 +1888,10 @@ constexpr int64_t kBih3MatrixRows = 48;
 // +27 to 60% on the RTX and +4 to 20% on the RX; the 4K prompt the same (2026-11-21).  XESTRATA_BIH3_F16_ROWS sets the
 // rows, XESTRATA_BIH3_PROMPT_F16=0|1 fixes the choice (A/B).
 constexpr int64_t kBih3F16Rows = 16;
+// .strata v1.2's experts (cpu::native_sk_fmt): a mixed layout whose experts the FP16 path dequantizes one by one
+// (kernels::sk_dequant_expert_f16); none of R1Q2's buffers or products
+bool lay_sk(const strata::kernels::cpu::ExpertLayout& lay) { return lay.native && !lay.fmt.empty() && lay.fmt[0].sk; }
+
 bool bih3_prompt_f16(int64_t rows, int64_t experts) {
     static const int env = [] {
         const char* v = strata::env_get("BIH3_PROMPT_F16");
@@ -1935,7 +1939,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     Alloc all = a;   // carve's order: the larger of the two sets, then the latent buffers
     all.used = std::max(a.used, q8.used);
     for (const size_t bytes : latent_set_sizes(T)) all.take<uint8_t>(bytes, ok);
-    if (strata::kernels::cpu::expert_layout().mixed()) {
+    if (strata::kernels::cpu::expert_layout().mixed() && !lay_sk(strata::kernels::cpu::expert_layout())) {
         all.take<float>(T * N, ok);
         all.take<uint8_t>(T * (N / 32) * 36, ok);
         all.take<uint8_t>(strata::kernels::bih3_r1q2_prompt_scratch_bytes((int64_t) T, N, 640), ok);
@@ -2750,7 +2754,7 @@ bool Prefill::carve(size_t T, void* alloc) {
                 }
             }
         }
-        if (strata::kernels::cpu::expert_layout().mixed()) {
+        if (strata::kernels::cpu::expert_layout().mixed() && !lay_sk(strata::kernels::cpu::expert_layout())) {
             m.bih3_rotated = c.take<float>(T * N, ok);
             m.bih3_xq = c.take<uint8_t>(T * (N / 32) * 36, ok);
             m.bih3_scratch = c.take<uint8_t>(strata::kernels::bih3_r1q2_prompt_scratch_bytes((int64_t) T, N, 640), ok);
@@ -4748,7 +4752,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     int64_t routed = 0;   // the experts this layer routes to: a chunk's layer takes MMQ by their mean rows
                     for (int32_t e = 0; e < m.g->n_expert; ++e) routed += m.cnt[(size_t) e] > 0;
                     // a mixed (bih3 R1Q2) layer: its own products, or dequantized into the FP16 path below
-                    const bool bih3_own = lay.mixed() && !bih3_prompt_f16(T * K, routed);
+                    const bool bih3_own = lay.mixed() && !lay_sk(lay) && !bih3_prompt_f16(T * K, routed);
                     // ---- the latent MoE (Edge0): the experts run at the latent width on the GPU, D and U the
                     // shell's projections around them.  Where this layer takes the int8 products, its experts are the
                     // standard path's below (latent_mmq_d before them, latent_mmq_u after); else the dp4a arm
@@ -4843,7 +4847,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const strata::kernels::cpu::NativeFmt* ffmt = lay.native ? &lay.fmt[(size_t) l] : nullptr;
                         // A mixed (R1Q2) layer on the FP16 path takes its resident experts the same way
                         // (bih3_r1q2_gemm_grouped_f16: the codes decoded in the tile to bih3_r1q2_dequant_f16's values).
-                        const bool fuse_bih3 = lay.mixed() && !bih3_own && ffmt != nullptr && ffmt->n_embd % 128 == 0 &&
+                        const bool fuse_bih3 = lay.mixed() && !lay_sk(lay) && !bih3_own && ffmt != nullptr && ffmt->n_embd % 128 == 0 &&
                                                ffmt->n_ff % 128 == 0;
                         const bool fuse_res = fused_on && !use_mmq && ffmt != nullptr && m.host_res && m.cache &&
                                               strata::kernels::has_form(strata::kernels::MatrixForm::f16_from_blocks) &&
@@ -5173,7 +5177,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // APR (prism.hadamard): folded gate/up take H (s * x), folded down H (s * h), on the FP16 path
                         // (mmq_plan gives such a layer no int8 products); the CPU's rows rotate in native_quant_act
                         const bool had_gu = lay.native && lay.fmt[(size_t) l].had_gu;
-                        const bool had_d = lay.native && lay.fmt[(size_t) l].had_d;
+                        // (.strata v1.2's experts: the down rows read H128 of h too, without signs)
+                        const bool had_d = lay.native && (lay.fmt[(size_t) l].had_d || lay.fmt[(size_t) l].sk);
                         const int had_block = lay.native ? lay.fmt[(size_t) l].had_block : 0;
                         const float* had_sx = had_gu ? strata::kernels::hadamard_device_signs(lay.fmt[(size_t) l].gu_signs,
                                                                                               (int) lay.fmt[(size_t) l].n_embd)
@@ -5700,7 +5705,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // dequantize into the group's slot q; the group's products once it is full (or the last)
                             const int G = g_expert_group, q = (int) ((j - nf) % (size_t) G);   // groups from nf on
                             uint16_t *gu16 = m.dq_gu + q * GU_ELEMS, *d16 = m.dq_d + q * D_ELEMS;
-                            if (lay.mixed()) {
+                            if (lay.mixed() && lay.format(l, order[j]).sk) {
+                                const auto& f = lay.format(l, order[j]);
+                                strata::kernels::sk_dequant_expert_f16(blob_dev, f.n_embd, f.n_ff, gu16, d16, m.cs);
+                            } else if (lay.mixed()) {
                                 const auto& f = lay.format(l, order[j]);
                                 strata::kernels::Bih3R1q2Layer layer;
                                 layer.n_embd = (int) f.n_embd; layer.n_ff = (int) f.n_ff;
@@ -7022,7 +7030,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
         // the int8 products or the FP16 path, as the default path chooses for a chunk's layer (int8_rows_below), by
         // the rows the super-chunk's routed experts average; mixed R1Q2 and Hadamard-folded layers take the FP16 path.
         const bool had_gu = lay.native && lay.fmt[(size_t) l].had_gu;
-        const bool had_d = lay.native && lay.fmt[(size_t) l].had_d;
+        const bool had_d = lay.native && (lay.fmt[(size_t) l].had_d || lay.fmt[(size_t) l].sk);   // (as the helper's)
         const int had_block = lay.native ? lay.fmt[(size_t) l].had_block : 0;
         const float* had_sx = had_gu ? strata::kernels::hadamard_device_signs(lay.fmt[(size_t) l].gu_signs,
                                                                               (int) lay.fmt[(size_t) l].n_embd)
@@ -7236,7 +7244,10 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 // goes on with the expert before it is a group's first (the one before had G rows), in slot 0 already
                 if (first_ent || q != 0) {
                     uint16_t *gu16 = m.dq_gu + q * GU_ELEMS, *d16 = m.dq_d + q * D_ELEMS;
-                    if (lay.mixed()) {
+                    if (lay.mixed() && lay.format(l, e).sk) {
+                        const auto& f = lay.format(l, e);
+                        strata::kernels::sk_dequant_expert_f16(blob_dev, f.n_embd, f.n_ff, gu16, d16, cs);
+                    } else if (lay.mixed()) {
                         const auto& f = lay.format(l, e);
                         strata::kernels::Bih3R1q2Layer bl;
                         bl.n_embd = (int) f.n_embd; bl.n_ff = (int) f.n_ff;

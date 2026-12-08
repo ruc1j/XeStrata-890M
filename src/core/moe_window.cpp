@@ -112,6 +112,15 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
     }
     max_ff_ = max_ff;
     mixed_ = lay.mixed();
+    // .strata v1.2's experts (native_sk_fmt): mixed sizes, their codes in each blob; none of R1Q2's tables
+    sk_ = lay.native && !lay.fmt.empty() && lay.fmt[0].sk;
+    for (int64_t l = 0; sk_ && l < lay.n_layers; ++l) {
+        const auto& f = lay.fmt[(size_t) l];
+        if (!f.sk || f.n_embd != shape.n_embd || f.n_ff != max_ff) {
+            err = "moe window: a .strata expert layer of another width, or a layer of another kind beside them";
+            return false;
+        }
+    }
     dyn_scratch_ = dynamic_mmvq_scratch_on();
     {
         size_t fb = 0, tb = 0;
@@ -267,7 +276,7 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
                 strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), shape.n_embd, max_ff),
                 strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), max_ff)));
         }
-        if (lay.mixed()) {
+        if (lay.mixed() && !sk_) {
             bih3_types_ = b.take<uint8_t>((uint64_t) lay.n_layers * (uint64_t) lay.n_expert * 2);
             if (!dyn_scratch_) {
                 bih3_scratch_ = b.take<uint8_t>(strata::kernels::bih3_r1q2_grouped_scratch_bytes(
@@ -298,7 +307,7 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
     if (dyn_scratch_) {
         if (!ensure_batch_scratch(std::min(shape.max_t, 4), err)) return false;
     }
-    if (lay.mixed()) {
+    if (lay.mixed() && !sk_) {
         std::vector<uint8_t> types((size_t) lay.n_layers * (size_t) lay.n_expert * 2);
         for (int64_t l = 0; l < lay.n_layers; ++l) for (int64_t e = 0; e < lay.n_expert; ++e) {
             const auto& f = lay.format(l, e);
@@ -750,6 +759,15 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
     auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t grid_groups) {
         if (fp != nullptr) {   // the layer's GGUF formats
             const auto& f = *fp;
+            if (f.sk) {   // the codes are the blobs' own
+                NativeExpertLayout L;
+                L.sk = true;
+                L.n_embd = f.n_embd;
+                L.n_ff = f.n_ff;
+                native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap, nat_xq(tb), hit_scratch_, hit_out, cs,
+                                      grid_groups);
+                return;
+            }
             if (lay.mixed()) {
                 Bih3R1q2Layer L;
                 L.n_embd = (int) f.n_embd; L.n_ff = (int) f.n_ff; L.n_expert = (int) lay.n_expert;
@@ -992,7 +1010,7 @@ bool MoeWindow::ensure_batch_scratch(int batch_t, std::string& err, bool* reallo
     if (reallocated != nullptr) *reallocated = false;
     if (!dyn_scratch_) return true;
     const int want_t = std::clamp(batch_t, 1, sh_.max_t);
-    if (hit_scratch_dyn_.batch_cap() >= want_t && (!mixed_ || bih3_scratch_dyn_.batch_cap() >= want_t)) return true;
+    if (hit_scratch_dyn_.batch_cap() >= want_t && (!mixed_ || sk_ || bih3_scratch_dyn_.batch_cap() >= want_t)) return true;
     const int64_t entries = static_cast<int64_t>(want_t) * sh_.k;
     const size_t hit_bytes = std::max<size_t>(
         static_cast<size_t>(strata::kernels::moe_hit_grouped_scratch_bytes(entries, sh_.n_embd, max_ff_)),
@@ -1005,7 +1023,7 @@ bool MoeWindow::ensure_batch_scratch(int batch_t, std::string& err, bool* reallo
     hit_scratch_ = hit_scratch_dyn_.data();
     hit_scratch_dyn_.set_batch_cap(want_t);
     bool moved_bih = false;
-    if (mixed_) {
+    if (mixed_ && !sk_) {
         const size_t bih_bytes =
             static_cast<size_t>(strata::kernels::bih3_r1q2_grouped_scratch_bytes(entries, sh_.n_embd, max_ff_));
         if (!bih3_scratch_dyn_.ensure(bih_bytes, err, &moved_bih)) {

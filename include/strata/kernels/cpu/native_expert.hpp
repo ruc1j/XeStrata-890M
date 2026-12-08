@@ -73,7 +73,35 @@ struct NativeFmt {
     bool has_gate = true;               ///< false for 2-projection experts (up + down only; up_off == 0)
     float situ_beta = 4.0f;
     float situ_linear_beta = 25.0f;
+    /// .strata v1.2's routed experts (Qwen4-35B-A3B; native_sk_fmt): the blob is a 16-byte head
+    /// (kernels::SkExpertHead), fp16 S_xd[n_ff], the gate rows from gate_off, the up rows from up_off and the down
+    /// rows from down_off, in the super-block codes gu_type - kNativeSkBase and d_type - kNativeSkBase.  The rows are
+    /// in the rotated basis: the gate/up rows read H128(x) (had_gu with had_block 128 and no signs, as a
+    /// prism.hadamard layer's; kernels::sk_quantize_act makes its q8_1 in one launch), the down rows
+    /// H128(swiglu / S_xd), which the GPU's rows make themselves (had_d stays false).  No CPU rows: every such
+    /// expert is computed on the GPU.
+    bool sk = false;
+    size_t gate_off = 0;                ///< the gate rows' offset (sk; 0 elsewhere)
 };
+
+/// The type ids of .strata's super-block codes as an expert's gu_type / d_type: this plus the code (1 to 8); the
+/// same numbers as kernels::kStrataSk (iq_mmq.hpp).
+inline constexpr int kNativeSkBase = 0x58530100;
+/// A super-block's bytes for a code (0: no such code).
+constexpr size_t native_sk_block_bytes(int code) {
+    return code == 1 ? 58 : code == 2 || code == 7 ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166
+           : code == 6 ? 198 : code == 8 ? 262 : 0;
+}
+/// Bytes of an sk blob of these codes: the head, S_xd, 2 n_ff gate/up rows of n_embd values, n_embd down rows of n_ff
+/// values, then eight bytes (the GPU's rows read the aligned words around a block) rounded up to 16; 0 for a code
+/// without a super-block or widths that are not whole super-blocks.  `dn_off`: where the down rows start.
+inline size_t native_sk_blob_bytes(int gu_code, int dn_code, int64_t n_embd, int64_t n_ff, size_t* dn_off = nullptr) {
+    const size_t gb = native_sk_block_bytes(gu_code), db = native_sk_block_bytes(dn_code);
+    if (gb == 0 || db == 0 || n_embd <= 0 || n_ff <= 0 || n_embd % 256 != 0 || n_ff % 256 != 0) return 0;
+    const size_t at = 16 + (size_t) n_ff * 2 + (size_t) (2 * n_ff) * (size_t) (n_embd / 256) * gb;
+    if (dn_off != nullptr) *dn_off = at;
+    return (at + (size_t) n_embd * (size_t) (n_ff / 256) * db + 8 + 15) & ~(size_t) 15;
+}
 
 /// Whether the layer's gate and up rows are of different types (a NativeFmt filled by native_fmt; one built another
 /// way leaves up_type at -1: the gate's).
@@ -85,6 +113,9 @@ bool native_experts_available() noexcept;
 /// is the up rows' when they differ, which must quantize the activation the same way.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 int up_type = -1, bool has_gate = true);
+
+/// Build the format of a .strata v1.2 expert of the super-block codes gu_code and dn_code (1 to 8).
+bool native_sk_fmt(int gu_code, int dn_code, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
 /// Build a bih3 R1Q2 format from types 182..194 and the gate, up and down scale tables.
 bool native_r1q2_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, const float (&p2)[3][4],

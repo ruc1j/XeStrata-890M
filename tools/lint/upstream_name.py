@@ -38,6 +38,9 @@ ALLOWED = [
     # upstream's standalone Qwen4-35B-A3B engine, which the documents name (XeStrata has no program of that name)
     r'\bstrata-q4-lite\b',
     r'STRATA(?:\\+x?0+)?\\+x01', r'format=strata\b',
+    # .strata v1.2 (Qwen4-35B-A3B's builds): the format's name, the file's magic, upstream's converter and XeStrata's
+    # packer named after the format, and their option that takes the file
+    r'\bstrata_v\d', r'STRATA\\+x00', r'STRATA magic', r'\bqwen4_strata_\w+', r'--strata\b',
     # the marks inside files and the state setup keeps beside them, which older files carry
     r'\bstrata-(?:ple|embd|pack)\b', r'strata-pack v', r'# strata pack index', r'\.strata-(?:pip\.json|mcp)\b',
     r'strata-shared-expert-arena', r'\bstrata_(?:tokenizer|onemath)\b',

@@ -249,6 +249,39 @@ size_t native_r1q2_scale_offset(const NativeFmt& f, int m) {
     return (size_t) m * gu;
 }
 
+bool native_sk_fmt(int gu_code, int dn_code, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+    size_t dn_off = 0;
+    const size_t bytes = native_sk_blob_bytes(gu_code, dn_code, n_embd, n_ff, &dn_off);
+    if (bytes == 0 || n_embd % 128 != 0 || n_ff % 128 != 0 || n_ff > kNativeMaxFF) {
+        err = "native experts: invalid .strata super-block code or dimensions";
+        return false;
+    }
+    f = NativeFmt{};
+    f.gu_type = f.up_type = kNativeSkBase + gu_code;
+    f.d_type = kNativeSkBase + dn_code;
+    f.gu_act = f.d_act = GGML_TYPE_Q8_1;
+    f.n_embd = n_embd;
+    f.n_ff = n_ff;
+    f.gu_row = f.up_row = (size_t) (n_embd / 256) * native_sk_block_bytes(gu_code);
+    f.d_row = (size_t) (n_ff / 256) * native_sk_block_bytes(dn_code);
+    f.gate_off = 16 + (size_t) n_ff * 2;
+    f.up_off = f.gate_off + f.gu_row * (size_t) n_ff;
+    f.down_off = dn_off;
+    f.bytes = bytes;
+    f.act_bytes = ggml_row_size(GGML_TYPE_Q8_1, n_embd);
+    f.h_bytes = ggml_row_size(GGML_TYPE_Q8_1, n_ff);
+    if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+        err = "native experts: .strata activation larger than the pool's buffers";
+        return false;
+    }
+    // the gate/up rows read H128(x): prism.hadamard's fields, so the paths that rotate a folded layer's input rotate
+    // this one's (no signs); had_d stays false, the GPU's rows make H128(swiglu / S_xd) themselves
+    f.had_block = 128;
+    f.had_gu = true;
+    f.sk = true;
+    return true;
+}
+
 bool native_r1q2_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, const float (&p2)[3][4],
                       NativeFmt& f, std::string& err) {
     if (gu_type < 182 || gu_type > 194 || d_type < 182 || d_type > 194 || n_embd <= 0 || n_ff <= 0 ||

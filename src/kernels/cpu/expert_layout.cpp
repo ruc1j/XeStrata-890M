@@ -391,6 +391,14 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         err = "experts_k.txt and r1q2.txt must both be present for a mixed R1Q2 pack";
         return false;
     }
+    // experts_sk.txt (tools/qwen4_strata_pack.py): .strata v1.2's experts, each with its own pair of super-block codes
+    // (`layer expert gu_code dn_code`), blobs of their own size one after another in experts.v2.bin
+    std::ifstream sk_kinds(pack_dir + "/experts_sk.txt");
+    const bool sk_mixed = (bool) sk_kinds;
+    if (sk_mixed && sync_v6) {
+        err = "experts_sk.txt and experts_k.txt in one pack";
+        return false;
+    }
     using ScaleTable = std::array<std::array<float, 4>, 3>;
     std::vector<ScaleTable> tables((size_t) n_layers);
     std::vector<bool> have_scales((size_t) n_layers, false);
@@ -444,12 +452,17 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 if (up || xs) {
                     const char* num = line.c_str() + (up ? sizeof up_tag : sizeof xs_tag) - 1;
                     const int v = (int) std::strtol(num, nullptr, 10);
-                    // xs2: xs1's lines with Hadamard-folded experts (hadamard.txt), what upstream's v5 says
-                    L.version = up ? v : v >= 2 ? 5 : 4;
-                    if (v > (up ? 6 : 2)) {
+                    // xs2: xs1's lines with Hadamard-folded experts (hadamard.txt), what upstream's v5 says;
+                    // xs3: .strata v1.2's experts (experts_sk.txt), xs1's lines with super-block codes as the types
+                    L.version = up ? v : v == 2 ? 5 : 4;
+                    if (v > (up ? 6 : 3)) {
                         err = std::string("native_experts.txt is ") + (up ? "v" : "xs") + std::to_string(v) +
-                              "; this engine reads upstream's v2-v6 and XeStrata's xs1-xs2 (repack with this "
+                              "; this engine reads upstream's v2-v6 and XeStrata's xs1-xs3 (repack with this "
                               "checkout's tools/iq_pack.py)";
+                        return false;
+                    }
+                    if (sk_mixed != (xs && v == 3)) {
+                        err = "native_experts.txt: xs3 and experts_sk.txt go together";
                         return false;
                     }
                 }
@@ -485,6 +498,9 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             for (int m = 0; m < 3; ++m) for (int q = 0; q < 4; ++q) p2[m][q] = tables[(size_t) l][m][q];
             if (!native_r1q2_fmt((int) gt, (int) dt, expert_embd ? expert_embd : H,
                                  expert_ff ? expert_ff : FF, p2, f, err)) return false;
+        } else if (sk_mixed) {   // (the layer's line: the codes of its largest expert)
+            if (!native_sk_fmt((int) gt, (int) dt, expert_embd ? expert_embd : H, expert_ff ? expert_ff : FF, f, err))
+                return false;
         } else if (!native_fmt((int) gt, (int) dt, expert_embd ? expert_embd : H,
                                expert_ff ? expert_ff : FF, f, err)) return false;
         if (f.bytes != blob) {
@@ -533,30 +549,37 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         L.bytes[(size_t) l] = blob;
         if (blob > L.max_blob) L.max_blob = blob;
     }
-    if (sync_v6) {
-        if (L.version != 6 || L.n_expert <= 0 ||
+    if (sync_v6 || sk_mixed) {
+        if ((sync_v6 && L.version != 6) || L.n_expert <= 0 ||
             (uint64_t) L.n_expert > std::numeric_limits<size_t>::max() / (uint64_t) n_layers) {
             err = "experts_k.txt: invalid version or expert count";
             return false;
         }
+        std::ifstream& kinds_in = sk_mixed ? sk_kinds : kinds;
         const size_t count = (size_t) n_layers * (size_t) L.n_expert;
         L.expert_fmt.resize(count);
         L.expert_off.resize(count);
         L.layer_size.assign((size_t) n_layers, 0);
         std::vector<bool> seen(count, false);
-        while (std::getline(kinds, line)) {
+        while (std::getline(kinds_in, line)) {
             if (line.empty() || line[0] == '#') continue;
             std::istringstream ss(line);
             long long l = -1, e = -1, gt = -1, dt = -1;
             std::string extra;
+            const long long t_lo = sk_mixed ? 1 : 182, t_hi = sk_mixed ? 8 : 194;
             if (!(ss >> l >> e >> gt >> dt) || (ss >> extra) || l < 0 || l >= n_layers ||
-                e < 0 || e >= L.n_expert || gt < 182 || gt > 194 || dt < 182 || dt > 194) {
-                err = "experts_k.txt: malformed line: " + line;
+                e < 0 || e >= L.n_expert || gt < t_lo || gt > t_hi || dt < t_lo || dt > t_hi) {
+                err = std::string(sk_mixed ? "experts_sk.txt" : "experts_k.txt") + ": malformed line: " + line;
                 return false;
             }
             const size_t i = L.expert_index(l, e);
             if (seen[i]) { err = "experts_k.txt: duplicate expert: " + line; return false; }
             seen[i] = true;
+            if (sk_mixed) {
+                if (!native_sk_fmt((int) gt, (int) dt, L.fmt[(size_t) l].n_embd, L.fmt[(size_t) l].n_ff, L.expert_fmt[i], err))
+                    return false;
+                continue;
+            }
             float p2[3][4];
             for (int m = 0; m < 3; ++m) for (int q = 0; q < 4; ++q) p2[m][q] = tables[(size_t) l][m][q];
             if (!native_r1q2_fmt((int) gt, (int) dt, L.fmt[(size_t) l].n_embd, L.fmt[(size_t) l].n_ff,
@@ -564,7 +587,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         }
         for (int64_t l = 0; l < n_layers; ++l) {
             uint64_t next = L.offset[(size_t) l], largest = 0;
-            if (next == ~0ull || !have_scales[(size_t) l]) {
+            if (next == ~0ull || (sync_v6 && !have_scales[(size_t) l])) {
                 err = "experts_k.txt: missing layer " + std::to_string(l);
                 return false;
             }

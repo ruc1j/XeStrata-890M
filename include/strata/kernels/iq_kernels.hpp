@@ -168,11 +168,24 @@ struct SkExpertHead {
     uint32_t reserved = 0;
 };
 static_assert(sizeof(SkExpertHead) == 16, "SkExpertHead is 16 bytes");
-/// The codes native_expert_grouped has rows for in an `sk` layout (S1.5, S3_K, S4_K, S2_E8P: the Compact build's).
-constexpr bool sk_expert_code_ok(int code) { return code == 1 || code == 3 || code == 4 || code == 7; }
+/// The codes native_expert_grouped has rows for in an `sk` layout: S1.5, S2_K to S6_K, S2_E8P and S8_K (the Compact,
+/// Balanced and Ultra builds').
+constexpr bool sk_expert_code_ok(int code) { return code >= 1 && code <= 8; }
 /// Bytes of an `sk` blob of these codes: the head, S_xd, 2 n_ff gate/up rows of n_embd values, n_embd down rows of
 /// n_ff values (0 for a code without a super-block); `dn_off`: where its down rows start.
 size_t sk_expert_blob_bytes(int gu_code, int dn_code, int64_t n_embd, int64_t n_ff, size_t* dn_off = nullptr);
+
+/// The activation an `sk` layout's gate/up rows read: `rows` rows of n_embd floats (a multiple of 128) to q8_1 blocks
+/// (36 bytes a block of 32, a scale each: canon_math.hpp's), each 128 values through the normalised Walsh-Hadamard
+/// transform first (Sylvester order, 1 / sqrt(128): upstream's fwht128).
+void sk_quantize_act(const float* x, void* x_q8_1, int64_t n_embd, int64_t rows, void* stream);
+
+/// One `sk` expert's weights to FP16 in iq_dequant_expert_f16's layout, for the prompt path: `gu` the gate and up
+/// rows interleaved (row 2r the gate's row r, row 2r + 1 the up's, n_embd values each), `d` the down matrix (n_embd
+/// rows of n_ff).  The up rows are divided by S_xd as they are written (silu(gate) * (up / S_xd) is the swiglu /
+/// S_xd the down rows read, after H128), so the caller's SwiGLU and its H128 of h need nothing more.
+void sk_dequant_expert_f16(const uint8_t* blob, int64_t n_embd, int64_t n_ff, uint16_t* gu, uint16_t* d,
+                           void* stream);
 
 /// The layout of one native expert blob: [gate rows | up rows | down rows], raw GGUF blocks.
 struct NativeExpertLayout {

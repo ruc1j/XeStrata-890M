@@ -5772,6 +5772,8 @@ std::vector<std::string> native_layer_problems(bool mixed_gu) {
         const NativeFmt& f = lay.fmt[(size_t) l];
         // Qwen3.8's window and prompt paths take the mixed R1Q2 format; PlainModel's mixed-gu path does not yet.
         if (lay.mixed() && !mixed_gu && f.r1q2) continue;
+        // .strata v1.2's experts (cpu::native_sk_fmt), the same two paths: every code has rows (sk_expert_code_ok)
+        if (lay.mixed() && !mixed_gu && f.sk) continue;
         const std::string at = "MoE layer " + std::to_string(l) + " (block " + std::to_string(lay.block_of(l)) + ")";
         const int up = f.up_type >= 0 ? f.up_type : f.gu_type;
         if (!mixed_gu && native_mixed_gu(f)) {

@@ -124,6 +124,30 @@ serve は、pack のチャットテンプレートから Qwen4-35B-A3B を見分
 サンプリングを指定しない要求には、モデルカードの値を使います（思考ありは temperature 1.0、top_p 0.95、top_k 20、思考なしは 0.7、0.8、20 と presence_penalty 1.5）。
 設定の `"effort_position": "end"` は、このモデルでは使われません。
 
+### upstream の `.strata` のビルド
+
+upstream が [strata-engine/Qwen4-35B-A3B-Strata](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata) で配る Compact、Balanced、Ultra（形式は strata_v1.2）も、同じエンジンで動かせます。
+エキスパートの重みは、ファイルの量子化のまま GPU で計算します。エキスパートごとに量子化が違うので、pack には 1 個ずつ大きさの違うエキスパートが並びます。
+
+1. `.strata` のファイルを 1 つ取ります（Balanced は 22.6 GB）。PLE の表は、Unsloth のシャード 2 か、同じリポジトリの `Qwen4-35B-A3B-PLE-Q4.gguf` を使います。
+1. 密なテンソルを GGUF にします。upstream のソースの `terminal/tools/qwen4_strata_to_gguf.py` を使います。
+   `python3 qwen4_strata_to_gguf.py --strata <.strata> --hf-dir <トークナイザーのフォルダ> --ple-gguf <PLE の定数を持つ GGUF> --out <密なテンソルの GGUF>` です（Balanced で 3.6 GB）。
+   `--hf-dir` には、リポジトリの `tokenizer/` の 3 つのファイルを `tokenizer-compat/` に、`generation_config.json` をその上に置いたフォルダを渡します。
+   `--ple-gguf` はヘッダーの `qwen4exp.ple.*` を読むだけなので、上の手順 3 で書いた幹だけのファイルでも通ります。
+1. pack を作ります。
+   `python3 tools/iq_pack.py --gguf <密なテンソルの GGUF> --out <pack> --compat-bf16` のあと、
+   `python3 tools/qwen4_strata_pack.py --strata <.strata> --out <pack>` でエキスパートを詰め直します（Balanced で 19.5 GB の `experts.v2.bin`）。
+   プロファイルは `python3 tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out <pack>/expert-profile.bin` です。
+   pack ができたあと、`.strata` のファイルは要りません。
+1. エンジンには `--pack <pack> --native <密なテンソルの GGUF> --native-dense-gguf <密なテンソルの GGUF> --ple-gguf <PLE の表の GGUF>
+   --expert-profile <pack>/expert-profile.bin --expert-cache 10240 --prefill auto --kv int8 --spec 2` を渡します。
+   エキスパートはすべて GPU で計算するので、`--expert-cache` は 10240（全部）にします。
+   MTP は、上の手順 4 で Unsloth のファイルから書いたフォルダがそのまま使えます（`--mtp <MTP のフォルダ> --spec 4 --spec-min-p 0.5 --mtp-hnorm pooled`）。
+
+Radeon 890M（Balanced）では、decode が MTP ありで 37.8 tok/s、なしで 26.4 tok/s（6 つの会話、greedy、200 トークン）、
+prefill が 3,389 トークンで 445 tok/s、14,468 トークンで 443 tok/s でした。greedy の答えは、MTP ありとなしで同じです。
+同じファイルを upstream の単体のエンジン（HIP）で動かすと、decode が 27.3 と 23.9 tok/s、prefill が 285 と 280 tok/s でした。
+
 ## 画像・動画・翻訳モデル
 
 - **画像生成・編集・SVG**: Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima、P-H3-Image（Mode C 既定 ON）、Nemotron-Labs-Image-30B-A3B（英語特化・NVIDIA 非商用）、Tools タブの **Unlimited-SVG**（MIT）。詳細は [IMAGE.ja.md](IMAGE.ja.md)。
