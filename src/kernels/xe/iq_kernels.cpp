@@ -4836,52 +4836,75 @@ sycl::event launch_sk_gu_fused(sycl::queue& q, size_t cap_groups, const unsigned
     });
 }
 
-// down: launch_native_down_impl's rows with the group's code
+// down: launch_native_down_lds_impl's layout with the group's code: a work-group takes 256 rows of one group against
+// kEntriesPass entries' h in local memory (measured on the 890M against rows that read h from device memory, both
+// at 4 lanes a row: a token's eight experts of the Balanced build's mix 263 us against 275)
+constexpr int kSkDownRows = 256;
 template<int LPR, bool APU>
 sycl::event launch_sk_down(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                            const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                            const block_q8_1* hq, int64_t n_embd, int64_t n_ff, float* out) {
-    constexpr int RPW = kWarp / LPR;
-    const size_t xgroups = (size_t) ((n_embd + (int64_t) 8 * RPW - 1) / ((int64_t) 8 * RPW));
+    constexpr int RPW = kWarp / LPR, WG = 8 * kWarp;
+    static_assert(kSkDownRows % (8 * RPW) == 0, "whole passes");
+    const int hb = (int) (n_ff / 32);
     return q.submit([&](sycl::handler& h) {
-    sycl::local_accessor<uint64_t, 1> tabs(sycl::range<1>((size_t) kSkTableWords), h);
-    h.parallel_for(sycl::nd_range<2>({cap_groups, xgroups * 8 * kWarp}, {1, (size_t) 8 * kWarp}),
-                          [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, 8 * kWarp),
-                                                     sycl::reqd_sub_group_size(kWarp)]] {
-        const sycl::sub_group sg = it.get_sub_group();
-        const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
-        uint64_t* tb = tabs.template get_multi_ptr<sycl::access::decorated::no>().get();
-        {
-            const auto* tsrc = reinterpret_cast<const uint64_t*>(&sk_rows::kTables);
-            for (int i = (int) it.get_local_id(1); i < kSkTableWords; i += 8 * kWarp) tb[i] = tsrc[i];
-        }
-        sycl::group_barrier(it.get_group());
-        const auto* tp = reinterpret_cast<const sk_rows::Tables*>(tb);
-        const int r0 = ((int) it.get_group(1) * 8 + warp) * RPW;
-        if (r0 >= n_embd) return;                                          // the whole sub-group
-        const int r = r0 + lane / LPR, seg_lane = lane % LPR;
-        const bool valid = r < n_embd;
-        const int nb = valid ? (int) (n_ff / 256) : 0, hb = (int) (n_ff / 32);
-        for (int g = (int) it.get_group(0); g < *n_groups; g += (int) it.get_group_range(0)) {
+        sycl::local_accessor<sycl::int4, 1> sh4(sycl::range<1>(((size_t) kEntriesPass * hb * 9 + 3) / 4), h);
+        sycl::local_accessor<uint64_t, 1> tabs(sycl::range<1>((size_t) kSkTableWords), h);
+        h.parallel_for(sycl::nd_range<2>({cap_groups, (size_t) ((n_embd + kSkDownRows - 1) / kSkDownRows) * WG}, {1, WG}),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, WG),
+                                                  sycl::reqd_sub_group_size(kWarp)]] {
+            const int g = (int) it.get_group(0);
+            if (g >= *n_groups) return;   // the whole work-group
+            const sycl::sub_group sg = it.get_sub_group();
+            const int tid = (int) it.get_local_id(1);
+            const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+            const int seg_lane = lane % LPR;
+            uint64_t* tb = tabs.template get_multi_ptr<sycl::access::decorated::no>().get();
+            {   // (read after the barrier that follows the first copy of h)
+                const auto* tsrc = reinterpret_cast<const uint64_t*>(&sk_rows::kTables);
+                for (int i = tid; i < kSkTableWords; i += WG) tb[i] = tsrc[i];
+            }
+            const auto* tp = reinterpret_cast<const sk_rows::Tables*>(tb);
+            auto* sh_v4 = sh4.template get_multi_ptr<sycl::access::decorated::no>().get();
+            int* sh = reinterpret_cast<int*>(sh_v4);
+            const auto* shb = reinterpret_cast<const block_q8_1*>(sh_v4);
             const uint8_t* blob = global_blob(grp_ptr[g]);
             const auto* head = reinterpret_cast<const SkExpertHead*>(blob);
             const int dc = (int) head->dn_code;
             const size_t d_row = (size_t) (n_ff / 256) * (size_t) sk_rows::sb_bytes(dc);
-            const uint8_t* wr = blob + head->dn_off + (size_t) (valid ? r : 0) * d_row;
+            const uint8_t* rows = blob + head->dn_off;
             const int e0 = grp_start[g], e1 = grp_start[g + 1];
-            for (int e = e0; e < e1; e += kEntriesPass) {
-                const int n = sycl::min(kEntriesPass, e1 - e);
-                const ContigAct xs{hq + (size_t) e * hb, hb};
-                float s[kEntriesPass];
-                sk_seg_dot<LPR, APU>(dc, sg, wr, xs, n, nb, seg_lane, s, tp);
-                if (valid && seg_lane == 0) {
+            const ContigAct xs{shb, hb};
+            for (int c0 = e0; c0 < e1; c0 += kEntriesPass) {
+                const int cn = sycl::min(kEntriesPass, e1 - c0);
+                // (the APU rows take this barrier only from the second chunk on, as launch_native_down_lds_impl's)
+                if (!APU || c0 != e0) sycl::group_barrier(it.get_group());
+                const int* src = (const int*) (hq + (size_t) c0 * hb);   // a group's entries are contiguous
+                const int n_int = cn * hb * 9;
+                if (n_int % 4 == 0 && (((uintptr_t) src) & 15u) == 0u) {
+                    const int n4 = n_int / 4;
+                    const auto* s4 = reinterpret_cast<const sycl::int4*>(src);
+                    for (int i = tid; i < n4; i += WG) sh_v4[i] = s4[i];
+                } else {
+                    for (int i = tid; i < n_int; i += WG) sh[i] = src[i];
+                }
+                sycl::group_barrier(it.get_group());
+                for (int p = 0; p < kSkDownRows / (8 * RPW); ++p) {
+                    const int r0 = (int) it.get_group(1) * kSkDownRows + (p * 8 + warp) * RPW;
+                    if (r0 >= n_embd) break;                                       // the whole sub-group
+                    const int r = r0 + lane / LPR;
+                    const bool valid = r < n_embd;
+                    const int nb = valid ? (int) (n_ff / 256) : 0;
+                    float s[kEntriesPass];
+                    sk_seg_dot<LPR, APU>(dc, sg, rows + (size_t) (valid ? r : 0) * d_row, xs, cn, nb, seg_lane, s, tp);
+                    if (valid && seg_lane == 0) {
 #pragma unroll
-                    for (int j = 0; j < kEntriesPass; ++j)
-                        if (j < n) out[(size_t) ent_dst[e + j] * n_embd + r] = s[j];
+                        for (int j = 0; j < kEntriesPass; ++j)
+                            if (j < cn) out[(size_t) ent_dst[c0 + j] * n_embd + r] = s[j];
+                    }
                 }
             }
-        }
-    });
+        });
     });
 }
 
@@ -4895,9 +4918,11 @@ void sk_expert_grouped_rows(const NativeExpertLayout& L, const unsigned long lon
     block_q8_1* hq = reinterpret_cast<block_q8_1*>((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const size_t cgs = (size_t) cap_groups;
-    launch_sk_gu_fused<gu_lpr<APU>(), APU, GU_ROWS>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L.n_embd, L.n_ff, hq);
-    const sycl::event e = launch_sk_down<STRATA_DOWN_SMALL_LPR, APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq,
-                                                                    L.n_embd, L.n_ff, out);
+    // The lanes a row, measured on the 890M with a token's eight experts of the Balanced build's mix: gate/up 16
+    // (226 us; 233 at the APU rows' 8, 296 at 4), down 8 (232 us with gate/up at 8; 263 at 4, 238 at 16).
+    launch_sk_gu_fused<GU_LPR, APU, GU_ROWS>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L.n_embd, L.n_ff, hq);
+    const sycl::event e = launch_sk_down<DOWN_LPR, APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L.n_embd,
+                                                         L.n_ff, out);
     sync_if_needed(stream, e, "native_expert_grouped");
 }
 
