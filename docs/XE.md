@@ -10,9 +10,9 @@ This document records how XeStrata's engine runs on Intel GPUs and how that was 
 How to use it is in the [README](../README.md) and the [details](DETAILS.md); how to build it, what setup does and the packages it needs, in [BUILD](BUILD.md).
 The Japanese version ([XE.ja.md](XE.ja.md)) is the original; this is its translation.
 
-XeStrata xe0.2.28-2 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
-It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.28 (engine 0.1.75, `e654c31`)
-(the sections from [Integration through Strata 0.1.75](#integration-through-strata-0175) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
+XeStrata xe0.2.29-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
+It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.29 (engine 0.1.77, `3f72fa2`)
+(the sections from [Integration through Strata 0.1.77](#integration-through-strata-0177) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
 The same SYCL code is compiled with intel/llvm for NVIDIA GPUs as well (the contrib-llvm build, [Build and run](BUILD.md#build-and-run)).
 Upstream's CUDA build is retired and its sources are removed.
 Upstream Strata (`3ce2523`) keeps them, and each Xe source names the CUDA file it ports in a comment.
@@ -397,6 +397,29 @@ Three interleaved rounds (24,576 slots, cooled between runs): the MTP 31.6 / 31.
 The tokens accepted a round are about the MTP's (about 2.5), but the drafter itself takes 7.8 ms a round (mostly the time the 890M's bandwidth needs to read the 5 layers' 0.5 GB of Q4_0 weights), longer than the MTP's about 4 ms, so decode is 6 to 7% slower. Where upstream measured DFlash2 4 to 12% faster than the MTP on AMD HIP, the cards (Strix Halo, the R9700) have 2.5 to 6 times the bandwidth. Issue #23's estimate (2026-10-24: the drafter's weight reads exceed the MTP's 4 ms, +2 to 3% at best) held. The drafter changes only the drafts; the verify decides the answers.
 
 The attention kernel upstream took from Strata-rdna3 (d31256b79) is here as well, opt-in (`STRATA_DF2_ATTN=3`). It stages Q, K and the transposed V as FP16 in local memory and computes S = Q K^T and O += P V on RDNA's matrix instructions (WMMA). Against a float64 reference it differs by 0.2 to 0.4% of the output's RMS (`dflash2_attention_parity`). Three interleaved rounds on the 890M (six chats, greedy, 400 tokens): the drafter went from 7.89 / 7.72 / 7.72 ms to 7.61 / 7.57 / 7.56 ms a round, and decode was 36.23 / 36.96 / 36.92 against 36.75 / 37.01 / 37.01 tok/s. The MTP in the same rounds: 40.81 / 42.27 / 42.02 tok/s. The answers were the MTP's in all three rounds. Most of the drafter's time is reading its weights, so a faster attention does not close the gap to the MTP. The default stays the FP32 kernel.
+
+## Integration through Strata 0.1.77
+
+The 403 commits (merges left out) from after upstream's Strata 0.2.28 (after e654c3151) to 0.2.29 (engine version 0.1.77, 2026-12-08, 3f72fa282) were looked at. Every subject was read, and the message and diff of the ones that touch the engine's shared parts, serve, setup or tools. The list is `.upstream-0177.md` (the repository root, outside git).
+237 of them change engine/, most of those upstream's standalone engine strata-q4-lite and the CUDA, HIP and Metal kernels. 107 are the app and the distribution tools. The path that runs Qwen3.8-Flash-Next on the 890M did not change.
+
+Taken:
+
+- ISTA-DASLab's GSQ-RCO GGUFs (Qwen4-35B-A3B's IQ2_S, Q2_K_XL, IQ3_XXS and IQ3_S). Upstream added IQ1_S gate/up and IQ2_XXS, IQ2_XS and IQ2_S down to its CUDA and HIP kernels (10fdb5b7d, a46d0d133, e9ac43b33). The fork's SYCL kernels computed every one of those types already, so what was added is checks and tools. The 27 gate/up and down pairs the four builds' layers use are in CTest as parity tests at the model's shape (2048 and 512; upstream's 54b6ae4be and 34023bade). `tools/qwen4_split_gguf.py` and `tools/qwen4_mtp_rt.py` read a build whose n-gram table is published as a file of its own name without the table beside it (the idea of c763f68db). The steps and the speed are in [MODELS.md](MODELS.md#ista-daslabs-gsq-rco-builds).
+- serve: a closing think tag written right after a code fence ends the thinking (a16119dac). Upstream reports that GSQ-RCO's IQ3_XXS sometimes closes a draft code block in its thinking and writes the tag glued to that fence. The tag was taken for a quotation, the answer went to the reasoning, and the reply was empty.
+- Engine: a STOP that arrives right after a GEN line is not lost (1a8001cf7, 7904b010e). The STOP flag was cleared after the request's line had been taken, so a STOP that arrived in between was cleared and the request ran to its last token. It is in the standard-input reader the two engines share (`StdinLines`).
+- Engine: when a prefix is borrowed from the conversation cache and the conversation to borrow from is already gone, the request prefills without borrowing (2e2190a2e). The engine used to exit.
+- serve: when the chat template cannot render the head `strata_prefix` points at on its own, the request is not refused and goes on without a pinned prefix (0bf690c8b). Qwen's templates refuse a head that holds only the system message.
+- MCP: `strata_start` and `strata_logs` take the long model ids setup writes (`custom-` and up to 48 characters; c92bbb157).
+- Engine: with a PLE table locked in RAM, the read-ahead hint (madvise) before a row is read is left out (a part of eae0e2f63).
+- tools: `qwen4_mtp_rt.py` reads the MTP block in a checkpoint's safetensors file (`--safetensors`; upstream's 6293196f5). An MTP retrained for code (beanscrack's CodeMTP), measured on the 890M, was as fast as the official MTP of 2026-12-07 (53.6 against 53.8 tok/s on the six chats, 59.9 against 60.3 tok/s on eight coding prompts). The recommended combination did not change.
+
+Not taken:
+
+- The changes to upstream's standalone engine strata-q4-lite (picture input, DFlash2, the stages for Strix Halo, RDNA2 and RDNA3, Blackwell and Volta). The fork runs Qwen4-35B-A3B on its own engine. The Strix Halo (gfx1151) changes make the decode of the `.strata` builds 15 to 16% faster in upstream's measurement. Their card check does not match the 890M (gfx1150). Whether their ideas carry over to the fork was not examined.
+- The CUDA, HIP and Metal kernels and defaults, the paths for several GPUs and for batching several requests, and the Windows-only changes.
+- setup's and the app's installation of Qwen4-35B-A3B (the list of GSQ-RCO builds, the replaced MTP, MTP.strata). The fork's setup does not offer this model yet.
+- Starting without a profile when every expert is resident (the second half of 202b7c6f2). It was not tried.
 
 ## Integration through Strata 0.1.75
 
