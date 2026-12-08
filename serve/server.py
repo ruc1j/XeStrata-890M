@@ -8025,6 +8025,18 @@ class Service:
                 return self.tok.encode(text, parse_special=True, plain=plain)
             return self.tok.encode(text, parse_special=True)
 
+        def safe_head_ids(msgs):
+            """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request
+            (upstream 0bf690c8b): Qwen's templates raise "No user query found in messages." for a head that holds
+            only the system message, which an agent chat's first turn marks as the prefix.  The request goes on
+            without a pinned prefix, said in the log."""
+            try:
+                return head_ids(msgs)
+            except ValueError as e:   # TemplateRequestError is one; so is any refusal of the template's raise_exception
+                print(f"[xestrata] strata_prefix {what} ignored: the chat template does not render that part of the "
+                      f"conversation alone ({e})", flush=True)
+                return None
+
         if "tokens" in spec:
             n = spec["tokens"]
         elif "messages" in spec:
@@ -8033,7 +8045,9 @@ class Service:
                 print(f"[xestrata] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and "
                       "the prefix must leave at least the last one", flush=True)
                 return {}
-            head = head_ids(messages[:k])
+            head = safe_head_ids(messages[:k])
+            if head is None:
+                return {}
             n = lcp(head, ids)
         else:
             i, chars = spec["message"], spec["chars"]
@@ -8042,7 +8056,9 @@ class Service:
                 print(f"[xestrata] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
                 return {}
             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
-            head = head_ids(cut)
+            head = safe_head_ids(cut)
+            if head is None:
+                return {}
             n = lcp(head, ids)
         if n < 1 or n >= len(ids) - 1:
             print(f"[xestrata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
