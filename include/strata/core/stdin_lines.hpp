@@ -33,8 +33,16 @@ public:
     /// starts the reader: the thread named xs-stdin, pinned to the auxiliary CPUs unless pin_aux is false
     explicit StdinLines(bool pin_aux = true);
 
-    /// STOP sets it; the owner clears it between requests (a STOP between requests ends nothing)
+    /// STOP sets it; the owner clears it between requests with clear_stale_stop (a STOP between requests ends nothing)
     std::atomic<bool>& stop() { return st_->stop_req; }
+    /// Between requests, for the line just taken: a STOP read before that line is stale and is cleared.  A GEN / GENI
+    /// line had the flag cleared by the reader as it was queued, in order with the lines read, so a STOP set by now
+    /// came after the line and is for it: nothing is cleared (the owner used to clear after taking the line and its
+    /// between-request work, and a STOP the server sent meanwhile was lost: the request ran to its last token;
+    /// upstream 1a8001cf7).  Nor is it cleared while a GEN / GENI waits behind the line (SAVE, GEN and STOP read
+    /// before SAVE is handled: the flag is that request's; upstream 7904b010e).  `admission`: the line is a batch
+    /// slot's (BGEN), which can be queued while another slot's admission is being stopped: cleared as before.
+    void clear_stale_stop(const std::string& line, bool admission = false);
     /// the queue and its lock: a batched prompt read scans it for BSTOP/BYIELD lines while it runs
     std::mutex& mu() { return st_->mu; }
     std::deque<std::string>& lines() { return st_->lines; }

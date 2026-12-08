@@ -13743,7 +13743,8 @@ int main(int argc, char** argv) {
             struct PauseIdleScope {   // the gap to the next request starts here, whichever way this one ended
                 ~PauseIdleScope() { g_gpu_pause_idle.idle(gpu_pause_now()); }
             } pause_idle_scope;
-            stop_req.store(false);   // a STOP that arrived between requests is stale
+            // a STOP that arrived between requests is stale; one sent after this request's line is for it
+            in.clear_stale_stop(line, admit_slot >= 0);
             err.clear();               // nor may a cancelled request's error fail this one (upstream 6cad1fe)
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /

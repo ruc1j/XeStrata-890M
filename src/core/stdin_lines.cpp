@@ -21,6 +21,11 @@
 
 namespace strata::core {
 
+namespace {
+// a request's line as the server writes it: GEN ... or GENI ... (a batch slot's BGEN / BGENI is not one here)
+bool is_request(const std::string& l) { return l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0; }
+}  // namespace
+
 StdinLines::StdinLines(bool pin_aux) : st_(std::make_shared<Shared>()) {
     std::thread([st = st_, pin_aux] {
         strata::platform::name_this_thread("xs-stdin");
@@ -74,6 +79,8 @@ StdinLines::StdinLines(bool pin_aux) : st_(std::make_shared<Shared>()) {
                 continue;
             }
             std::lock_guard<std::mutex> lk(st->mu);
+            // a STOP read before a request's line is stale; one read after it is for it (clear_stale_stop)
+            if (is_request(l)) st->stop_req.store(false);
             st->lines.push_back(std::move(l));
             st->cv.notify_all();
         }
@@ -103,6 +110,13 @@ bool StdinLines::try_next(std::string& line) {
 bool StdinLines::has_pending() const {
     std::lock_guard<std::mutex> lk(st_->mu);
     return st_->eof || !st_->lines.empty();
+}
+
+void StdinLines::clear_stale_stop(const std::string& line, bool admission) {
+    std::lock_guard<std::mutex> lk(st_->mu);   // the reader's lock: a request it queues now is seen, or comes after
+    for (const std::string& q : st_->lines)
+        if (is_request(q)) return;
+    if (admission || !is_request(line)) st_->stop_req.store(false);
 }
 
 bool StdinLines::resume() {

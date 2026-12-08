@@ -1616,7 +1616,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             saved_at = std::chrono::steady_clock::now();
         }
         if (line.empty()) continue;
-        stop_req.store(false);   // a STOP between requests ends nothing
+        // a STOP between requests ends nothing; one sent after this request's line is for it
+        in.clear_stale_stop(line, admit_slot >= 0);
         // ARENA DROP <mib> <file>: the shared arena's coldest experts marked dropped before an unload (server.py)
         if (line.rfind("ARENA DROP ", 0) == 0) {
             std::string answer;
