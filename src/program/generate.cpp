@@ -7635,6 +7635,17 @@ int main(int argc, char** argv) {
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
     }
+    // .strata v1.2's experts (cpu::native_sk_fmt) have GPU rows only: an expert outside the cache would go to the
+    // CPU's rows, which do not know its codes.  Refused here, with what to pass.
+    if (const auto& lay = strata::kernels::cpu::expert_layout();
+        lay.native && !lay.fmt.empty() && lay.fmt[0].sk && (int64_t) xcache.slots() < lay.n_layers * lay.n_expert) {
+        const int64_t all = lay.n_layers * lay.n_expert;
+        std::fprintf(stderr, "xestrata generate: this pack's experts (.strata) are computed on the GPU only, so the "
+                             "expert cache must hold all %lld of them; it holds %lld (pass --expert-cache %lld, on a "
+                             "GPU with the memory for them)\n",
+                     (long long) all, (long long) xcache.slots(), (long long) all);
+        return 2;
+    }
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "xestrata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());

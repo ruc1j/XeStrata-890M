@@ -144,8 +144,8 @@ upstream が [strata-engine/Qwen4-35B-A3B-Strata](https://huggingface.co/strata-
    エキスパートはすべて GPU で計算するので、`--expert-cache` は 10240（全部）にします。
    MTP は、上の手順 4 で Unsloth のファイルから書いたフォルダがそのまま使えます（`--mtp <MTP のフォルダ> --spec 4 --spec-min-p 0.5 --mtp-hnorm pooled`）。
 
-Radeon 890M（Balanced）では、decode が MTP ありで 37.8 tok/s、なしで 26.4 tok/s（6 つの会話、greedy、200 トークン）、
-prefill が 3,389 トークンで 445 tok/s、14,468 トークンで 443 tok/s でした。greedy の答えは、MTP ありとなしで同じです。
+Radeon 890M（Balanced）では、decode が MTP ありで 38.0 tok/s、なしで 26.2 tok/s（6 つの会話、greedy、200 トークン）、
+prefill が 3,389 トークンで 612 tok/s、14,468 トークンで 597 tok/s でした。greedy の答えは、MTP ありとなしで同じです。
 同じファイルを upstream の単体のエンジン（HIP）で動かすと、decode が 27.3 と 23.9 tok/s、prefill が 285 と 280 tok/s でした。
 
 ## 画像・動画・翻訳モデル

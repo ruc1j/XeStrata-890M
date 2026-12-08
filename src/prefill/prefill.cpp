@@ -1721,6 +1721,20 @@ inline bool mmq_tab_on() {
     }();
     return on;
 }
+// .strata v1.2's experts (cpu::native_sk_fmt): a mixed layout whose experts the FP16 path dequantizes one by one
+// (kernels::sk_dequant_expert_f16); none of R1Q2's buffers or products
+bool lay_sk(const strata::kernels::cpu::ExpertLayout& lay) { return lay.native && !lay.fmt.empty() && lay.fmt[0].sk; }
+// STRATA_PREFILL_MMQ_INPLACE=0: the int8 products never read the experts in their cache slots (run_impl)
+bool mmq_inplace_env() {
+    static const bool on = [] {
+        const char* v = strata::env_get("PREFILL_MMQ_INPLACE");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+// a .strata v1.2 expert's pair of codes as one number (its experts of a layer are taken pair by pair)
+inline int sk_pair(const strata::kernels::cpu::NativeFmt& f) { return f.gu_type * 16 + f.d_type % 16; }
+
 struct MmqPlan {
     bool any = false, fallback = true, layer_fallback = true;
     bool canon = false;                        // a layer takes the fixed-point products (canon_prefill_layer)
@@ -1783,6 +1797,18 @@ const MmqPlan& mmq_plan() {
             // the experts' width: the shell's, or a latent pack's (Edge0: its experts take the D stage's rows); the
             // products below are written for experts of the compiled width (kFF)
             const int64_t ew = lay.fmt[(size_t) l].n_embd;
+            if (lay.fmt[(size_t) l].sk) {
+                // .strata v1.2's experts: the int8 products of each expert's own codes, read in its cache slot
+                // (run_impl's in-place groups, which rotate the rows themselves); the FP16 path for the rest (a
+                // streamed expert, the layer-major read), so both sets of buffers
+                p.fallback = true;
+                p.layer_fallback = true;
+                if (mmq::supported(gt) && mmq::supported(dt) && lay.fmt[(size_t) l].n_ff == kFF && ew == N) {
+                    p.layer[(size_t) l] = 1;
+                    p.any = true;
+                }
+                continue;
+            }
             if (!mmq::supported(gt) || !mmq::supported(dt) || lay.fmt[(size_t) l].n_ff != kFF ||
                 lay.fmt[(size_t) l].up_off != mmq::matrix_bytes(gt, kFF, ew) ||
                 lay.fmt[(size_t) l].had_gu || lay.fmt[(size_t) l].had_d) {
@@ -1803,6 +1829,13 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; l < layers; ++l)
             if (p.layer[(size_t) l]) {
                 const int64_t ew = lay.fmt[(size_t) l].n_embd;
+                if (lay.fmt[(size_t) l].sk) {   // each code the layer's experts have (the first layer times them)
+                    for (int64_t e = 0; e < lay.n_expert; ++e) {
+                        mmq::choose_forms(lay.format(l, e).gu_type, kFF2, ew, 16, nullptr);
+                        mmq::choose_forms(lay.format(l, e).d_type, ew, kFF, 16, nullptr);
+                    }
+                    continue;
+                }
                 mmq::choose_forms(lay.fmt[(size_t) l].gu_type, kFF2, ew, 16, nullptr);
                 mmq::choose_forms(lay.fmt[(size_t) l].d_type, ew, kFF, 16, nullptr);
                 if (canon_prefill_layer(lay.fmt[(size_t) l])) {
@@ -1814,7 +1847,9 @@ const MmqPlan& mmq_plan() {
         // nor NVFP4's: the FP16 dequantizers do not apply the experts' tail scales)
         bool tails = false;
         for (const auto& f : lay.fmt) tails = tails || f.tail_off != 0;
-        if (p.any && mmq_env() < 0 && !lay_latent(lay) && !tails) {
+        // (.strata v1.2's experts: the int8 products wherever they are read in place - the FP16 path dequantizes
+        // each expert first, a quarter of a prompt's time on the 890M)
+        if (p.any && mmq_env() < 0 && !lay_latent(lay) && !tails && !lay_sk(lay)) {
             int64_t first = 0;
             while (!p.layer[(size_t) first]) ++first;
             // as a chunk's layer launches them: MMQ_GROUP experts an int8 launch, each gathered into the group's
@@ -1888,10 +1923,6 @@ constexpr int64_t kBih3MatrixRows = 48;
 // +27 to 60% on the RTX and +4 to 20% on the RX; the 4K prompt the same (2026-11-21).  XESTRATA_BIH3_F16_ROWS sets the
 // rows, XESTRATA_BIH3_PROMPT_F16=0|1 fixes the choice (A/B).
 constexpr int64_t kBih3F16Rows = 16;
-// .strata v1.2's experts (cpu::native_sk_fmt): a mixed layout whose experts the FP16 path dequantizes one by one
-// (kernels::sk_dequant_expert_f16); none of R1Q2's buffers or products
-bool lay_sk(const strata::kernels::cpu::ExpertLayout& lay) { return lay.native && !lay.fmt.empty() && lay.fmt[0].sk; }
-
 bool bih3_prompt_f16(int64_t rows, int64_t experts) {
     static const int env = [] {
         const char* v = strata::env_get("BIH3_PROMPT_F16");
@@ -1946,6 +1977,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
         all.take<int32_t>(bih3_meta_ints(T, kModelK, n_expert), ok);
         all.take<uint8_t>(kBih3PassExperts * strata::kernels::bih3_r1q2_code_bytes(N, 640), ok);
     }
+    if (lay_sk(strata::kernels::cpu::expert_layout())) all.take<float>(T * N, ok);   // (the rotated rows)
     return all.used;
 }
 // The experts' group a layer's products read: G experts dequantized to FP16 (dq_gu, dq_d; 157 MB at 16) where some
@@ -2761,6 +2793,8 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.bih3_meta = c.take<int32_t>(bih3_meta_ints(T, kModelK, m.g->n_expert), ok);
             m.bih3_w = c.take<uint8_t>(kBih3PassExperts * strata::kernels::bih3_r1q2_code_bytes(N, 640), ok);
         }
+        // .strata v1.2's experts: H128 of the layer's rows, which the int8 products' activations are made from
+        if (lay_sk(strata::kernels::cpu::expert_layout())) m.bih3_rotated = c.take<float>(T * N, ok);
         if (base == nullptr) ok = false;
     }
     // the experts' group: FP16 (dq_gu, dq_d) and int8 (grp_gu, grp_d) at one place (see expert_group_bytes)
@@ -4766,7 +4800,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // latent pack's: its D stage's rows are quantized column-scaled, without the canonical rule)
                         const bool canon_l = cpu_maybe && !m.latent_ && lay.native && mmq_plan().any &&
                                              mmq_plan().layer[(size_t) l] && canon_prefill_layer(lay.fmt[(size_t) l]);
+                        // .strata v1.2's experts: the int8 products where every expert the layer routes lies in the
+                        // cache (they are read in place, each group the experts of one pair of codes); else FP16
+                        const bool sk_l = lay.native && lay.fmt[(size_t) l].sk;
+                        bool sk_mmq = sk_l && mmq_plan().any && mmq_plan().layer[(size_t) l] && mmq_inplace_env() &&
+                                      !m.latent_ && m.wtab_dev != nullptr && m.host_res && m.cache &&
+                                      m.bih3_rotated != nullptr;
+                        for (int32_t e = 0; sk_mmq && e < m.g->n_expert; ++e)
+                            if (m.cnt[(size_t) e] > 0 && m.host_res[(size_t) l * m.g->n_expert + e] < 0) sk_mmq = false;
                         const bool use_mmq =
+                            sk_l ? sk_mmq :
                             canon_l || (mmq_plan().any && mmq_plan().layer[(size_t) l] &&
                                         (below == INT64_MAX || m.Xs == nullptr || m.dq_gu == nullptr ||
                                          T * K < below * std::max<int64_t>(routed, 1)));
@@ -4894,6 +4937,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::stable_sort(order.begin(), streamed_from,
                                              [&](int32_t a, int32_t b) { return m.cnt[(size_t) a] > m.cnt[(size_t) b]; });
                         }
+                        if (sk_l && use_mmq)
+                            std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                                return sk_pair(lay.format(l, a)) < sk_pair(lay.format(l, b));
+                            });
                         // stream_window_on: the streamed experts by the stream's windows, each in falling row count;
                         // stream_k[j]: order[j]'s entry of the stream (-1: resident), grp_cut[j]: a group ends before j
                         const bool window_walk = stream_all && use_mmq && m.mring == nullptr && !bih3_own && nf == 0 &&
@@ -5209,10 +5256,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // but less than the copies cost: on the 890M a varied 3,481-token prompt 16.8 -> 16.4 s, a
                         // 523-token one 3.5 -> 3.2 s.  The same products of the same bytes: the same results.
                         // STRATA_PREFILL_MMQ_INPLACE=0: as before.
-                        static const bool inplace_env = [] {
-                            const char* v = strata::env_get("PREFILL_MMQ_INPLACE");
-                            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
-                        }();
+                        const bool inplace_env = mmq_inplace_env();
                         bool in_place = use_mmq && inplace_env && !m.latent_ && m.wtab_dev != nullptr && m.host_res && m.cache;
                         for (size_t j = 0; in_place && j < order.size(); ++j)
                             if (m.host_res[(size_t) l * m.g->n_expert + order[j]] < 0) in_place = false;
@@ -5273,7 +5317,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (m.latent_)   // the D stage's rows, each route's of its expert's group, column-scaled
                                 mmq::quantize(m.lmmq_xl_, m.src_dev, m.Xq, mmq_gt, ew, ew, T * K, m.cs, 0,
                                               strata::kernels::latent_colscale_dev((int) l, (int) ew));
-                            else
+                            else if (sk_l) {   // H128 of the rows first (the experts' rotated basis)
+                                strata::kernels::hadamard_rows(m.mixed, m.bih3_rotated, T, N, 128, nullptr, m.cs);
+                                mmq::quantize_scatter(m.bih3_rotated, m.slot_dev, m.src_dev, m.Xq, mmq_gt, N, N, T, (int) K,
+                                                      m.cs, 0);
+                            } else
                                 mmq::quantize_scatter(m.mixed, m.slot_dev, m.src_dev, m.Xq, mmq_gt, N, N, T, (int) K,
                                                       m.cs, canon_l ? 256 : 0);
                             // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
@@ -5295,8 +5343,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int64_t dk = stream_ring_direct ? direct_k[j] : -1;
                                 const bool span_cut = dk >= 0 && group_last_k >= 0 &&
                                                       (size_t) dk - srd_cursor >= max_k_span;
+                                const bool pair_cut = sk_l && j > 0 &&
+                                                      sk_pair(lay.format(l, order[j])) != sk_pair(lay.format(l, order[j - 1]));
                                 if (m.grp_start.empty() || j - (size_t) m.grp_start.back() >= G ||
-                                    (int64_t) rows + c > cap || (window_walk && grp_cut[j]) || span_cut) {
+                                    (int64_t) rows + c > cap || (window_walk && grp_cut[j]) || span_cut || pair_cut) {
                                     m.grp_start.push_back((int32_t) j);
                                     rows = 0;
                                     if (group_last_k >= 0) srd_cursor = (size_t) group_last_k + 1;
@@ -5665,8 +5715,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const auto* tabs = reinterpret_cast<const uint8_t* const*>(m.tab_dev);
                                 if (in_place) { gu.w = nullptr; gu.expert_bytes = 0; gu.wtab = m.wtab_dev + j0; gu.woff = 0; }
                                 else if (mtab) { gu.wtab = tabs + j0; gu.woff = 0; }
+                                // .strata v1.2: the group's experts are of one pair of codes (pair_cut), their rows
+                                // after the blob's head and S_xd
+                                const auto* skf = sk_l ? &lay.format(l, order[j0]) : nullptr;
+                                if (skf != nullptr) { gu.type = skf->gu_type; gu.woff = skf->gate_off; }
                                 // the SwiGLU and the down's int8 rows in the gate/up kernel where it takes them
-                                const bool fused = !nv_tail && !canon_l &&
+                                const bool fused = !nv_tail && !canon_l && skf == nullptr &&
                                                    m.mmq_ctx->run_swiglu(gu, m.Hq, mmq_dt, nr, 0, !lay.native, m.cs);
                                 if (!fused) m.mmq_ctx->run(gu, m.cs);
                                 mmq::Product dn;
@@ -5681,13 +5735,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                                 if (in_place) { dn.w = nullptr; dn.expert_bytes = 0; dn.wtab = m.wtab_dev + j0; dn.woff = f.down_off; }
                                 else if (mtab) { dn.wtab = tabs + n + j0; dn.woff = 0; }
+                                if (skf != nullptr) { dn.type = skf->d_type; dn.woff = skf->down_off; }
                                 // NVFP4: the experts' s_gate / s_up into the SwiGLU, s_down on the down rows (after
                                 // each expert's down matrix in every slot form: mmq::TailAt)
                                 const mmq::TailAt tails = mmq::tails_of(dn, mmq_dmat);
                                 if (nv_tail) mmq::swiglu_tails(m.GU, m.H, nr, kFF, gu.bounds, ngx, tails, m.cs);
+                                else if (skf != nullptr) {   // swiglu / S_xd, then H128: what the down rows read
+                                    mmq::swiglu_sk(m.GU, m.H, nr, kFF, gu.bounds, ngx, gu.wtab, sizeof(strata::kernels::SkExpertHead), m.cs);
+                                    strata::kernels::hadamard_rows(m.H, m.H, nr, kFF, 128, nullptr, m.cs);
+                                }
                                 else if (!fused) mmq::swiglu(m.GU, m.H, nr, kFF, !lay.native, m.cs, canon_l);
                                 pt.mark(kPfGemmD, cs);
-                                if (!fused) mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, kFF, kFF, nr, m.cs, canon_l ? 32 : 0);
+                                if (!fused) mmq::quantize(m.H, nullptr, m.Hq, skf != nullptr ? skf->d_type : mmq_dt, kFF, kFF, nr, m.cs, canon_l ? 32 : 0);
                                 grp_rows_last = nr;
                                 m.mmq_ctx->run(dn, m.cs);
                                 if (nv_tail) mmq::scale_rows_tails(dn.dst, ew, ew, nr, dn.bounds, ngx, tails, m.cs);

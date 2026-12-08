@@ -187,8 +187,8 @@ its own, so the pack holds experts of different sizes one after another.
    Unsloth's file in step 4 above serves as it is
    (`--mtp <MTP folder> --spec 4 --spec-min-p 0.5 --mtp-hnorm pooled`).
 
-On a Radeon 890M (Balanced), decode ran at 37.8 tok/s with the MTP and 26.4 tok/s without (six chats, greedy, 200
-tokens), prefill at 445 tok/s for 3,389 tokens and 443 tok/s for 14,468.  The greedy answers are the same with and
+On a Radeon 890M (Balanced), decode ran at 38.0 tok/s with the MTP and 26.2 tok/s without (six chats, greedy, 200
+tokens), prefill at 612 tok/s for 3,389 tokens and 597 tok/s for 14,468.  The greedy answers are the same with and
 without the MTP.  The same file on upstream's standalone engine (HIP) gave 27.3 and 23.9 tok/s of decode and 285 and
 280 tok/s of prefill.
 

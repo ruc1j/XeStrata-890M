@@ -263,6 +263,19 @@ void swiglu_tails(const float* gu, float* h, int64_t rows, int64_t n_ff, const i
     });
 }
 
+void swiglu_sk(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n,
+               const uint8_t* const* wtab, size_t sxd_off, void* stream) {
+    if (rows <= 0) return;
+    Q(stream).parallel_for(sycl::range<1>((size_t) (rows * n_ff)), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], r = i / n_ff, k = i % n_ff;
+        const int q = tail_expert(bounds, n, r);
+        const float* row = gu + r * 2 * n_ff;
+        const float g = row[k], u = row[n_ff + k];
+        const auto* sxd = reinterpret_cast<const sycl::half*>(wtab[q] + sxd_off);
+        h[i] = g / (1.0f + sycl::exp(-g)) * u / (float) sxd[k];
+    });
+}
+
 void scale_rows_tails(float* d, int64_t ld, int64_t cols, int64_t rows, const int32_t* bounds, int n, TailAt t,
                       void* stream) {
     if (rows <= 0) return;

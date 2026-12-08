@@ -139,6 +139,11 @@ inline TailAt tails_of(const Product& dn, size_t mat_bytes) {
 /// bounds[0] + r, of expert q where bounds[q] <= it < bounds[q + 1] (n experts, bounds on the device).
 void swiglu_tails(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n, TailAt t,
                   void* stream, int act = 0, float situ_beta = 4.0f, float situ_linear_beta = 25.0f);
+/// .strata v1.2's experts (kernels::SkExpertHead blobs, read in place): swiglu() of split GU rows [0, rows), each
+/// value over its expert's S_xd (fp16, n_ff values at `sxd_off` of the blob wtab[q]; the rows found as
+/// swiglu_tails').  The down rows read H128 of the result (kernels::hadamard_rows, block 128, no signs).
+void swiglu_sk(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n,
+               const uint8_t* const* wtab, size_t sxd_off, void* stream);
 /// Rows [0, rows) of `d` (`cols` floats, `ld` apart) times their expert's s_down, the rows found as swiglu_tails'.
 void scale_rows_tails(float* d, int64_t ld, int64_t cols, int64_t rows, const int32_t* bounds, int n, TailAt t,
                       void* stream);
