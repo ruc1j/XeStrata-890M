@@ -199,6 +199,48 @@ Enpitsu-JA's author recommends a presence_penalty of 0 or 0.5; a request's `pres
 measurement above 0 to 2 of 30 answers held a mix at 0, at 0.5 and at 1.5.
 The config's `"effort_position": "end"` is not used for this model.
 
+### ISTA-DASLab's GSQ-RCO builds
+
+The four builds of
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (IQ2_S,
+Q2_K_XL, IQ3_XXS, IQ3_S) run on the same engine.
+They are GGUFs with a quantization type chosen per tensor, and the experts' types differ from layer to layer (gate
+and up IQ1_S to IQ3_S, down IQ1_S and IQ2_XXS to IQ3_S).
+The engine computes every type on the GPU in the file's own quantization.
+They quantize the original weights, so Simplified Chinese characters and Hangul get into Japanese answers as
+with Unsloth's builds: of the 30 prompts of the measurement above, sent once, 12 answers of IQ2_S and 11 of IQ3_XXS
+held such characters.
+
+The steps are the ones above, with two differences.
+
+- The n-gram table (the PLE table) is published as a file apart from the builds, the same one for every build.
+  Download `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (21.8 GB) or `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` (41.0 GB) and give
+  it to the engine as `--ple-gguf`.
+  Unsloth's shard 2 (the same table in IQ4_NL, 11.5 GB) works too.
+  `tools/qwen4_split_gguf.py` and `tools/qwen4_mtp_rt.py` run without the table beside shard 1 under shard 2's name.
+- The MTP block is in shard 1 (the new one of 2026-12-07, the same in the four builds).
+  `tools/qwen4_mtp_rt.py --gguf <shard 1>` writes it.
+
+Speed on the Radeon 890M (the conditions of the table above; MTP with `--spec 4`).
+
+| Build | Shard 1 | decode (MTP) | decode (no MTP) | prefill (3,389 tokens) | prefill (14,468 tokens) |
+| --- | --- | --- | --- | --- | --- |
+| IQ2_S | 13.4 GB | 62.7 tok/s | 36.6 tok/s | 622 tok/s | 609 tok/s |
+| Q2_K_XL | 14.5 GB | 55.6 tok/s | 35.4 tok/s | 621 tok/s | 612 tok/s |
+| IQ3_XXS | 15.5 GB | 53.7 tok/s | 34.5 tok/s | 610 tok/s | 605 tok/s |
+| IQ3_S | 16.6 GB | 53.4 tok/s | 33.0 tok/s | 607 tok/s | 604 tok/s |
+
+The greedy answers were the same with and without MTP in every build.
+
+The decode speed follows from the weight bytes a token reads.
+`python3 tools/decode_bytes.py --gguf <shard 1 or the trunk file>` counts them by role (of the routed experts only
+the ones the router picks, of the dense tensors all).
+IQ2_S reads 2.1 GB a token, Unsloth's UD-IQ4_XS 2.7 GB and Enpitsu-JA's UD-Q4_K_XL 3.1 GB.
+Set against the decode without MTP (36.6, 30.1 and 26.9 tok/s), each reads at 77 to 84 GB/s.
+The routed experts are 15 to 22% of those bytes; the rest is the projections of the attention and recurrent layers
+(about four tenths), the hyper-connections and the output head.
+The GSQ-RCO builds are fast because these dense tensors are smaller too, not the experts alone.
+
 ### Upstream's `.strata` builds
 
 The Compact, Balanced and Ultra builds upstream publishes at

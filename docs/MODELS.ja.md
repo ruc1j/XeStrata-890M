@@ -149,6 +149,40 @@ serve は、pack のチャットテンプレートから Qwen4-35B-A3B を見分
 Enpitsu-JA の作者は presence_penalty を 0 か 0.5 にするよう勧めています。要求の `presence_penalty` で指定できます。上の計測では、0、0.5、1.5 のどれでも、混ざった答えは 30 個のうち 0〜2 個でした。
 設定の `"effort_position": "end"` は、このモデルでは使われません。
 
+### ISTA-DASLab の GSQ-RCO のビルド
+
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) の 4 つのビルド（IQ2_S、Q2_K_XL、IQ3_XXS、IQ3_S）も、同じエンジンで動きます。
+テンソルごとに量子化の型を選んだ GGUF で、エキスパートの型は層ごとに違います（gate と up は IQ1_S から IQ3_S、down は IQ1_S と IQ2_XXS から IQ3_S）。
+エンジンは、どの型もファイルの量子化のまま GPU で計算します。
+元の重みを量子化したものなので、日本語の答えに簡体字やハングルが混ざる点は Unsloth のビルドと変わりません。上の計測と同じ 30 個の質問を 1 巡送ると、混ざった答えは IQ2_S で 12 個、IQ3_XXS で 11 個でした。
+
+手順は上と同じで、違うのは次の 2 点です。
+
+- n-gram の表（PLE の表）は、ビルドとは別のファイルで配られていて、どのビルドにも同じものを使います。
+  `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`（21.8 GB）か `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`（41.0 GB）を取り、エンジンの `--ple-gguf` に渡します。
+  Unsloth のシャード 2（同じ表の IQ4_NL、11.5 GB）も使えます。
+  `tools/qwen4_split_gguf.py` と `tools/qwen4_mtp_rt.py` は、表をシャード 2 の名前で横に置かなくても動きます。
+- MTP ブロックはシャード 1 に入っています（2026-12-07 の新しいもので、4 つのビルドで同じです）。
+  `tools/qwen4_mtp_rt.py --gguf <シャード 1>` で書きます。
+
+Radeon 890M での速さです（条件は上の表と同じ。MTP は `--spec 4`）。
+
+| ビルド | シャード 1 | decode（MTP あり） | decode（MTP なし） | prefill（3,389 トークン） | prefill（14,468 トークン） |
+| --- | --- | --- | --- | --- | --- |
+| IQ2_S | 13.4 GB | 62.7 tok/s | 36.6 tok/s | 622 tok/s | 609 tok/s |
+| Q2_K_XL | 14.5 GB | 55.6 tok/s | 35.4 tok/s | 621 tok/s | 612 tok/s |
+| IQ3_XXS | 15.5 GB | 53.7 tok/s | 34.5 tok/s | 610 tok/s | 605 tok/s |
+| IQ3_S | 16.6 GB | 53.4 tok/s | 33.0 tok/s | 607 tok/s | 604 tok/s |
+
+greedy の答えは、どのビルドでも MTP ありとなしで同じでした。
+
+decode の速さは、1 トークンで読む重みの量でほぼ決まります。
+`python3 tools/decode_bytes.py --gguf <シャード 1 か幹のファイル>` が、その量を役割ごとに数えます（ルーターが選ぶエキスパートだけを数え、密なテンソルは全部を数えます）。
+IQ2_S は 1 トークンで 2.1 GB、Unsloth の UD-IQ4_XS は 2.7 GB、Enpitsu-JA の UD-Q4_K_XL は 3.1 GB を読みます。
+MTP なしの decode（36.6、30.1、26.9 tok/s）に当てると、どれも 77〜84 GB/s で読んでいる計算です。
+読む量のうち、ルーターが選ぶエキスパートは 15〜22% で、残りを注意と再帰の層の射影（4 割ほど）、hyper-connection、出力の head が占めます。
+GSQ-RCO のビルドが速いのは、エキスパートに加えて、これらの密なテンソルも小さいからです。
+
 ### upstream の `.strata` のビルド
 
 upstream が [strata-engine/Qwen4-35B-A3B-Strata](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata) で配る Compact、Balanced、Ultra（形式は strata_v1.2）も、同じエンジンで動かせます。

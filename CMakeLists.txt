@@ -2590,6 +2590,19 @@ if(STRATA_NATIVE_EXPERTS)
         set_tests_properties(native_expert_parity_v31_${_gu}_${_dn} PROPERTIES TIMEOUT 300)
       endforeach()
     endforeach()
+    # ISTA-DASLab's GSQ-RCO GGUFs of Qwen4-35B-A3B (IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S; upstream Strata 0.2.29's
+    # native_expert_parity_q4ista_*) at the model's shape (2048/512): the 27 gate/up and down pairs their layers use
+    # (IQ1_S gate/up is IQ2_S's layers 1, 4 and 5 and Q2_K_XL's; IQ1_S down is Q2_K_XL's layer 12 alone).  Each
+    # quantizes its weights with ggml first, about 40 s on the 890M: labelled slow
+    foreach(pair iq1_s/iq2_xxs iq1_s/iq2_s iq1_m/iq2_xxs iq1_m/iq2_xs iq1_m/iq2_s iq1_m/iq3_s iq2_xxs/iq1_s
+                 iq2_xxs/iq2_xxs iq2_xxs/iq2_xs iq2_xxs/iq2_s iq2_xxs/iq3_xxs iq2_xxs/iq3_s iq2_xs/iq2_xs iq2_xs/iq2_s
+                 iq2_xs/iq3_xxs iq2_xs/iq3_s iq2_s/iq2_s iq2_s/iq3_xxs iq2_s/iq3_s iq3_xxs/iq2_xs iq3_xxs/iq3_xxs
+                 iq3_xxs/iq3_s iq3_s/iq2_xxs iq3_s/iq2_xs iq3_s/iq2_s iq3_s/iq3_xxs iq3_s/iq3_s)
+      string(REPLACE "/" "_" pair_name "${pair}")
+      add_test(NAME native_expert_parity_q4ista_${pair_name}
+               COMMAND native_expert_parity --synthetic ${pair}@2048x512)
+      set_tests_properties(native_expert_parity_q4ista_${pair_name} PROPERTIES TIMEOUT 300 LABELS slow)
+    endforeach()
     # the canonical rows in the fixed-point sums (XESTRATA_EXACT=1, include/strata/kernels/exact.hpp): the CPU's and the
     # GPU decode's bits alike, on Qwen3.8's gate/up and down types
     foreach(pair iq2_xxs/q2_0 iq2_xs/iq4_nl iq3_xxs/iq4_nl iq3_s/q2_0 iq2_s/iq4_nl)
