@@ -647,7 +647,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr) return;
+        // a locked table's pages are in RAM: no hint, a system call a row (upstream eae0e2f63's part that holds here).
+        // One mapped but not locked keeps the hints: its pages can be reclaimed (upstream 188b6b1f0)
+        if (impl_->data == nullptr || impl_->locked) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
