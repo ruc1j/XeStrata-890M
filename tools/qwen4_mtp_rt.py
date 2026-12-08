@@ -27,7 +27,9 @@ These choices only change the drafts; the verify window decides every emitted to
     python tools/qwen4_mtp_rt.py --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out <dir>
 
 `--gguf` is the published file's shard 1 (the other shards are found beside it), not the trunk view
-tools/qwen4_split_gguf.py writes: that one leaves the MTP block out.  Run the engine built at the file's shape
+tools/qwen4_split_gguf.py writes: that one leaves the MTP block out.  A file that holds the MTP block alone works the
+same (Unsloth's MTP/mtp-Qwen4-35B-A3B-Q5_K.gguf, the block it replaced on 2026-12-07: its block_count and
+nextn_predict_layers are the model's).  Run the engine built at the file's shape
 (-DSTRATA_GEOMETRY=q4_lite for Qwen4-35B-A3B) with `--mtp <dir>`; it refuses a directory made for other widths.
 """
 from __future__ import annotations
@@ -229,7 +231,7 @@ def write_experts(b: dict[str, Any], w: dict[str, int], out: pathlib.Path, log: 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--gguf", required=True, help="the published file's shard 1")
+    ap.add_argument("--gguf", required=True, help="the published file's shard 1, or a file of the MTP block alone")
     ap.add_argument("--out", required=True, help="the directory to write (--mtp's argument)")
     ap.add_argument("--draft-vocab", default=str(DEFAULT_VOCAB),
                     help="the draft head's token subset to copy (default: data/draft_vocab.bin)")

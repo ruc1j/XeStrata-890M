@@ -127,39 +127,76 @@ default.
 A model of `qwen4exp`'s q4_lite shape (35B, 3B active, 256 experts).  setup does not offer it yet; run it by these
 steps.
 
+The recommended combination is
+[yasono-enpitsu/Qwen4-35B-A3B-Enpitsu-JA-GGUF](https://huggingface.co/yasono-enpitsu/Qwen4-35B-A3B-Enpitsu-JA-GGUF)
+(UD-Q4_K_XL) with the MTP block Unsloth replaced on 2026-12-07.
+The original Qwen4-35B-A3B sometimes mixes Simplified Chinese characters, Hangul and English words into a Japanese
+answer (the measurement below).
+Enpitsu-JA is an unofficial derivative by an individual that changes the output weights to reduce this mixing.  It is
+built on a version made to refuse less, so read its model card before using it.
+To use the original weights, pick a quantization from
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF); the steps are the same.
+
 1. Build the engine at the q4_lite shape (`-DSTRATA_GEOMETRY=q4_lite`, for example the target `xestrata-engine`
    in `build/free-q4lite`).  The shape is fixed when the engine is compiled, so this engine cannot run
    Qwen3.8-Flash-Next.
-1. Pick a quantization from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and download
-   its two shards.  UD-IQ4_XS is 20.5 GB and 11.5 GB.
+1. Download the model's two shards.  Enpitsu-JA's UD-Q4_K_XL is 24.7 GB and 11.5 GB, Unsloth's UD-IQ4_XS 20.5 GB and
+   11.5 GB.  Shard 2 is the PLE table, the same file in Enpitsu-JA and Unsloth.
 1. The published files are in llama.cpp's layout (the 40 trunk layers and the in-file MTP block, merged tensors).
    `python3 tools/qwen4_split_gguf.py --gguf <shard 1> --out <trunk file>` writes the trunk-only file the engine reads
-   (19.9 GB for UD-IQ4_XS).  The PLE table stays in shard 2, which the engine reads with `--ple-gguf`.
-1. `python3 tools/qwen4_mtp_rt.py --gguf <shard 1> --out <MTP folder>` writes the files the draft layer reads from the
-   in-file MTP block (about 290 MB for UD-IQ4_XS).  The trunk file leaves the MTP block out, so this reads shard 1.
-   Once the trunk file and the MTP folder are written, shard 1 is no longer needed.
+   (24.1 GB for UD-Q4_K_XL, 19.9 GB for UD-IQ4_XS).  The PLE table stays in shard 2, which the engine reads with
+   `--ple-gguf`.
+1. `python3 tools/qwen4_mtp_rt.py --gguf <a file with the MTP block> --out <MTP folder>` writes the files the draft
+   layer reads from the MTP block (about 290 MB).
+   Give `--gguf` the file `MTP/mtp-Qwen4-35B-A3B-Q5_K.gguf` (1.7 GB) of Unsloth's repository: it holds the MTP block
+   replaced on 2026-12-07, and more of its drafts are accepted than of the old block's.
+   Enpitsu-JA's shard 1, and an Unsloth shard 1 downloaded before 2026-12-07, hold the old MTP block.  Given a shard 1,
+   `--gguf` writes from the MTP block in it.
+   The trunk file leaves the MTP block out.  Once the trunk file and the MTP folder are written, shard 1 is no longer
+   needed.
 1. Make the pack and the expert profile:
    `python3 tools/iq_pack.py --gguf <trunk file> --out <pack> --compat-bf16` and
    `python3 tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out <pack>/expert-profile.bin`.
 1. Give the engine `--pack <pack> --native <trunk file> --native-dense-gguf <trunk file> --ple-gguf <shard 2>
    --expert-profile <pack>/expert-profile.bin --expert-cache 10240 --mtp <MTP folder> --spec 4 --spec-min-p 0.5
    --mtp-hnorm pooled --prefill auto --kv int8`.
-   On an integrated GPU `--mtp-hnorm` defaults to stream, the value for Flash-Next, but more of Qwen4's drafts are
-   accepted with pooled.
+   On an integrated GPU `--mtp-hnorm` defaults to stream, the value for Flash-Next.  These steps give pooled (with the
+   new MTP block the speed was the same with either).
    Without MTP, leave out `--mtp`, `--spec-min-p` and `--mtp-hnorm` and give `--spec 2`.  A native pack needs `--spec` 2
    or more.
    Without `--native-dense-gguf`, the `--ple-gguf` file is read as dense tensors as well, and the tensors it then holds
    twice are refused.
 
-On the Radeon 890M (UD-IQ4_XS, all 10,240 expert slots in RAM), decode was 42.8 tok/s with MTP and 30.1 tok/s without
-(6 chats, greedy, 200 tokens), and prefill 581 tok/s at 6,794 tokens and 559 tok/s at 27,264 tokens.  With MTP, about
-half of the tokens came from accepted drafts, and the greedy answers are the same as without MTP.
+The speeds on the Radeon 890M (all 10,240 expert slots in RAM; decode over 6 chats, greedy, 200 tokens):
+
+| Model | decode (new MTP) | decode (old MTP) | decode (no MTP) | prefill (3,389 tokens) | prefill (14,468 tokens) |
+| --- | --- | --- | --- | --- | --- |
+| Enpitsu-JA's UD-Q4_K_XL | 42.1 tok/s | 38.2 tok/s | 26.9 tok/s | 608 tok/s | 598 tok/s |
+| Unsloth's UD-IQ4_XS | 47.2 tok/s | 43.7 tok/s | 30.1 tok/s | 589 tok/s | 592 tok/s |
+
+With the new MTP block about 60% of the tokens come from accepted drafts.  The greedy answers are the same with the
+new block, the old one and none.
+
+How often a Japanese answer holds another language was measured too: 20 Japanese questions and 10 English passages to
+translate, not thinking, no sampling named, up to 500 tokens, sent twice, counting the answers with a mix.
+
+| Model | Answers with Simplified Chinese characters or Hangul (of 30) | Answers with English words in a Japanese sentence (of 30) |
+| --- | --- | --- |
+| Unsloth's UD-IQ4_XS | 15, 14 | 11, 8 |
+| Unsloth's UD-IQ4_XS, `script_guard` `ja` | 0, 0 | 12, 9 |
+| Enpitsu-JA's UD-Q4_K_XL | 0, 0 | 0, 2 |
+
+To stop the Simplified Chinese characters and Hangul with the original weights, give a request's `script_guard` the
+value `ja` ([DETAILS.md](DETAILS.md), "Other languages' characters kept out of the answer").  It does not stop the
+English words.
 
 serve recognises Qwen4-35B-A3B from the pack's chat template.  That template takes only the efforts off, low, high and
 xhigh, so a request's `medium` is read as `high` and `max` as `xhigh`.
 The levels shown in the web page and `/health` are none, low, high and max, with high the default.
 A request that names no sampling gets the model card's values (thinking: temperature 1.0, top_p 0.95, top_k 20; not
 thinking: 0.7, 0.8, 20 with presence_penalty 1.5).
+Enpitsu-JA's author recommends a presence_penalty of 0 or 0.5; a request's `presence_penalty` sets it.  In the
+measurement above 0 to 2 of 30 answers held a mix at 0, at 0.5 and at 1.5.
 The config's `"effort_position": "end"` is not used for this model.
 
 ### Upstream's `.strata` builds

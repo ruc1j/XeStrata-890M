@@ -97,31 +97,56 @@ Thinking Machines の 1.8B 稼働モデル（128 エキスパート、3 周ル�
 
 `qwen4exp` の q4_lite の形のモデルです（35B、稼働 3B、エキスパート 256）。setup ではまだ選べないので、次の手順で動かします。
 
+勧める組み合わせは [yasono-enpitsu/Qwen4-35B-A3B-Enpitsu-JA-GGUF](https://huggingface.co/yasono-enpitsu/Qwen4-35B-A3B-Enpitsu-JA-GGUF)（UD-Q4_K_XL）と、Unsloth が 2026-12-07 に差し替えた MTP ブロックです。
+元の Qwen4-35B-A3B は、日本語の答えに簡体字、ハングル、英単語が混ざることがあります（下の計測）。
+Enpitsu-JA は出力の重みを直してこの混入を減らした、個人による非公式の派生版です。拒否しにくくした版をもとに作られているので、使う前にモデルカードを読んでください。
+元の重みのまま使うときは、[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) から量子化を 1 つ選びます。手順は同じです。
+
 1. エンジンを q4_lite の形でビルドします（`-DSTRATA_GEOMETRY=q4_lite`、たとえば `build/free-q4lite` にターゲット `xestrata-engine`）。
    形はコンパイルのときに決まるので、このエンジンでは Qwen3.8-Flash-Next を動かせません。
-1. [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) から量子化を 1 つ選び、2 つのシャードを取ります。
-   UD-IQ4_XS は 20.5 GB と 11.5 GB です。
+1. モデルの 2 つのシャードを取ります。
+   Enpitsu-JA の UD-Q4_K_XL は 24.7 GB と 11.5 GB、Unsloth の UD-IQ4_XS は 20.5 GB と 11.5 GB です。
+   シャード 2 は PLE の表で、Enpitsu-JA と Unsloth で同じファイルです。
 1. 公開されたファイルは llama.cpp の配置です（幹の 40 層とファイルの中の MTP ブロック、まとめたテンソル）。
-   `python3 tools/qwen4_split_gguf.py --gguf <シャード 1> --out <幹のファイル>` で、エンジンが読む幹だけのファイルを書きます（UD-IQ4_XS で 19.9 GB）。
+   `python3 tools/qwen4_split_gguf.py --gguf <シャード 1> --out <幹のファイル>` で、エンジンが読む幹だけのファイルを書きます（UD-Q4_K_XL で 24.1 GB、UD-IQ4_XS で 19.9 GB）。
    PLE の表はシャード 2 に残り、エンジンは `--ple-gguf` で読みます。
-1. `python3 tools/qwen4_mtp_rt.py --gguf <シャード 1> --out <MTP のフォルダ>` で、ファイルの中の MTP ブロックから、下書きの層が読むファイルを書きます（UD-IQ4_XS で約 290 MB）。
-   幹のファイルには MTP ブロックが入らないので、シャード 1 から書きます。幹のファイルと MTP のフォルダを書いたあと、シャード 1 は要りません。
+1. `python3 tools/qwen4_mtp_rt.py --gguf <MTP ブロックのあるファイル> --out <MTP のフォルダ>` で、MTP ブロックから、下書きの層が読むファイルを書きます（約 290 MB）。
+   `--gguf` には、Unsloth のリポジトリの `MTP/mtp-Qwen4-35B-A3B-Q5_K.gguf`（1.7 GB）を渡します。2026-12-07 に差し替えられた MTP ブロックを収めたファイルで、古い MTP ブロックより下書きが多く採用されます。
+   Enpitsu-JA のシャード 1 と、2026-12-07 より前に取った Unsloth のシャード 1 に入っているのは、古い MTP ブロックです。`--gguf` にシャード 1 を渡すと、その中の MTP ブロックから書きます。
+   幹のファイルには MTP ブロックが入りません。幹のファイルと MTP のフォルダを書いたあと、シャード 1 は要りません。
 1. pack とエキスパートのプロファイルを作ります。
    `python3 tools/iq_pack.py --gguf <幹のファイル> --out <pack> --compat-bf16` と、
    `python3 tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out <pack>/expert-profile.bin` です。
 1. エンジンには `--pack <pack> --native <幹のファイル> --native-dense-gguf <幹のファイル> --ple-gguf <シャード 2>
    --expert-profile <pack>/expert-profile.bin --expert-cache 10240 --mtp <MTP のフォルダ> --spec 4 --spec-min-p 0.5
    --mtp-hnorm pooled --prefill auto --kv int8` を渡します。
-   内蔵 GPU では `--mtp-hnorm` の既定が Flash-Next に合わせた stream ですが、Qwen4 の下書きは pooled のほうが多く採用されます。
+   内蔵 GPU では `--mtp-hnorm` の既定が Flash-Next に合わせた stream です。この手順では pooled を渡します（新しい MTP ブロックでは、どちらでも速さは変わりませんでした）。
    MTP を使わないときは、`--mtp`、`--spec-min-p`、`--mtp-hnorm` を省き、`--spec 2` にします。native の pack には `--spec` が 2 以上要ります。
    `--native-dense-gguf` を省くと、`--ple-gguf` のファイルも密なテンソルとして読まれ、同じテンソルが 2 つあると断られます。
 
-Radeon 890M（UD-IQ4_XS、エキスパートの 10,240 枠すべてを RAM に置く）では、decode が MTP ありで 42.8 tok/s、なしで 30.1 tok/s（6 つの会話、greedy、200 トークン）、
-prefill が 6,794 トークンで 581 tok/s、27,264 トークンで 559 tok/s でした。MTP ありでは、出したトークンの半分ほどが下書きから採用され、greedy の答えは MTP なしと同じです。
+Radeon 890M での速さです（エキスパートの 10,240 枠すべてを RAM に置く。decode は 6 つの会話、greedy、200 トークン）。
+
+| モデル | decode（新しい MTP） | decode（古い MTP） | decode（MTP なし） | prefill（3,389 トークン） | prefill（14,468 トークン） |
+| --- | --- | --- | --- | --- | --- |
+| Enpitsu-JA の UD-Q4_K_XL | 42.1 tok/s | 38.2 tok/s | 26.9 tok/s | 608 tok/s | 598 tok/s |
+| Unsloth の UD-IQ4_XS | 47.2 tok/s | 43.7 tok/s | 30.1 tok/s | 589 tok/s | 592 tok/s |
+
+新しい MTP ブロックでは、出したトークンの 6 割ほどが下書きから採用されます。greedy の答えは MTP の新旧と有無で変わりません。
+
+日本語の答えにほかの言語が混ざる回数も測りました。日本語の質問 20 個と英文和訳 10 個を、思考なし、指定のないサンプリング、500 トークンまでで 2 巡送り、混ざった答えを数えたものです。
+
+| モデル | 簡体字かハングルの入った答え（30 個のうち） | 日本語の文に英単語の入った答え（30 個のうち） |
+| --- | --- | --- |
+| Unsloth の UD-IQ4_XS | 15 個、14 個 | 11 個、8 個 |
+| Unsloth の UD-IQ4_XS、`script_guard` が `ja` | 0 個、0 個 | 12 個、9 個 |
+| Enpitsu-JA の UD-Q4_K_XL | 0 個、0 個 | 0 個、2 個 |
+
+元の重みで簡体字とハングルを止めるには、要求の `script_guard` に `ja` を指定します（[DETAILS.ja.md](DETAILS.ja.md) の「答えに他の言語の文字を混ぜない」）。英単語は止まりません。
 
 serve は、pack のチャットテンプレートから Qwen4-35B-A3B を見分けます。このテンプレートが受ける思考の深さは off、low、high、xhigh だけなので、要求の `medium` は `high` に、`max` は `xhigh` に読み替えます。
 画面と `/health` に出る段階は none、low、high、max で、既定は high です。
 サンプリングを指定しない要求には、モデルカードの値を使います（思考ありは temperature 1.0、top_p 0.95、top_k 20、思考なしは 0.7、0.8、20 と presence_penalty 1.5）。
+Enpitsu-JA の作者は presence_penalty を 0 か 0.5 にするよう勧めています。要求の `presence_penalty` で指定できます。上の計測では、0、0.5、1.5 のどれでも、混ざった答えは 30 個のうち 0〜2 個でした。
 設定の `"effort_position": "end"` は、このモデルでは使われません。
 
 ### upstream の `.strata` のビルド
