@@ -190,6 +190,30 @@ class TrunkViewTests(unittest.TestCase):
         with self.assertRaisesRegex(S.SplitError, "missing model shards"):
             S.write(first, out, quiet=True)
 
+    def test_a_table_published_apart_is_not_a_missing_shard(self):
+        # ISTA-DASLab's GSQ-RCO builds: shard 1 of 2 holds every tensor but the n-gram table, which is one file for
+        # every build under a name of its own
+        tensors = model_tensors()
+        first = self.dir / "m-00001-of-00002.gguf"
+        split = (("split.no", "u16", 0), ("split.count", "u16", 2))
+        write_gguf(first, model_kvs(extra=split + (("split.tensors.count", "i32", len(tensors) + 1),)), tensors)
+        out = self.dir / "trunk.gguf"
+        pl = S.write(first, out, quiet=True)
+        self.assertIsNone(pl["ple_in"])
+        self.assertIn("blk.3.attn_q.weight", read_tensors(out))
+        self.assertEqual(S.shard_paths(first), [first])
+        # a shard that lacks more than the table, or says nothing of the set's size, is still an unfinished download
+        for count in (len(tensors) + 2, None):
+            extra = split + ((("split.tensors.count", "i32", count),) if count else ())
+            write_gguf(first, model_kvs(extra=extra), tensors)
+            with self.assertRaisesRegex(S.SplitError, "missing model shards .*m-00002-of-00002.gguf"):
+                S.write(first, out, quiet=True)
+        # and so is a set whose first shard is the one that is not there
+        second = self.dir / "m-00002-of-00002.gguf"
+        first.rename(second)
+        with self.assertRaisesRegex(S.SplitError, "missing model shards .*m-00001-of-00002.gguf"):
+            S.shard_paths(first)
+
     def test_refuses_what_it_cannot_cut(self):
         out = self.dir / "trunk.gguf"
         with self.assertRaisesRegex(S.SplitError, "not a qwen4exp file"):

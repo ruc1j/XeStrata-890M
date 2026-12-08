@@ -23,8 +23,11 @@ this tree's own GGUF reader: no gguf-py, and no tensor is held in memory):
     python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
 
 `--gguf` is the model's shard 1; the other shards are found beside it and their trunk tensors go into the output
-too.  The output is a normal single-shard GGUF.  Use it as `--native` and `--native-dense-gguf`; `--ple-gguf` names
-the original shard that holds `per_layer_token_embd.weight` (the tool prints which one).
+too.  A build whose n-gram table is a file of its own name (ISTA-DASLab's GSQ-RCO GGUFs keep one table for every
+build in `ngram/`) needs no copy of the table beside it: the shards that are there are taken when the table is the
+one tensor they lack.  The output is a normal single-shard GGUF.  Use it as `--native` and `--native-dense-gguf`;
+`--ple-gguf` names the file that holds `per_layer_token_embd.weight` (the tool prints which shard it is, or that it
+is in none of them).
 """
 from __future__ import annotations
 
@@ -109,17 +112,31 @@ def scan_kv(path: pathlib.Path) -> tuple[int, list[dict[str, Any]]]:
     return n_tensors, records
 
 
+def table_alone_missing(have: list[pathlib.Path]) -> bool:
+    """Whether the shards in `have` hold every tensor of their set but the n-gram table (split.tensors.count)."""
+    try:
+        files = [G.GGUFFile(p) for p in have]
+    except (OSError, ValueError):
+        return False
+    total = files[0].metadata.get("split.tensors.count") if files else None
+    names = [t.name for g in files for t in g.tensors]
+    return type(total) is int and len(names) == total - 1 and PLE not in names
+
+
 def shard_paths(first: pathlib.Path) -> list[pathlib.Path]:
-    """Every shard of the set `first` belongs to (llama.cpp's -0000N-of-0000M names), or `first` alone."""
+    """Every shard of the set `first` belongs to (llama.cpp's -0000N-of-0000M names), or `first` alone.  A set whose
+    n-gram table is published under a name of its own (ISTA-DASLab's GSQ-RCO builds: one table file for every build,
+    to be the build's last shard) is the shards that are there, when they hold every tensor but the table."""
     m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", first.name)
     if not m:
         return [first]
     total = int(m.group(2))
     paths = [first.with_name(first.name[:m.start()] + "-%05d-of-%05d.gguf" % (i, total)) for i in range(1, total + 1)]
-    missing = [p.name for p in paths if not p.is_file()]
-    if missing:
-        raise SplitError("missing model shards (wait for the download): " + ", ".join(missing))
-    return paths
+    have = [p for p in paths if p.is_file()]
+    if len(have) < len(paths) and not (first in have and table_alone_missing(have)):
+        raise SplitError("missing model shards (wait for the download): "
+                         + ", ".join(p.name for p in paths if p not in have))
+    return have
 
 
 def merged_splits(meta: dict) -> dict:
@@ -311,6 +328,9 @@ def main() -> int:
           % (a.out, len(pl["tensors"]), pl["trunk"], pl["left_mtp"], pl["n_mtp"], pl["n_split"]))
     if pl["ple_in"] is not None:
         print("%s is left in %s: give that file to the engine as --ple-gguf" % (PLE, pl["ple_in"].name))
+    else:
+        print("%s (the n-gram table) is in none of the shards read: give the file that holds it to the engine as "
+              "--ple-gguf" % PLE)
     return 0
 
 
