@@ -5,7 +5,9 @@
 src/core/mtp.cpp reads it; run python -m unittest discover -s tools -p test_qwen4_mtp_rt.py."""
 import contextlib
 import io
+import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -211,6 +213,127 @@ class Qwen4MtpRtTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("nextn_predict_layers", err.getvalue())
             self.assertFalse((Path(d) / "rt").exists())
+
+
+def checkpoint_of(block):
+    """The block's values under a checkpoint's names (a Hugging Face Qwen4 checkpoint's mtp.* tensors): what
+    llama.cpp's converter fuses is apart, and a norm is its weight less the 1 the converter adds."""
+    def v(name):
+        return block[name][0]
+    m, lay = "mtp.", "mtp.layers.0."
+    eh, gate, up = v("nextn.eh_proj.weight"), v("ffn_gate_exps.weight"), v("ffn_up_exps.weight")
+    c = {m + "fc_embedding.weight": eh[:, :N], m + "fc_hidden.weight": eh[:, N:],
+         m + "pre_fc_norm_embedding.weight": v("nextn.enorm.weight") - 1,
+         m + "pre_fc_norm_hidden.weight": v("nextn.hnorm.weight") - 1,
+         m + "hyper_connection_mixer.hc_norm.weight": v("nextn.hc_head_norm.weight") - 1,
+         m + "hyper_connection_mixer.input_mix_weight_down.weight": v("nextn.hc_head_down.weight"),
+         m + "hyper_connection_mixer.input_mix_weight_up.weight": v("nextn.hc_head_up.weight"),
+         lay + "self_attn.q_proj.weight": v("attn_q.weight"), lay + "self_attn.k_proj.weight": v("attn_k.weight"),
+         lay + "self_attn.v_proj.weight": v("attn_v.weight"), lay + "self_attn.o_proj.weight": v("attn_output.weight"),
+         lay + "self_attn.q_norm.weight": v("attn_q_norm.weight") - 1,
+         lay + "self_attn.k_norm.weight": v("attn_k_norm.weight") - 1,
+         lay + "self_attn.indexer.index_qk_proj.weight": v("indexer.q_proj.weight"),          # not read
+         lay + "mlp.gate.weight": v("ffn_gate_inp.weight"),
+         lay + "mlp.shared_expert_gate.weight": v("ffn_gate_inp_shexp.weight").reshape(1, N),
+         lay + "mlp.experts.gate_up_proj": np.concatenate([gate, up], axis=1),
+         lay + "mlp.experts.down_proj": v("ffn_down_exps.weight")}
+    for part in ("gate", "up", "down"):
+        c[lay + "mlp.shared_expert.%s_proj.weight" % part] = v("ffn_%s_shexp.weight" % part)
+    for src, half in (("attn_hyper_connection", "attn"), ("mlp_hyper_connection", "ffn")):
+        di = v("hc_%s_down_inject.weight" % half)
+        c[lay + src + ".input_mix_weight_down.weight"], c[lay + src + ".block_inject_weight.weight"] = di[:LR], di[LR:]
+        c[lay + src + ".hc_norm.weight"] = v("hc_%s_norm.weight" % half) - 1
+        c[lay + src + ".input_mix_weight_up.weight"] = v("hc_%s_up.weight" % half)
+    return c
+
+
+def write_safetensors(path, tensors, bf16=()):
+    """A safetensors file: an 8-byte header length, the JSON header, the data.  `bf16`: the names stored as BF16."""
+    head, data = {"__metadata__": {"format": "pt"}}, bytearray()
+    for name, x in tensors.items():
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        raw = (x.view(np.uint32) >> 16).astype(np.uint16).tobytes() if name in bf16 else x.tobytes()
+        head[name] = {"dtype": "BF16" if name in bf16 else "F32", "shape": list(x.shape),
+                      "data_offsets": [len(data), len(data) + len(raw)]}
+        data += raw
+    h = json.dumps(head).encode()
+    path.write_bytes(struct.pack("<Q", len(h)) + h + bytes(data))
+
+
+class Qwen4MtpRtCheckpointTests(unittest.TestCase):
+    """--safetensors: a checkpoint's mtp.* tensors give the files the same block gives from a GGUF."""
+
+    @classmethod
+    def setUpClass(cls):
+        if GGUF_PY is None:
+            raise unittest.SkipTest("llama.cpp's gguf-py not found")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        # a block whose every value both files hold exactly: BF16-exact values, stored as F32 in the GGUF
+        block = {k: (bf16_exact(v), Q.F32) for k, (v, _) in mtp_block(np.random.default_rng(11)).items()}
+        cls.ckpt = checkpoint_of(block)
+        for k in list(cls.ckpt):                     # a norm's weight less 1 and the 1 added back, as the tool will
+            if cls.ckpt[k].ndim == 1:
+                cls.ckpt[k] = bf16_exact(cls.ckpt[k])
+        norms = {"nextn.enorm.weight": "mtp.pre_fc_norm_embedding.weight",
+                 "nextn.hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
+                 "nextn.hc_head_norm.weight": "mtp.hyper_connection_mixer.hc_norm.weight",
+                 "attn_q_norm.weight": "mtp.layers.0.self_attn.q_norm.weight",
+                 "attn_k_norm.weight": "mtp.layers.0.self_attn.k_norm.weight",
+                 "hc_attn_norm.weight": "mtp.layers.0.attn_hyper_connection.hc_norm.weight",
+                 "hc_ffn_norm.weight": "mtp.layers.0.mlp_hyper_connection.hc_norm.weight"}
+        for g, c in norms.items():
+            block[g] = (cls.ckpt[c] + np.float32(1.0), Q.F32)
+        write_model(cls.root / "model.gguf", block)
+        write_safetensors(cls.root / "head.safetensors", cls.ckpt,
+                          bf16={k for k in cls.ckpt if k.endswith("_proj.weight") or "experts" in k})
+        (cls.root / "vocab.bin").write_bytes(np.arange(5, dtype=np.int32).tobytes())
+        for src, out in (("--gguf", "model.gguf"), ("--safetensors", "head.safetensors")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = M.main([src, str(cls.root / out), "--out", str(cls.root / ("rt" + src)),
+                             "--draft-vocab", str(cls.root / "vocab.bin")])
+            assert rc == 0, (src, rc)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_the_files_are_the_ggufs(self):
+        a, b = self.root / "rt--gguf", self.root / "rt--safetensors"
+        for name in ("dense.txt", "dense.bin", "experts.bin", "draft_vocab.bin"):
+            self.assertEqual((a / name).read_bytes(), (b / name).read_bytes(), name)
+
+    def test_a_norm_gets_its_one(self):
+        dense = read_rt(self.root / "rt--safetensors")
+        got = np.frombuffer(dense["pre_fc_norm_embedding.weight"][3], dtype=np.float32)
+        np.testing.assert_array_equal(got, self.ckpt["mtp.pre_fc_norm_embedding.weight"] + np.float32(1.0))
+        self.assertGreater(float(got.mean()), 0.9)
+
+    def refused(self, path, *want):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = M.main(["--safetensors", str(path), "--out", str(self.root / "no")])
+        self.assertEqual(rc, 1)
+        for w in want:
+            self.assertIn(w, err.getvalue())
+        self.assertFalse((self.root / "no").exists())
+
+    def test_refuses_what_is_not_an_mtp_checkpoint(self):
+        less = {k: v for k, v in self.ckpt.items() if k != "mtp.fc_hidden.weight"}
+        write_safetensors(self.root / "less.safetensors", less)
+        self.refused(self.root / "less.safetensors", "has no mtp.fc_hidden.weight")
+        (self.root / "junk.safetensors").write_bytes(b"GGUF" + bytes(64))
+        self.refused(self.root / "junk.safetensors", "not a safetensors file")
+        odd = dict(self.ckpt)
+        odd["mtp.layers.0.mlp.experts.gate_up_proj"] = odd["mtp.layers.0.mlp.experts.gate_up_proj"][:, :-1]
+        write_safetensors(self.root / "odd.safetensors", odd)
+        self.refused(self.root / "odd.safetensors", "not a gate half and an up half")
+        bad = dict(self.ckpt)
+        bad["mtp.fc_embedding.weight"] = np.full((N, N), np.nan, dtype=np.float32)
+        write_safetensors(self.root / "nan.safetensors", bad)
+        self.refused(self.root / "nan.safetensors", "not finite")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            M.main(["--gguf", "a", "--safetensors", "b", "--out", "c"])
 
 
 if __name__ == "__main__":

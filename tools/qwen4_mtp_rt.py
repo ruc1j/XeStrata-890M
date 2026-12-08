@@ -26,17 +26,23 @@ These choices only change the drafts; the verify window decides every emitted to
 
     python tools/qwen4_mtp_rt.py --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out <dir>
 
-`--gguf` is the published file's shard 1 (the other shards are found beside it), not the trunk view
+`--gguf` is the published file's shard 1 (the other shards are found beside it; a build whose n-gram table is a
+file of its own name needs no copy of the table there), not the trunk view
 tools/qwen4_split_gguf.py writes: that one leaves the MTP block out.  A file that holds the MTP block alone works the
 same (Unsloth's MTP/mtp-Qwen4-35B-A3B-Q5_K.gguf, the block it replaced on 2026-12-07: its block_count and
-nextn_predict_layers are the model's).  Run the engine built at the file's shape
-(-DSTRATA_GEOMETRY=q4_lite for Qwen4-35B-A3B) with `--mtp <dir>`; it refuses a directory made for other widths.
+nextn_predict_layers are the model's).  `--safetensors <file>` takes the block from a checkpoint's safetensors file
+instead (its `mtp.*` tensors, as in a Hugging Face Qwen4 checkpoint or a file of a retrained draft head alone; upstream
+Strata 6293196f5's source): the conversions llama.cpp's converter makes are made here.  Run the engine built at the
+file's shape (-DSTRATA_GEOMETRY=q4_lite for Qwen4-35B-A3B) with `--mtp <dir>`; it refuses a directory made for other
+widths.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import shutil
+import struct
 import sys
 from typing import Any
 
@@ -137,6 +143,89 @@ def widths(b: dict[str, Any]) -> dict[str, int]:
     return w
 
 
+class CheckpointTensor:
+    """A checkpoint tensor in the shape find_block's GGUF tensors have: float32 values, GGUF's dimension order."""
+    tensor_type = gguf.GGMLQuantizationType.F32
+
+    def __init__(self, data: np.ndarray):
+        self.data = data
+        self.shape = list(data.shape)[::-1]
+
+
+def safetensors_block(path: pathlib.Path) -> dict[str, Any]:
+    """The MTP block of a checkpoint's safetensors file (the `mtp.*` tensors of a Hugging Face Qwen4 checkpoint, or a
+    file of them alone: a retrained draft head), under the names the block has in a GGUF.  What llama.cpp's converter
+    does to them is done here: the RMSNorm weights get their 1 added, fc_embedding and fc_hidden are one eh_proj (the
+    embedding's half first), a hyper-connection's down rows and inject rows are one tensor, and the experts' fused
+    gate_up_proj is cut into its gate half and its up half.  The indexer's tensors are not read."""
+    with open(path, "rb") as f:
+        head = f.read(8)
+        if len(head) != 8:
+            raise MtpError("%s is not a safetensors file" % path.name)
+        (n_head,) = struct.unpack("<Q", head)
+        if n_head > 64 << 20:
+            raise MtpError("%s is not a safetensors file (a header of %d bytes)" % (path.name, n_head))
+        try:
+            meta = json.loads(f.read(n_head).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise MtpError("%s is not a safetensors file (its header is not JSON)" % path.name) from None
+        base = 8 + n_head
+
+        def load(key: str, ndim: int) -> np.ndarray:
+            t = meta.get(key)
+            if not isinstance(t, dict):
+                raise MtpError("%s has no %s: not a Qwen4 MTP block's checkpoint" % (path.name, key))
+            shape = [int(x) for x in t["shape"]]
+            lo, hi = t["data_offsets"]
+            f.seek(base + lo)
+            raw = f.read(hi - lo)
+            if t["dtype"] == "BF16":
+                x = (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+            elif t["dtype"] in ("F16", "F32"):
+                x = np.frombuffer(raw, dtype=np.float16 if t["dtype"] == "F16" else np.float32).astype(np.float32)
+            else:
+                raise MtpError("%s is %s: BF16, F16 or F32 is what this reads" % (key, t["dtype"]))
+            if len(shape) != ndim or x.size != int(np.prod(shape)):
+                raise MtpError("%s is %r in %d values, not a tensor of %d dimensions" % (key, shape, x.size, ndim))
+            if not np.isfinite(x).all():
+                raise MtpError("%s holds values that are not finite" % key)
+            return x.reshape(shape)
+
+        def norm(key: str) -> np.ndarray:
+            return load(key, 1) + np.float32(1.0)
+
+        m, lay = "mtp.", "mtp.layers.0."
+        b: dict[str, np.ndarray] = {
+            "nextn.eh_proj.weight": np.concatenate([load(m + "fc_embedding.weight", 2),
+                                                    load(m + "fc_hidden.weight", 2)], axis=1),
+            "nextn.enorm.weight": norm(m + "pre_fc_norm_embedding.weight"),
+            "nextn.hnorm.weight": norm(m + "pre_fc_norm_hidden.weight"),
+            "nextn.hc_head_norm.weight": norm(m + "hyper_connection_mixer.hc_norm.weight"),
+            "nextn.hc_head_down.weight": load(m + "hyper_connection_mixer.input_mix_weight_down.weight", 2),
+            "nextn.hc_head_up.weight": load(m + "hyper_connection_mixer.input_mix_weight_up.weight", 2)}
+        for dst, src in (("hc_attn", "attn_hyper_connection"), ("hc_ffn", "mlp_hyper_connection")):
+            b[dst + "_down_inject.weight"] = np.concatenate([load(lay + src + ".input_mix_weight_down.weight", 2),
+                                                             load(lay + src + ".block_inject_weight.weight", 2)])
+            b[dst + "_norm.weight"] = norm(lay + src + ".hc_norm.weight")
+            b[dst + "_up.weight"] = load(lay + src + ".input_mix_weight_up.weight", 2)
+        for dst, src in (("attn_q", "q_proj"), ("attn_k", "k_proj"), ("attn_v", "v_proj"), ("attn_output", "o_proj")):
+            b[dst + ".weight"] = load(lay + "self_attn." + src + ".weight", 2)
+        b["attn_q_norm.weight"] = norm(lay + "self_attn.q_norm.weight")
+        b["attn_k_norm.weight"] = norm(lay + "self_attn.k_norm.weight")
+        b["ffn_gate_inp.weight"] = load(lay + "mlp.gate.weight", 2)
+        b["ffn_gate_inp_shexp.weight"] = load(lay + "mlp.shared_expert_gate.weight", 2)
+        for part in ("gate", "up", "down"):
+            b["ffn_%s_shexp.weight" % part] = load(lay + "mlp.shared_expert.%s_proj.weight" % part, 2)
+        gate_up = load(lay + "mlp.experts.gate_up_proj", 3)
+        if gate_up.shape[1] % 2:
+            raise MtpError("mlp.experts.gate_up_proj is %r: its rows are not a gate half and an up half"
+                           % list(gate_up.shape))
+        ff = gate_up.shape[1] // 2
+        b["ffn_gate_exps.weight"], b["ffn_up_exps.weight"] = gate_up[:, :ff], gate_up[:, ff:]
+        b["ffn_down_exps.weight"] = load(lay + "mlp.experts.down_proj", 3)
+    return {k: CheckpointTensor(np.ascontiguousarray(v)) for k, v in b.items()}
+
+
 def dense_plan(b: dict[str, Any], w: dict[str, int]) -> list[tuple[str, str, Any]]:
     """(the runtime name, its kind, a function giving its float32 rows) in dense.txt's order."""
     n, lr = w["n"], w["lr"]
@@ -231,14 +320,19 @@ def write_experts(b: dict[str, Any], w: dict[str, int], out: pathlib.Path, log: 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--gguf", required=True, help="the published file's shard 1, or a file of the MTP block alone")
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--gguf", help="the published file's shard 1, or a file of the MTP block alone")
+    src.add_argument("--safetensors", help="a checkpoint's safetensors file that holds the MTP block's mtp.* tensors")
     ap.add_argument("--out", required=True, help="the directory to write (--mtp's argument)")
     ap.add_argument("--draft-vocab", default=str(DEFAULT_VOCAB),
                     help="the draft head's token subset to copy (default: data/draft_vocab.bin)")
     a = ap.parse_args(argv)
     try:
-        readers = [gguf.GGUFReader(str(p)) for p in shard_paths(pathlib.Path(a.gguf))]
-        arch, block, layer = find_block(readers)
+        if a.safetensors:
+            arch, block, layer = "checkpoint", safetensors_block(pathlib.Path(a.safetensors)), -1
+        else:
+            readers = [gguf.GGUFReader(str(p)) for p in shard_paths(pathlib.Path(a.gguf))]
+            arch, block, layer = find_block(readers)
         w = widths(block)
     except (MtpError, SplitError, OSError) as e:
         print("qwen4_mtp_rt: %s" % e, file=sys.stderr)
@@ -249,8 +343,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    print("%s MTP block blk.%d: width %d, %d streams, low rank %d, %d experts of %d" %
-          (arch, layer, w["n"], w["hc"], w["lr"], w["ne"], w["ff"]))
+    print("%s MTP block%s: width %d, %d streams, low rank %d, %d experts of %d" %
+          (arch, "" if layer < 0 else " blk.%d" % layer, w["n"], w["hc"], w["lr"], w["ne"], w["ff"]))
     try:
         lines = write_dense(block, w, out)
         size = write_experts(block, w, out)
