@@ -366,7 +366,7 @@ upstream の Strata 0.2.25 のあと（781d7d55a の先）から 0.2.28（エン
 
 入れていないものは次のとおりです。
 
-- upstream の新しい単体のエンジン strata-q4-lite（upstream の作者の `.strata` 形式の Qwen4-35B-A3B を動かす CUDA、HIP、SYCL の実装）と、その独自の符号（KEXP）、パッケージ、設定。fork は Unsloth の GGUF を、q4_lite の形でビルドした自分のエンジンで動かします（[MODELS.ja.md](MODELS.ja.md)）。
+- upstream の新しい単体のエンジン strata-q4-lite（upstream の作者の `.strata` 形式の Qwen4-35B-A3B を動かす CUDA、HIP、SYCL の実装）と、その独自の符号（KEXP）、パッケージ、設定。fork は、Unsloth の GGUF も upstream の `.strata` のビルドも、q4_lite の形でビルドした自分のエンジンで動かします（[MODELS.ja.md](MODELS.ja.md)）。`.strata` のエキスパートは、ファイルの量子化のまま fork のカーネルで計算します。
 - Looped アダプターの残り: cuBLAS を使う prefill、2 枚以上の GPU で層の分割の中を回る経路、Metal の実装、upstream の作者の Qwen4-35B-A3B 用のループのファイル（dual coda）。
 - 遅すぎる MTP の取得を打ち切って MTP なしで続ける動き（0011cf3d3 の一部）。fork の setup は、MTP の取得が失敗するとインストールを止めます。
 - KV の FP8（`--kv fp8`）、NVIDIA だけの変更（sm_61 と sm_70 のカーネル、Q4_OPT）、Metal（Mac）のエンジン、Windows だけの UMA の変更、upstream の SYCL のエンジン（Battlemage）。

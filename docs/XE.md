@@ -415,7 +415,7 @@ What was carried over:
 
 What was not taken:
 
-- Upstream's new standalone engine strata-q4-lite (CUDA, HIP and SYCL implementations that run Qwen4-35B-A3B in the `.strata` format of upstream's author), its own codes (KEXP), its packages and settings. The fork runs Unsloth's GGUF on its own engine built for the q4_lite shape ([MODELS.md](MODELS.md)).
+- Upstream's new standalone engine strata-q4-lite (CUDA, HIP and SYCL implementations that run Qwen4-35B-A3B in the `.strata` format of upstream's author), its own codes (KEXP), its packages and settings. The fork runs Unsloth's GGUF and upstream's `.strata` builds alike on its own engine built for the q4_lite shape ([MODELS.md](MODELS.md)); a `.strata` file's experts are computed by the fork's kernels in the file's own quantization.
 - The rest of the Looped adapter: the prefill through cuBLAS, the path that cycles inside a layer split over two or more GPUs, the Metal implementation, and the loop file for Qwen4-35B-A3B by upstream's author (dual coda).
 - Ending an MTP fetch that is too slow and going on without MTP (a part of 0011cf3d3). The fork's setup stops the install when the MTP fetch fails.
 - KV in FP8 (`--kv fp8`), the changes for NVIDIA alone (the sm_61 and sm_70 kernels, Q4_OPT), the Metal (Mac) engine, the UMA change for Windows alone, upstream's SYCL engine (Battlemage).
