@@ -40,7 +40,7 @@ XeStrata's as they are.
 
 The build is the free build only, of free software only (ROCm is free software). oneMKL and CUDA are not used.
 The fork carries in the original XeStrata's changes up to its xe0.2.23-1 (its main of 2026-12-04) and the engine,
-serve and setup changes of upstream Strata 0.2.28 (engine 0.1.75) ([docs/XE.md](docs/XE.md)).
+serve and setup changes of upstream Strata 0.2.29 (engine 0.1.77) ([docs/XE.md](docs/XE.md)).
 What came with the original XeStrata is here too: image generation, turning images into SVG, video upscaling,
 translation, LoRA training and other text models (Qwen3.8-27B and Inkling-2-Mini (QSA) among them). The fork tunes the speed on the 890M for
 Qwen3.8-Flash-Next alone.
@@ -307,7 +307,7 @@ In each, setup looks at the GPU and writes [the settings for the 890M](#the-sett
 1. Install it. The ROCm libraries (HIP, rocBLAS, hipBLASLt) come with it as recommended dependencies.
 
    ```bash
-   sudo dnf install ./xestrata-free-0.2.28-2.fc44.x86_64.rpm
+   sudo dnf install ./xestrata-free-0.2.29-1.fc44.x86_64.rpm
    sudo usermod -aG render,video $USER    # to open /dev/kfd and /dev/dri/renderD*; log out and back in
    ```
 
