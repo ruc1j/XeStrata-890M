@@ -275,7 +275,17 @@ with the head and one for the build as published; the speed's conditions are the
 
 The head's size does not change, and neither does the speed; the MTP's drafts are accepted as often.
 Three of the 60 answers with the head held a short fragment out of context, one each ("荊州・益州を;base=得て" and
-the like). Enpitsu-JA's own 120 answers to the same prompts held none.
+the like). Enpitsu-JA's own answers to the same prompts sometimes hold a fragment of the same form
+("益州（蜀）を;base>として").
+
+A build with the head no longer translates into Korean or into Simplified Chinese, and neither does Enpitsu-JA.
+Asked for three sentences each, it returned the three Korean ones in Japanese, and of the Chinese ones two in English
+and one in Traditional characters. The build as published translated all six.
+The other answers were compared over 163 requests (answers in Japanese and in English, Python code, word problems,
+tool calls, output that follows a JSON schema, thinking, a context of 38,000 tokens), and as many of them were right
+as with the build as published.
+Of the 84 Japanese answers among them, those with Simplified Chinese characters or Hangul were 33 for the build as
+published and 1 for the build with the head (a dish's name in an answer on Korean food).
 
 ### Upstream's `.strata` builds
 
