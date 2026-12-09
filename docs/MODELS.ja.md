@@ -101,6 +101,7 @@ Thinking Machines の 1.8B 稼働モデル（128 エキスパート、3 周ル�
 元の Qwen4-35B-A3B は、日本語の答えに簡体字、ハングル、英単語が混ざることがあります（下の計測）。
 Enpitsu-JA は出力の重みを直してこの混入を減らした、個人による非公式の派生版です。拒否しにくくした版をもとに作られているので、使う前にモデルカードを読んでください。
 元の重みのまま使うときは、[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) から量子化を 1 つ選びます。手順は同じです。
+Enpitsu-JA の日本語向けの変更は出力の head だけにあるので、ほかのビルドに移せます（[Enpitsu-JA の出力の head を移す](#enpitsu-ja-の出力の-head-を移す)）。
 
 1. エンジンを q4_lite の形でビルドします（`-DSTRATA_GEOMETRY=q4_lite`、たとえば `build/free-q4lite` にターゲット `xestrata-engine`）。
    形はコンパイルのときに決まるので、このエンジンでは Qwen3.8-Flash-Next を動かせません。
@@ -160,7 +161,9 @@ Enpitsu-JA の作者は presence_penalty を 0 か 0.5 にするよう勧めて�
 
 - n-gram の表（PLE の表）は、ビルドとは別のファイルで配られていて、どのビルドにも同じものを使います。
   `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`（21.8 GB）か `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`（41.0 GB）を取り、エンジンの `--ple-gguf` に渡します。
-  Unsloth のシャード 2（同じ表の IQ4_NL、11.5 GB）も使えます。
+  Unsloth のシャード 2（同じ表の IQ4_NL、11.5 GB）も使えます。下の表は、シャード 2 を使って測った値です。
+  RAM が 64 GB の PC では、BF16 の表はエキスパートと一緒には RAM に入らないので、エンジンは表の行を SSD から読みます。
+  IQ3_XXS の decode（MTP あり、なし）と 3,389 トークンの prefill は、シャード 2 で 53.7、34.5、610 tok/s、Q8_0 の表で 53.1、34.3、610 tok/s、BF16 の表で 52.8、32.9、548 tok/s でした。
   `tools/qwen4_split_gguf.py` と `tools/qwen4_mtp_rt.py` は、表をシャード 2 の名前で横に置かなくても動きます。
 - MTP ブロックはシャード 1 に入っています（2026-12-07 の新しいもので、4 つのビルドで同じです）。
   `tools/qwen4_mtp_rt.py --gguf <シャード 1>` で書きます。
@@ -182,6 +185,29 @@ IQ2_S は 1 トークンで 2.1 GB、Unsloth の UD-IQ4_XS は 2.7 GB、Enpitsu-
 MTP なしの decode（36.6、30.1、26.9 tok/s）に当てると、どれも 77〜84 GB/s で読んでいる計算です。
 読む量のうち、ルーターが選ぶエキスパートは 15〜22% で、残りを注意と再帰の層の射影（4 割ほど）、hyper-connection、出力の head が占めます。
 GSQ-RCO のビルドが速いのは、エキスパートに加えて、これらの密なテンソルも小さいからです。
+
+#### Enpitsu-JA の出力の head を移す
+
+Enpitsu-JA の日本語向けの変更は、出力の head の 4 つのテンソル（`output.weight`、`output_hc_norm.weight`、`output_hc_down.weight`、`output_hc_up.weight`）だけに入っています。
+`output.weight` を Enpitsu-JA と同じ型（Q6_K）で持つビルドには、この 4 つを幹のファイルにそのまま書き込めます。GSQ-RCO の Q2_K_XL、IQ3_XXS、IQ3_S と、Unsloth の UD-IQ4_XS がそうです。
+GSQ-RCO の IQ2_S は `output.weight` が Q5_K なので、書き込めません（道具が断ります）。
+本体は書き込まれる側のビルドのままです。Enpitsu-JA がもとにしたモデルの、拒否しにくくする変更（中間の層にあります）は入りません。
+
+1. 幹のファイルを写します（`cp --reflink=auto <幹のファイル> <写し>`）。
+1. `python3 tools/qwen4_output_head.py --donor <Enpitsu-JA のシャード 1> --gguf <写し>` で、写しに head を書き込みます。
+   テンソルの型と場所は写しのままで、型が同じテンソルにはバイト列を、型が違う小さいテンソルには値を書きます。数秒で終わります。
+1. 写しから pack を作ります（上の手順の `tools/iq_pack.py`）。pack は小さい 3 つのテンソルを自分でも持つので、head を書いたあとで作ります。
+   MTP のフォルダと n-gram の表は、元のビルドのものをそのまま使います。
+
+Radeon 890M で、GSQ-RCO の IQ3_XXS に書き込んで測りました（混ざった答えは 30 個のうちの数で、head を移したビルドは 2 巡、配布のままのビルドは 1 巡。速さの条件は上の表と同じ）。
+
+| | 簡体字かハングルの入った答え | 日本語の文に英単語の入った答え | decode（MTP あり） | decode（MTP なし） |
+| --- | --- | --- | --- | --- |
+| GSQ-RCO の IQ3_XXS | 11 個 | 7 個 | 53.7 tok/s | 34.6 tok/s |
+| 同じビルドに Enpitsu-JA の head | 0 個、0 個 | 0 個、0 個 | 53.6 tok/s | 34.6 tok/s |
+
+head の大きさは変わらないので、速さも変わりません。MTP の下書きも、同じ程度に採用されます。
+head を移したビルドの 60 個の答えのうち 3 個には、文脈に合わない短い断片が 1 か所ずつありました（「荊州・益州を;base=得て」など）。同じ質問への Enpitsu-JA の答え 120 個には、こうした断片はありませんでした。
 
 ### upstream の `.strata` のビルド
 

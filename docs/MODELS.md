@@ -136,6 +136,8 @@ Enpitsu-JA is an unofficial derivative by an individual that changes the output 
 built on a version made to refuse less, so read its model card before using it.
 To use the original weights, pick a quantization from
 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF); the steps are the same.
+Enpitsu-JA's change for Japanese is in the output head alone, so it carries over to another build
+([Enpitsu-JA's output head in another build](#enpitsu-jas-output-head-in-another-build)).
 
 1. Build the engine at the q4_lite shape (`-DSTRATA_GEOMETRY=q4_lite`, for example the target `xestrata-engine`
    in `build/free-q4lite`).  The shape is fixed when the engine is compiled, so this engine cannot run
@@ -216,7 +218,11 @@ The steps are the ones above, with two differences.
 - The n-gram table (the PLE table) is published as a file apart from the builds, the same one for every build.
   Download `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (21.8 GB) or `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` (41.0 GB) and give
   it to the engine as `--ple-gguf`.
-  Unsloth's shard 2 (the same table in IQ4_NL, 11.5 GB) works too.
+  Unsloth's shard 2 (the same table in IQ4_NL, 11.5 GB) works too; the table below was measured with it.
+  On a PC with 64 GB of RAM the BF16 table does not fit in RAM beside the experts, so the engine reads its rows from
+  the SSD.
+  IQ3_XXS's decode (with MTP, without) and its prefill of 3,389 tokens were 53.7, 34.5 and 610 tok/s with shard 2,
+  53.1, 34.3 and 610 tok/s with the Q8_0 table, and 52.8, 32.9 and 548 tok/s with the BF16 table.
   `tools/qwen4_split_gguf.py` and `tools/qwen4_mtp_rt.py` run without the table beside shard 1 under shard 2's name.
 - The MTP block is in shard 1 (the new one of 2026-12-07, the same in the four builds).
   `tools/qwen4_mtp_rt.py --gguf <shard 1>` writes it.
@@ -240,6 +246,36 @@ Set against the decode without MTP (36.6, 30.1 and 26.9 tok/s), each reads at 77
 The routed experts are 15 to 22% of those bytes; the rest is the projections of the attention and recurrent layers
 (about four tenths), the hyper-connections and the output head.
 The GSQ-RCO builds are fast because these dense tensors are smaller too, not the experts alone.
+
+#### Enpitsu-JA's output head in another build
+
+Enpitsu-JA's change for Japanese is in the four tensors of the output head alone (`output.weight`,
+`output_hc_norm.weight`, `output_hc_down.weight`, `output_hc_up.weight`).
+A build that holds `output.weight` in Enpitsu-JA's type (Q6_K) takes the four into its trunk file as they are:
+GSQ-RCO's Q2_K_XL, IQ3_XXS and IQ3_S, and Unsloth's UD-IQ4_XS.
+GSQ-RCO's IQ2_S holds `output.weight` as Q5_K and does not (the tool refuses it).
+The rest of the model stays the build's own: the change that makes the version under Enpitsu-JA refuse less, which
+is in the middle layers, does not come with the head.
+
+1. Copy the trunk file (`cp --reflink=auto <trunk file> <copy>`).
+1. `python3 tools/qwen4_output_head.py --donor <Enpitsu-JA's shard 1> --gguf <copy>` writes the head into the copy.
+   Each tensor keeps the copy's type and place: a tensor of the same type gets the bytes, a small tensor of another
+   type the values. It takes a few seconds.
+1. Build the pack from the copy (`tools/iq_pack.py`, as in the steps above). The pack keeps the three small tensors
+   itself, so it is built after the head is written.
+   The MTP folder and the n-gram table are the original build's.
+
+Measured on the Radeon 890M with GSQ-RCO's IQ3_XXS (the answers with another language are out of 30, two rounds
+with the head and one for the build as published; the speed's conditions are the table's above).
+
+| | Answers with Simplified Chinese characters or Hangul | Answers with English words in a Japanese sentence | decode (MTP) | decode (no MTP) |
+| --- | --- | --- | --- | --- |
+| GSQ-RCO's IQ3_XXS | 11 | 7 | 53.7 tok/s | 34.6 tok/s |
+| The same build with Enpitsu-JA's head | 0, 0 | 0, 0 | 53.6 tok/s | 34.6 tok/s |
+
+The head's size does not change, and neither does the speed; the MTP's drafts are accepted as often.
+Three of the 60 answers with the head held a short fragment out of context, one each ("荊州・益州を;base=得て" and
+the like). Enpitsu-JA's own 120 answers to the same prompts held none.
 
 ### Upstream's `.strata` builds
 
