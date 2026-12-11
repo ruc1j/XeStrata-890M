@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #pragma once
@@ -66,10 +67,16 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
-/// native_mmvq of two matrices of one type and shape over the same activations in one launch (upstream b08cf3e1's
-/// pair), every output the two calls' bits.  Returns false, launching nothing, where that layout does not apply.
+/// native_mmvq of two matrices of one type and input width over the same activations in one launch (upstream b08cf3e1's
+/// pair), every output the two calls' bits.  `n_out2 == 0` reuses `n_out`.  Returns false, launching nothing, where
+/// that layout does not apply.
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
-                      int n_in, int n_out, int ncols, void* stream);
+                      int n_in, int n_out, int ncols, void* stream, int n_out2 = 0);
+/// native_mmvq of two matrices that may carry different quantization types over the same activations in one launch
+/// (each sub-group runs one matrix's exact row dot, so every output is bit-identical to two separate calls).
+/// Delegates to `native_mmvq_pair` when `type1 == type2`; returns false without launching if the pair is unsupported.
+bool native_mmvq_pair2(int type1, const void* w1, int type2, const void* w2, const void* x_q8_1, float* y1, float* y2,
+                       int n_in, int n_out1, int ncols, void* stream, int n_out2 = 0);
 /// Times the two layouts of native_mmvq's rows (a sub-group a row, a work-group a row) for this matrix on the stream's
 /// GPU and keeps the faster for every product of its format and shape there (native_mmvq_pair's too).  A shape not
 /// tuned is timed on its first product outside a graph's capture, or, first met in a capture, takes the fixed rule;
@@ -80,6 +87,16 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 /// allocates a span for them and frees it (a GPU's driver may keep what is freed, which its free memory then misses).
 void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, void* stream, int regions = 0,
                       const void* const* region_ptrs = nullptr, const uint64_t* region_bytes = nullptr);
+
+/// True when `native_mmvq_indexed` can compute single-column dot products directly on gathered candidate rows of
+/// `ggml_type` without materializing a contiguous `gather_rows` copy in VRAM.
+bool native_mmvq_indexed_supported(int ggml_type) noexcept;
+
+/// Single-column indexed MMVQ: computes `y[r] = dot(W[src_row], x_q8_1)` for `r in [0, n_cand)`, where
+/// `src_row = vocab_map ? vocab_map[cand[r]] : cand[r]` (negative `cand[r]` writes 0). Returns false if `ggml_type`
+/// is not supported by the direct indexed path (caller falls back to `gather_rows` + `native_mmvq`).
+bool native_mmvq_indexed(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                         int n_in, int n_cand, const int32_t* cand, const int32_t* vocab_map, void* stream);
 
 // Q6_K with each row's blocks split into four arrays: the row's ql (128 bytes a block), then its qh (64), its
 // scales (16) and its d (2), each in block order.  A Q6_K block is 210 bytes, so in GGUF order every other block

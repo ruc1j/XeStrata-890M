@@ -51,6 +51,7 @@
 #include "strata/kernels/mamba2.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/program/phase_sampling.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/guess_gate.hpp"
 #include "strata/spec/spec_tree.hpp"
@@ -358,8 +359,10 @@ struct PlainOptions {
     /// Explicit VRAM/RAM expert budget overrides in GiB (< 0: automatic from free VRAM / RAM)
     double vram_experts_gb = -1.0;
     double ram_experts_gb = -1.0;
-    /// Optional explicit vision shard / mmproj path (--vision FILE)
+    /// Optional explicit vision shard / mmproj path (--vision FILE / --vision-mmproj FILE)
     std::string vision_path;
+    int64_t vision_max_tokens = 0;
+    int64_t vision_min_tokens = 0;
     /// ERNIE 5.5 Flash Preview options (Maya-GGUF / XQ-Uncensored / secondary MXFP4 safetensors)
     bool ernie_fp8_quant = true;       ///< default FP8 quantized weights/KV (false for --fp-base / --quant fp)
     bool ernie_act_fp8 = false;        ///< --act-fp8: dynamic per-token 128-wide FP8 UE8M0 activation quantization
@@ -509,6 +512,18 @@ public:
     /// How forward and prompt pick their tokens (greedy by default): each row's draw counted from its position, so a
     /// seed repeats a run.
     void set_sampler(const strata::kernels::SamplerParams& sp);
+    const strata::kernels::SamplerParams& sampler() const noexcept { return sampler_; }
+    void set_bonus_sampler(const strata::kernels::SamplerParams* sp);
+    void set_phase_sampling(const strata::kernels::SamplerParams& base,
+                            const strata::program::PhaseSampling& ps,
+                            strata::program::SamplingPhase phase,
+                            bool grammar_active,
+                            int staged_hist_n);
+    void advance_phase(const int32_t* toks, int n);
+    void set_phase_grammar(bool grammar_active);
+    strata::program::SamplingPhase current_phase() const noexcept { return cur_phase_; }
+    const strata::program::PhaseSampling& phase_sampling() const noexcept { return phase_sampling_; }
+    bool phase_active() const noexcept { return phase_sampling_.active(); }
     /// A request's constraints on the picks (serve's logit_bias, grammar and penalties, the sampler's chain): a bias
     /// over the vocabulary (empty: none); the grammar's mask for the next pick, (n_vocab + 31) / 32 words (null:
     /// any); the tokens the penalties count, the last ones before the next pick (the sampler's penalty_last_n of them;
@@ -691,6 +706,7 @@ public:
     /// A token's embedding row on the host (n_embd floats; DFlash2's anchor and mask rows)
     bool embed_token(int32_t tok, float* dst) const {
         if (ernie_) return ernie_embed_token(tok, dst);
+        if (suzume_) return suzume_embed_token(tok, dst);
         return loop_ ? loop_embed_token(tok, dst) : embed(tok, -1, dst);
     }
     /// --pipeline-windows 2: a guessed window the first stage computed for a next window that will not come (the
@@ -708,6 +724,9 @@ public:
     /// `ext_only`: the window is the pending token and `ext` as given (an outside drafter's, DFlash2's: its window rule
     /// chose them) and the MTP layer makes no draft after it; the committed rows' taps are tap_dev()'s rows 0 ..
     /// n_emit - 1.
+    /// Bind external block-drafter top-K distributions for the next sampled `spec_step(..., ext_only=true)`.
+    /// Consumed and cleared by the next `spec_step()`; pass `(nullptr, 0)` to clear.
+    void set_ext_draft_dists(const strata::spec::DraftDist* dists, int n);
     bool spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
                    std::string& err, const int32_t* follow = nullptr, const int32_t* ext = nullptr, int n_ext = 0,
                    int match = 0, bool ext_only = false);
@@ -836,13 +855,41 @@ public:
     bool is_ernie() const noexcept { return ernie_ != nullptr; }
     void ernie_print_profile() const;
 
+    /// Suzume-1Bv0 (`SuzumeBindingForCausalLM`, BF16 safetensors directory) inside PlainModel.
+    struct SuzumeState;
+    bool is_suzume() const noexcept { return suzume_ != nullptr; }
+    std::vector<int32_t> suzume_eos_tokens() const;
+
     /// Secondary remote expert tiers (core/remote_experts.hpp), opened on helper GPUs by --remote-device /
     /// --expert-cache-device1..3.
     const std::array<std::unique_ptr<RemoteExperts>, 3>& remote_helpers() const { return helpers_; }
 
+    /// Dynamic Vision Loan: temporarily borrows tail slots from `cache_` (respecting `image_lend_floor`, supporting
+    /// Tier 1 contiguous, Tier 2/3 USM pieces, and set_max_piece) or free VRAM on dense models to run the in-engine
+    /// vision encoder without permanent VRAM reservation.  `vision_return` restores every displaced expert from RAM.
+    bool vision_borrow(const std::vector<uint64_t>& block_sizes,
+                       std::vector<std::pair<uint8_t*, uint64_t>>& out_spans, void*& out_stream, std::string& err);
+    bool vision_return(std::string& err);
+
 private:
     static void ernie_free(ErnieState*);
     std::unique_ptr<ErnieState, void (*)(ErnieState*)> ernie_{nullptr, &ernie_free};
+    static void suzume_free(SuzumeState*);
+    std::unique_ptr<SuzumeState, void (*)(SuzumeState*)> suzume_{nullptr, &suzume_free};
+    bool load_suzume(std::string& err);
+    bool suzume_reset(std::string& err);
+    bool suzume_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool suzume_prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool suzume_prompt_warm(std::string& err);
+    bool suzume_save_state(int64_t tokens, Snapshot& snap, std::string& err);
+    bool suzume_restore_state(const Snapshot& snap, std::string& err);
+    size_t suzume_state_bytes(int64_t tokens) const;
+    bool suzume_embed_token(int32_t tok, float* dst) const;
+    void suzume_set_sampler(const strata::kernels::SamplerParams& sp);
+    bool suzume_set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool suzume_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
+    bool suzume_set_history(const int32_t* tokens, int n, std::string& err);
+    bool suzume_nonfinite() const noexcept;
     bool load_ernie(std::string& err);
     bool ernie_reset(std::string& err);
     bool ernie_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err);
@@ -860,6 +907,7 @@ private:
     int64_t ernie_pending_pos() const;
     bool ernie_embed_token(int32_t tok, float* dst) const;
     void ernie_set_sampler(const strata::kernels::SamplerParams& sp);
+    void ernie_set_bonus_sampler(const strata::kernels::SamplerParams* sp);
     bool ernie_set_logit_bias(const std::vector<float>& bias, std::string& err);
     bool ernie_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
     bool ernie_set_history(const int32_t* tokens, int n, std::string& err);
@@ -909,6 +957,7 @@ private:
     void loop_set_slot_history(int slot, const int32_t* tail, int64_t n);
     bool loop_set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err);
     void loop_set_sampler(const strata::kernels::SamplerParams& sp);
+    void loop_set_bonus_sampler(const strata::kernels::SamplerParams* sp);
     bool loop_prompt_warm(std::string& err);
     int64_t loop_slots() const;
     int64_t loop_resident() const;
@@ -1223,7 +1272,7 @@ private:
     bool record_window(int T, strata::gpu::Stream cs, std::string& err, std::vector<strata::gpu::Graph*>* segs = nullptr);
     /// The control vector after block b's FFN write, on T rows of x (kernels/cvec.hpp), where it covers the layer
     void steer(const Block& b, int64_t T, float* x, strata::gpu::Stream cs) const;
-    void steer_block_out(const Block& b, int64_t T, float* bo, strata::gpu::Stream cs) const;
+    void steer_block_out(const Block& b, int64_t T, float* bo, strata::gpu::Stream cs, int subblock = 0) const;
     void tap_block(const Block& b, int T, strata::gpu::Stream cs);
     /// set_taps' layers on this stage and the window's tap staging (both loads: load_qwen's and load_glm5's)
     bool setup_taps(std::string& err);
@@ -1256,7 +1305,14 @@ private:
     std::vector<std::unique_ptr<VmmRange>> kv_vmm_;
     std::vector<uint64_t> kv_vmm_page_bytes_;
     int64_t kv_cells_ = -1;
+    bool auto_max_cells_ = false;
+    int64_t auto_max_cap_ = 131072;
+    int kv_elastic_tier_ = 0;          ///< 0: static, 1: 2 MiB VMM+VMM, 2: VMM+USM-piece, 3: USM-realloc+USM-piece
+    int64_t kv_usm_pages_ = 0;         ///< Tier 3: pages currently allocated per elastic attention layer
+    std::vector<bool> kv_usm_attn_;    ///< Tier 3: whether attention layer `a` resizes dynamically
     bool kv_map(int64_t cells, std::string& err);   // every range's chunks for `cells` cells mapped (zeroed)
+    bool kv_usm_resize(int64_t target_pages, std::string& err);
+    uint64_t kv_unmapped_reserve_bytes() const;
     bool alloc_batch_slots(std::string& err);
     /// a batch window's row t is slot row_slot_[t]'s (empty: the live session's rows), while it is recorded or run
     std::vector<int> row_slot_;
@@ -1432,7 +1488,9 @@ private:
     /// max_alloc_bytes()) while pieces->at is empty, else laid out within those pieces in turn (a chunk of at most the
     /// T they were sized for fits: every buffer grows with T).
     void prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* host, uint64_t& dev_bytes,
-                      uint64_t& host_bytes, PromptPieces* pieces = nullptr) const;
+                      uint64_t& host_bytes, PromptPieces* pieces = nullptr, bool* pieces_overflow = nullptr) const;
+    bool prompt_carve_pieces_fit(int64_t T, const PromptPieces& pieces) const;
+    bool plan_tier_borrow(int64_t T, int64_t& out_first, PromptPieces* out_pieces = nullptr) const;
     /// Largest dense weight element count and K dimension across all blocks (for C1 dynamic gemm_scratch sizing).
     void dense_weight_bounds(int64_t& max_elems, int64_t& max_k) const;
     /// The pieces for chunks of `T` tokens (prompt_dev_, not yet in allocs_) when they take at most `room` bytes;
@@ -1446,10 +1504,12 @@ private:
     /// slot and the VRAM beside the tier holds them (else none: prompt_borrow lends the tier's last slots), and a dense
     /// model's always (open_dense; none there: the prompt runs in windows).
     PromptPieces prompt_dev_;
+    PromptPieces borrow_pieces_;
     int64_t prompt_dev_T_ = 0;
     int64_t enc_host_T_ = 0;   ///< an encoder's: the chunk prompt_host_ holds (encoder_buffers)
     /// An encoder's prompt buffers for T tokens (one chunk), made again when the last were shorter or freed.
     bool encoder_buffers(int64_t T, std::string& err);
+
     /// The prompt's device buffers, carved from the tier's last slots for one prompt (prompt_borrow) and given back
     /// after it (prompt_return), with the experts that were in them put back: the tier keeps that memory between
     /// prompts.  The slots go to the layers in turn (slot s is layer s % L's), so the last ones are every layer's.
@@ -1513,6 +1573,14 @@ private:
     int64_t borrow_first_ = -1;
     bool borrow_short_ = false;     ///< prompt_borrow: the tier lends too little for the shortest chunk
     std::vector<std::pair<int32_t, int32_t>> borrowed_res_;   // (layer, expert) the borrowed slots held
+    struct VisionBorrowed {
+        int32_t layer = 0;
+        int32_t expert = 0;
+        int32_t slot = 0;
+    };
+    int64_t vision_borrow_first_ = -1;
+    std::vector<VisionBorrowed> vision_borrowed_res_;
+    void* vision_temp_buf_ = nullptr;
     struct PromptGemm;   // plain_prompt.cpp: the products' state over pb_.gemm_scratch
     static void prompt_gemm_free(PromptGemm* g);
     PromptGemm& prompt_gemm();
@@ -1684,6 +1752,7 @@ private:
     /// token_embd.weight's place in the mapping and its row format, for `embed` (every model's load)
     bool load_embedding(std::string& err);
     int32_t* mrope_ = nullptr;       ///< --vision: the cells' (t, h, w), device [max_cells][3]
+    bool mrope_custom_ = false;      ///< true once set_positions wrote non-identity 3D positions into mrope_
     size_t emb_row_ = 0;
     std::unique_ptr<strata::yskn::Container> yskn_;
     std::vector<std::unique_ptr<strata::kernels::YsknDev>> yskn_devs_;
@@ -1892,6 +1961,7 @@ private:
     std::vector<int32_t> drafts_;
     std::vector<float> dprob_;   ///< drafts_[j]'s probability under the MTP layer, for the window rule
     std::vector<strata::spec::DraftDist> draft_dists_;   ///< top-K draft distributions for Traversal Verification
+    std::vector<strata::spec::DraftDist> ext_draft_dists_; ///< external block-drafter distributions for ext_only spec_step
     strata::spec::DraftPolicy policy_{strata::kernels::kVerifyNarrowT};   ///< (load: the window, max_t)
     /// Whether the window rule keeps another draft after the n drafts made (opt_.spec_window).
     bool draft_more(int n) const;
@@ -2034,6 +2104,13 @@ private:
         p.temperature = 0.0f;
         return p;
     }();
+    strata::kernels::SamplerParams base_sampler_{};
+    strata::program::PhaseSampling phase_sampling_{};
+    strata::program::SamplingPhase cur_phase_ = strata::program::SamplingPhase::Answer;
+    int phase_hist_n_ = 0;
+    bool phase_grammar_ = false;
+    strata::kernels::SamplerParams bonus_sampler_{};
+    bool bonus_sampler_on_ = false;
     int32_t *step_ = nullptr, *pos_ = nullptr;
     float *x_ = nullptr, *hn_ = nullptr, *mix_ = nullptr;
     uint8_t* xq_ = nullptr;

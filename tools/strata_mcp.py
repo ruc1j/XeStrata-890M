@@ -180,6 +180,19 @@ FALLBACK_FAMILIES = {
               "about": "120B and 145B latent sparse MoE, NVFP4 or Q3_K experts; a pre-built pack, ~86 to ~105 GB "
                        "on disk",
               "tag": "edge0-"},
+    "qwen4-35b-a3b": {"title": "Qwen4-35B-A3B",
+                      "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); reads images, "
+                               "ships with MTP and Twindex",
+                      "tag": "qwen4-35b-a3b-"},
+    "qwen4-35b-a3b-atomicchat": {"title": "Qwen4-35B-A3B (AtomicChat)",
+                                 "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); "
+                                          "AtomicChat AD quantizations (Quality / v2 / IQ2-Q8_0), vision, MTP and "
+                                          "Twindex",
+                                 "tag": "qwen4-35b-a3b-atomicchat-"},
+    "qwen4-35b-a3b-mix1": {"title": "Qwen4-35B-A3B (MIX1)",
+                           "about": "35B MoE, 3B active (40 layers, PLE + GDN + QSA + HC, 256K context); mixed-bit "
+                                    "IQR-V4 (.mix) with automatic PLE pairing, vision, MTP, DFly2-KV and Twindex",
+                           "tag": "qwen4-35b-a3b-mix1-"},
     "image-only": {"title": "Image generation only (no LLM)",
                    "about": "Run XeStrata's image generation and editing tools without downloading or loading "
                             "a text model",
@@ -264,6 +277,14 @@ FALLBACK_FAMILIES = {
     "ernie55-mxfp4": {"title": "ERNIE-5.5-Flash-Preview (MXFP4)",
                       "about": "Official MXFP4 safetensors checkpoint (128 shards); text only",
                       "tag": "ernie55-mxfp4-", "vision": False},
+    "suzume-1b-v0": {"title": "Suzume-1Bv0",
+                     "about": "1B Japanese/English from-scratch hybrid Reservoir + SWA + SDA + TokenBinding "
+                              "(~2.5 GB VRAM); text only",
+                     "tag": "suzume-1b-v0-", "vision": False},
+    "suzume-1b-v0-sft": {"title": "Suzume-1Bv0-SFT",
+                         "about": "1B Japanese/English SFT + reservoir reasoning tuned hybrid Reservoir + SWA + SDA + "
+                                  "TokenBinding (~2.5 GB VRAM); text only",
+                         "tag": "suzume-1b-v0-sft-", "vision": False},
     "qwen38-27b": {"title": "Qwen3.8-27B",
                    "about": "27B, dense, reads images: for a GPU of 16 GB or more, every weight in its VRAM",
                    "tag": "qwen38-27b-"},

@@ -105,6 +105,7 @@ void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void*
 /// decode).  `n_rows`: the vocabulary, for the caller's checks of host ids.
 struct EmbedTable {
     static constexpr int kPacked = -1;
+    static constexpr int kIqrI8Bf16G128 = -2;
     int type = kPacked;
     const void* rows = nullptr;
     size_t row_bytes = 0;
@@ -117,13 +118,26 @@ struct EmbedTable {
 /// capture), or with `ids` null the one row `token`.  The ids are not checked on the device.
 void embed_rows(const EmbedTable& table, const int32_t* ids, int64_t token, int64_t n_tok, float* out, void* stream);
 /// One expert's gate and up matrices (n_ff rows of n_embd each) into the interleaved fp16 layout the prompt path
-/// uses: row 2r = gate row r, row 2r+1 = up row r.
+/// uses: row 2r = gate row r, row 2r+1 = up row r.  `up_type` (-1: `ggml_type`) sets up's type for mixed gate/up layers.
 void iq_dequant_gu_f16(int ggml_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst,
-                       void* stream);
+                       void* stream, int up_type = -1);
 /// iq_dequant_gu_f16 and iq_dequant_f16 of the down matrix (n_embd x n_ff values of `d_type`) in one launch (upstream
 /// 75109596, in its sycl/ port: the same values, one launch an expert fewer).
 void iq_dequant_expert_f16(int gu_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
-                           int d_type, const void* down, uint16_t* d_dst, void* stream);
+                           int d_type, const void* down, uint16_t* d_dst, void* stream, int up_type = -1);
+/// The most experts one iq_dequant_experts_f16_batch_host call takes.
+constexpr int kIqDequantBatchMax = 32;
+/// Batched iq_dequant_expert_f16 for G experts in a single kernel launch, reading device blob pointers from `wtab[0..G)`
+/// (device memory).  When `bounds != nullptr` (device memory, G + 1 entries), experts with `bounds[e + 1] <= bounds[e]`
+/// are skipped on the device.  Bitwise identical to calling iq_dequant_expert_f16 per expert.
+void iq_dequant_experts_f16_batch(int gu_type, int d_type, const uint8_t* const* wtab, int G, size_t up_off,
+                                  size_t down_off, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst, int64_t gu_stride,
+                                  uint16_t* d_dst, int64_t d_stride, const int32_t* bounds, void* stream);
+/// Host-pointer-array counterpart to iq_dequant_experts_f16_batch (G <= kIqDequantBatchMax; `blobs` is a host array of
+/// device pointers).
+void iq_dequant_experts_f16_batch_host(int gu_type, int d_type, const void* const* blobs, int G, size_t up_off,
+                                       size_t down_off, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
+                                       int64_t gu_stride, uint16_t* d_dst, int64_t d_stride, void* stream);
 
 /// Whether iq_gemm_grouped_f16 takes weights of `ggml_type` in [N, K] matrices: N and K multiples of 128.  The
 /// i-quants, Q2_0 and the trellis types, and the legacy and K-quant formats dequant_f16 takes (Q4_0, Q5_0, Q5_1, Q8_0,

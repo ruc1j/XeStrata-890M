@@ -482,8 +482,9 @@ xe0.1.43.1-1 is `0.1.43.1-1` (for rpm, Version 0.1.43.1 and Release 1).
 
 | What | Where |
 | --- | --- |
-| the `xestrata` command (setup.py), the server, the web app, the tools setup runs, llama.cpp's gguf-py, the data files, a systemd user unit | `/usr/share/xestrata`, `/usr/bin/xestrata`, `/usr/lib/systemd/user/xestrata.service` |
-| the engine (`xestrata-engine`), the image encoders, intel/llvm's SYCL runtime (`libsycl.so.9`, UR's loader, its Level Zero and HIP (AMD) adapters and in the cuda variants its CUDA adapter, `libumf`), oneMath (its rocBLAS backend, and in the cuda variants its oneMKL and cuBLAS backends) | `<libdir>/xestrata/engine` |
+| `xestrata` (`setup.py`), server, web UI, tools, data, systemd user unit | `/usr/share/xestrata`, `/usr/bin/xestrata`, `/usr/lib/systemd/user/xestrata.service` |
+| `xestrata-engine`, `xestrata-image`, `xestrata-vision`, `xestrata-device`, `libsycl.so.9`, UR adapters, oneMath, AOTriton | `<libdir>/xestrata/engine` |
+| `xestrata-gui` (optional separate package depending on distro `dotnet-runtime-10.0`) | `/usr/lib/xestrata/launcher/`, `/usr/share/doc/xestrata-gui/` |
 
 - The packages provide `xestrata-engine` at their version and conflict with it: one is installed at a time, and
   installing another replaces it.

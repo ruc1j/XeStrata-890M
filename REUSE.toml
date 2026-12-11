@@ -45,7 +45,7 @@ SPDX-License-Identifier = "LGPL-3.0-or-later AND MIT"
 
 [[annotations]]
 path = ["data/expert-profile-glm53.bin", "data/expert-profile-gyro-coder.bin", "data/expert-profile-llmjp.bin",
-        "data/expert-profile-ornith.bin", "data/expert-profile-qwen36.bin"]
+        "data/expert-profile-ornith.bin", "data/expert-profile-qwen36.bin", "data/expert-profile-qwen4-35b.bin"]
 SPDX-FileCopyrightText = "2026 MistVVK and the XeStrata contributors"
 SPDX-License-Identifier = "LGPL-3.0-or-later"
 
@@ -233,3 +233,8 @@ path = ["third_party/main/qwen4-35b-a3b/golden.json"]
 SPDX-FileCopyrightText = ["2026 Alibaba Cloud (https://huggingface.co/Qwen/Qwen4-35B-A3B)",
                           "2026 Niko1221 and the Strata contributors"]
 SPDX-License-Identifier = "Apache-2.0"
+[[annotations]]
+path = ["third_party/main/sudachidict/ja_kanji_words.txt.gz", "third_party/main/sudachidict/LICENSE-2.0.txt",
+        "third_party/main/sudachidict/LEGAL"]
+SPDX-FileCopyrightText = ["Works Applications Co., Ltd.", "2011-2013 The UniDic Consortium"]
+SPDX-License-Identifier = "Apache-2.0 AND BSD-3-Clause"

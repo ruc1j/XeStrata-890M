@@ -18,7 +18,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
    1. **Qwen3.8-27B YASAKANI Loop QSA**（`qwen38-yasakani-loop-qsa`）
    1. **SenseNova-Loop-9B (QSA)**
    1. **Qwen3.5-2B**（GPU なし・CPU のみでも動作）
-1. **手動選択専用（初回自動推薦には含めない）**: Signal-2-Flash-Next、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Usuzumi-Inkling-2-Mini-A2.5B (v2)。
+1. **手動選択専用（初回自動推薦には含めない）**: Signal-2-Flash-Next、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Usuzumi-Inkling-2-Mini-A2.5B (v2)、Suzume-1Bv0（Original / SFT）。
 
 - **3 種バッジ**: モデル一覧は **`[画像入力対応]`** / **`[テキスト専用]`** / **`[画像生成専用・LLMなし]`** で機能を表示します。テキストモデルを入れずに画像・動画・道具だけを使う **`image-only`** も選べます。
 - **既定 ON の拡張**: 適用可能なモデルでは、QSA・Loop・LLKV・拒否の方向の除去（`--refusal-removal`）・Twindex（`.twx`）自動チューニングがいずれも既定で有効になります。ただし、統合 GPU の AMD の GPU（890M など）では、Qwen3.8-Flash-Next の系統の Loop は `--loop on` を付けたときだけ入ります。すでに非検閲済みのモデルでは 4 層ガードが `cvec` の二重適用を防ぎます。
@@ -82,6 +82,7 @@ Thinking Machines の 1.8B 稼働モデル（128 エキスパート、3 周ル�
 | モデル | パラメーター | RAM / VRAM 目安 | 特徴・備考 |
 | --- | --- | --- | --- |
 | **SenseNova-Loop-9B (QSA)** | 9B（密・32 層 × 56 通過） | VRAM 20 GB で Q5_K_M | **`[画像入力対応]`**・512K 文脈・Apache-2.0。通常推薦 3 位。公式 QSA GGUF + Twindex `.twx` |
+| **Qwen4-35B-A3B** | 35B（稼働 3B・40 層・256 エキスパート） | RAM 16〜48 GB（MIX1 `.mix`: 4〜16 GB VRAM ハイブリッド〜32 GB 全常駐 / `UD-Q4_K_XL` で 30 GB） | **`[画像入力対応]`**・256K 文脈・Apache-2.0（`qwen4exp`: PLE + GDN + QSA + HC）。[MIX1 `.mix`](https://huggingface.co/MistVVK/Qwen4-35B-A3B-MIX1)（`mix-xs` 10.4 GiB / `mix-s` 12.4 GiB / `mix-m` 15.2 GiB は `PLE-IQ4_NL`、`mix-l` 18.9 GiB / `mix-xl` 27.0 GiB は `PLE-Q8_0` を自動ペアリング）・[Unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)・[AtomicChat AD GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF)（`Quality` / `v2` 含む）+ 専用 MTP / DFly2-KV + [Twindex `.twx`](https://huggingface.co/MistVVK/Qwen4-35B-A3B-Twindex) + 拒否除去 `cvec`（[MistVVK/Qwen4-35B-A3B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen4-35B-A3B-Refusal-Removal)、SC117 `P3` Rank-2 split・L8–L33・既定スケール `:1.0`）+ [Loop アダプター](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)（`--loop`、MTP 有効/無効は起動時計測と実行時ガードで自動調整） |
 | **Usuzumi-Inkling-2-Mini-A2.5B (v2)** | MoE（CED-MoE） | 8 GB RAM + VRAM | 手動選択専用・Apache-2.0・**`[画像入力対応]`**。`CED θ=0.22` + Coda-Preserving LLKV + QSA v3 既定 ON（非検閲済みのため `cvec` 非適用） |
 | **ERNIE-5.5** | MoE | NVMe 3 階層ストリーミング対応 | 手動選択専用。Maya-XS/S/M（Maya-GGUF + DSpark）・IndrasMirror（10 分割非検閲 GGUF）・公式 MXFP4 safetensors |
 | **Edge0** | 145B / 120B（Latent MoE） | ディスク 86〜105 GB | 手動選択専用（`--family edge0 --agree-edge0`）。**`[画像入力対応]`** + 拒否除去 `cvec` 既定 ON |
@@ -91,6 +92,7 @@ Thinking Machines の 1.8B 稼働モデル（128 エキスパート、3 周ル�
 | **Qwen3.6-35B-A3B** | 35B（稼働 3B） | RAM 31〜46 GB | **`[画像入力対応]`**。小 RAM PC 向け思考モデル |
 | **Qwen3.5-9B** | 9B（密） | RAM 8 GB + VRAM 8〜20 GB | **`[画像入力対応]`**。全重みを GPU 常駐 |
 | **Qwen3.5-2B / 0.8B** | 2B / 0.8B（密） | RAM 4〜8 GB / VRAM 2〜6 GB | **`[画像入力対応]`**（CPU 専用時はテキスト限定）。通常推薦 4 位 |
+| **Suzume-1Bv0 / Suzume-1Bv0-SFT** | 1.2B（密・18 層） | VRAM 約 3 GB | 手動選択専用・**`[テキスト専用]`**・MIT。[Suzume-1Bv0](https://huggingface.co/summerAIO/Suzume-1Bv0) / [Suzume-1Bv0-SFT](https://huggingface.co/summerAIO/Suzume-1Bv0-SFT) の公式 BF16 safetensors を直接読込。Reservoir 12 層 + SWA-512 6 層 + CausalSDAMemory + TokenBinding、日英バイリンガル、推奨サンプリング（`no_repeat_ngram_size=3` 含む）既定適用 |
 | **GLM-5.3-Flash** | 320B（稼働 18B） | RAM + VRAM 101〜165 GB | 大容量 RAM PC 向け思考モデル |
 
 ## Qwen4-35B-A3B

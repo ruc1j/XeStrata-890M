@@ -82,6 +82,12 @@ MoeWindow::~MoeWindow() {
     if (lat_one_ != nullptr) strata::gpu::free(lat_one_);
 }
 
+bool MoeWindow::sync_slot_offsets(const uint64_t* host_off, int64_t count) {
+    if (slot_off_d_ == nullptr || host_off == nullptr || count <= 0 || tier_.n_slots <= 0) return true;
+    const int64_t n = std::min<int64_t>(count, tier_.n_slots);
+    return strata::gpu::copy(slot_off_d_, host_off, (size_t) n * sizeof(unsigned long long));
+}
+
 bool MoeWindow::resident_graph_on() {
     static const bool on = [] {
         const char* v = strata::env_get("VERIFY_RESIDENT_GRAPH");
@@ -793,7 +799,8 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
                                   grid_groups);
         } else {
             moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
-                                  hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, hit_out, cs, n);   // (<= n a group)
+                                  hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, hit_out, cs, n, (int) N,
+                                  (int) max_ff_);   // (<= n a group)
         }
     };
     // the PCIe share: its flag, and in the kernel mode the copy into staging
@@ -1004,6 +1011,10 @@ void MoeWindow::reset() {
     wait_marked_ = false;
     released_.store(false, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void MoeWindow::signal_served(uint32_t value) {
+    if (h_flag_ != nullptr) raise_flag(h_flag_, value);
 }
 
 bool MoeWindow::ensure_batch_scratch(int batch_t, std::string& err, bool* reallocated) {

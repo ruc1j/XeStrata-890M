@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+# SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 """serve/runconfig.py - #564: the web page's Settings view of the run config (xestrata-<model>.json).
@@ -29,12 +30,17 @@ from serve import option_values, sampling, settings
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
 # of the "sampling" block, ("arg", flag) for an engine option kept in "args".
 EDITABLE = [
+    ("sampling_mode", ("enum", list(option_values.SAMPLING_MODES)),
+     "Default sampling policy for requests that send none: auto (phase-linked Thinking/Answer/Tool temperatures + "
+     "fixed-reference EDT in Answer), card (the model card's fixed set), or greedy (temperature 0)"),
     ("sampling.temperature", ("sampling", "num>=0"),
      "Default temperature for requests that send none (0 = greedy; without it the model card's: 1.0 thinking, "
      "0.7 not)"),
     ("sampling.top_p", ("sampling", "0<x<=1"), "Default top_p for requests that send none"),
     ("sampling.top_k", ("sampling", "1..64"), "Default top_k for requests that send none (1-64)"),
     ("sampling.min_p", ("sampling", "0<=x<=1"), "Default min_p for requests that send none"),
+    ("sampling.thinking_temperature", ("sampling", "num>=0"),
+     "Default Thinking-phase temperature for requests that send none (empty: 0.9 x base in auto mode)"),
     ("reasoning_budget_tokens", "int>=0", "Cap the thinking of every request at this many tokens (0 or empty: no cap)"),
     ("fit_max_tokens", "bool",
      "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),
@@ -42,15 +48,26 @@ EDITABLE = [
      "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)"),
     ("effort_position", ("enum", ["start", "end"]),
      "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
-    ("script_guard", ("enum", [option_values.GUARD_OFF, *option_values.GUARD_LANGS]),
-     "Keep other languages' characters out of the answers of requests that name none: ja, en "
-     "(English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
+    ("script_guard", ("enum", [option_values.GUARD_OFF, option_values.GUARD_AUTO, *option_values.GUARD_LANGS]),
+     "Keep other languages' characters out of the answers of requests that name none: auto (soft suppression for "
+     "detected CJK prose, no hard bans), ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the "
+     "model writes"),
+    ("script_guard_soft", ("enum", list(option_values.GUARD_SOFT_MODES)),
+     "CJK (ja/ko/zh-cn/zh-tw) script guard soft logit-bias strength outside code blocks: "
+     "strong-dic (ja default: Japanese dictionary kanji filter + boost + English/simplified penalty), "
+     "strong-strict-dic (ja: dictionary filter, no 2+ kanji boost), strong-strict (ja: no 2+ kanji boost), "
+     "strong (ko/zh default: target-language boost + light penalty), mild (boost only), or off (script bans only)"),
     ("context_compress", ("enum", [option_values.COMPRESS_OFF, *option_values.COMPRESS_MODES]),
      "Compress large tool outputs in API requests (BETA) for requests that name none: "
-     "lossless (ANSI/duplicates/JSON), tool (lossless plus smart trimming of large logs/diffs/HTML); "
-     "off: as the client sends them"),
+     "auto (compress tool outputs past 75% of the context), lossless (ANSI/duplicates/JSON), "
+     "tool (lossless plus smart trimming of large logs/diffs/HTML); off: as the client sends them"),
     ("aliases", "names", "Other model names the server lists and answers to (comma-separated)"),
     ("idle_unload_s", "num>=0", "Unload the model after this many seconds without requests (0 or empty: never)"),
+    ("keepwarm", "num>=0",
+     "Send a 1-token keepwarm probe after this many idle seconds to keep VRAM resident (0 or empty: off; 25 typical)"),
+    ("prevent_sleep", "bool", "Keep Windows awake while a request runs (Windows only; ignored elsewhere)"),
+    ("normalize_tools", "bool",
+     "Recursively sort tool-definition dictionary keys before prompt rendering for stable prefix-cache hits"),
     ("lazy_load", "bool", "Start without loading the model; the first request loads it (text only)"),
     ("engine_silence_s", "num>=0",
      "End a request when the engine says nothing for this long (default 300 s, 0 = wait)"),
@@ -79,8 +96,8 @@ EDITABLE = [
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 # the keys settings.json may hold for every model
-GLOBAL = ("search_engine", "search_url", "deepseek_api_key", "tinyfish_api_key", "script_guard", "context_compress",
-          "debug_chat_log", "debug_chat_log_mib")
+GLOBAL = ("sampling_mode", "search_engine", "search_url", "deepseek_api_key", "tinyfish_api_key", "script_guard",
+          "script_guard_soft", "context_compress", "debug_chat_log", "debug_chat_log_mib")
 GLOBAL_ONLY = ("deepseek_api_key", "tinyfish_api_key")   # ... and the ones only it holds (secrets: one place)
 
 

@@ -922,7 +922,7 @@ setup はそこでファイルを見つけ、設定を書き直します。
    384K と 512K も選べますが、学習した長さ（262,144）を超えるので、RoPE の拡張を足す実験的なものです。
 1. **KV キャッシュの精度**（8K を超えるとき）: [上](#kv-キャッシュの置き場所と精度)を参照。
 1. **画像**: 使うかどうか（[画像](#画像)）。
-1. **翻訳のモデル**: 既定は auto（[下](#翻訳任意)）。
+1. **翻訳のモデル**: 既定は auto（[TRANSLATE.ja.md](TRANSLATE.ja.md)）。
 1. **拒否の方向の除去（`--refusal-removal`）**: 適用可能な非検閲未済モデルでは既定 ON です（[下](#拒否の方向の除去--refusal-removal)）。
 
 そのあと、SYCL のコンパイラを選んでエンジンをビルドし（[BUILD.ja.md](BUILD.ja.md#sycl-のコンパイラ)）、
@@ -1266,7 +1266,7 @@ server は `http://127.0.0.1:8095` で待ち受けます（setup の `--port`、
 | 同じものを Prometheus の形で（vLLM の名前、`Accept: text/plain` か `?format=prometheus`） | `GET /metrics` |
 | 合計といま動いているものを Prometheus の形で（llama-server の名前） | `GET /metrics/prometheus` |
 | MCP サーバーとその状態とツール（[下](#mcp-サーバーのツールを使う)） | `GET /mcp` |
-| 翻訳: DeepL の API（[下](#翻訳任意)） | `POST /v2/translate`、`GET /v2/languages` |
+| 翻訳: DeepL の API（[TRANSLATE.ja.md](TRANSLATE.ja.md)） | `POST /v2/translate`、`GET /v2/languages` |
 | 翻訳: LibreTranslate の API | `POST /translate`、`POST /detect`、`GET /languages`、`GET /frontend/settings` |
 
 `/models` と `/v1/models` は、モデルを文脈の上限と入力の種類とともに示します。
@@ -2231,208 +2231,16 @@ yes（`--vision yes`）は、24 GB 以上のカードでは GPU のエンコー�
 setup は mmproj をダウンロードし、画像の読み手（`xestrata-vision`。XeStrata 自身の視覚エンコーダーで、エンジンと一緒にビルド。GPU でも、小さいカードと GPU で起動しないときは CPU でも動かす）を起動スクリプトに足します。
 ほかは何も変わりません。
 
-| エンコーダーの場所 | 速さ | 画像 1 枚のトークン |
-| --- | --- | --- |
-| **GPU**（勧める） | CPU のエンコーダーより 30〜45 倍速い | 1,024（小さな画像や横長の画像も 1,024 まで拡大） |
-| CPU | 遅い | 約 300 に縮める |
-
-画像を有効にすると、setup はエンジンに `--vram-reserve-mib 700` を渡します。
-文章だけのときの既定と同じ値ですが、小さい GPU で予約を自動で下げることはしなくなります（[XE.ja.md](XE.ja.md#小さい-gpu-での-vram-の予約)）。
-GPU のエンコーダーが VRAM を使うぶん、エキスパートのキャッシュが小さくなり、文章の速さが下がることがあります。
-
-**画像があるときだけのエンコーダー**（upstream ca41a6b9）: エキスパートのキャッシュがかたまりで持つ（`vram_elastic`）とき、GPU のエンコーダーは既定でサーバーと一緒には起動せず、エキスパートのキャッシュが VRAM をすべて使います。`"vision"` に `"elastic": false` を書くと、これまでどおりモデルと一緒に起動します。
-画像のある最初の要求で、キャッシュは予約の上に `"elastic_mib"`（既定 2048）を空けてからエンコーダーを起動します（数秒）。
-キャッシュが空けられないとき（常駐の低 RAM のモード、`--vram-elastic` のないエンジン、層の分担）もそのまま起動し、ログに理由が出ます。
-層の分担では、エンコーダーの VRAM を `--vram-reserve-mib` で空けておくよう server が起動時に伝えます。
-起動できなかったエンコーダー（VRAM の不足）は、その要求を `503` で終え、次の画像でまた試します。
-`"elastic_idle_s"`（既定 120）秒のあいだ画像がなければ、要求の合間にエンコーダーを止め、キャッシュが VRAM を取り戻します。
-`"elastic_idle_s": 0` を指定すると待機タイマーを動かさず、画像エンコード完了直後に同期してエンコーダーを止め、同じ要求の prefill と decode の前にキャッシュへ VRAM を戻します（符号化済みの埋め込みはディスクキャッシュに残るため、同じ画像を再送する後続ターンではエンコーダーを再起動しません）。
-`"elastic_idle_s"` を省略または `"auto"` にしている場合、VRAM に余裕がない構成（カードのエキスパートキャッシュに対してエンコーダーの確保枠が大きい構成、または密モデルでエンコーダー常駐時の空き VRAM 余白が少ない構成）では起動時の自動調整（`serve/autotune.py`）が自動で `0` を選びます。
-エンコーダーが動いている間の `POST /v1/vram` は、エンコーダーの分の上に予約を積みます。モデルを外すとエンコーダーも止まります。
-`"vram_elastic": false` なら、サーバーはそう言って、これまでどおりモデルと一緒にエンコーダーを起動します。
-エンジンがかたまりを返せないと報告したとき（上の `vram_elastic` が 0）は、最初の画像でエンコーダーを先に起動してモデルを読み直し、それからはモデルと一緒に起動します。
-
-GPU のエンコーダー（XeStrata の視覚エンコーダー）のビルド、精度、GPU で動かないときに CPU へ切り替わる順は [XE.ja.md](XE.ja.md#画像) にあります。
-チャットのアプリが毎回送り直す同じ画像は、同じ読み手と予算なら一度だけエンコードします。
-
-**画像の精細さ（`--vision-detail`）**: setup の `--vision-detail`（導入画面の「画像の精細さ」）で、モデルの既定段を `low`、`high`、`xhigh` から選べます。
-
-| 段 | GPU 読み（max / min） | CPU 読み（max / min） | PDF 描画の長辺（GPU / CPU） |
-| --- | --- | --- | --- |
-| `low` | 1,024 / 1,024 | 300 / 0 | 1,216 px / 640 px |
-| `high` | 4,096 / 1,024 | 1,024 / 1,024 | 2,432 px / 1,216 px |
-| `xhigh` | 8,192 / 1,024 | 1,024 / 1,024（`high` で頭打ち） | 3,424 px / 1,216 px |
-
-- `--vision-detail` を省いたときの既定は、文脈が 128K 以上なら GPU・CPU どちらの読み手でも `high`、128K 未満なら `low` です。
-- すでに設定のあるモデルを入れ直すときは保存済みの `detail`（または手編集の `max_tokens` / `min_tokens`）を残し、どちらもなければ上の文脈に応じた既定を適用します。
-- GPU の読み手が選ぶ段の VRAM がカードに対して大きいときは警告だけを出して設定を残します。実行時は elastic の枠と `READER_NEEDS_MIB` を `max_tokens` から導き、エキスパートキャッシュを RAM へ逃がして VRAM を空け、それでも足りないときだけ CPU の読み手へ切り替えます。
-- API（`detail`）と Web UI のセレクタ（既定段が `low` のときは非表示、CPU 読みでは `xhigh` を出さない）では、モデルの既定段以下へ画像ごとに下げられます。Web UI で添付した画像はそのときの段を記憶して毎ターン送るため、あとからセレクタを変えても過去の画像は再エンコードしません。精細さの記録がない古い履歴の画像は現在の既定段で読まれるため、モデルの既定段を変えてサーバーを再起動すると読み直しになります。
-- 1 つの要求で新しく符号化する画像の合計は `min(32,768, 文脈の 75%)` トークンまでに制限し（キャッシュ済みの画像は数えません）、超えるときは 400 で断ります。
-
-**画像のトークンを数で決める**: setup の `--vision-tokens N`（`./setup.sh --setup --vision cpu --vision-tokens 768`）で、画像 1 枚がなる最大のトークン数を直接決められます（`--vision-detail` と同時には渡せず、渡すと `detail` を消します）。
-`xestrata-<model>.json` の `"vision"` の `"max_tokens"` と `"min_tokens"` で、手で書き換えることもできます。
-トークンが多いほど細かいところ（小さな文字、グラフ、画面の写し）が残り、エンコードと prefill に時間がかかります（特に CPU）。
-setup をやり直しても、同じエンコーダーの場所（GPU か CPU）なら手編集の値を残します。
-
-**画像のトークンの最小**（upstream #767）: エンコーダーは小さな画像を少なくとも `"min_tokens"` のトークンまで拡大します（mtmd の `image_min_tokens`）。
-既定は GPU のエンコーダーで 1,024、CPU のエンコーダーは `low` で最小なし、`high` で 1,024 です。
-少ないトークンでは、レシートのような小さな文字を読み違えます（800x400 のレシートが 325 トークンでは番号と合計を誤り、1,024 では正しく読めました。llama.cpp の mtmd も Qwen-VL 系に 1,024 以上を勧めます）。
-GPU では `low` の 1,024 でも B70 で 1 枚 1.5 秒以内です。
-CPU で `high`（1,024 / 1,024）にすると細かい文字を正確に読めますが、エンコードは 1 枚 8.9〜9.9 秒かかります（Ryzen 7 5700X、8 スレッド。`low` の約 300 トークンでは 2.4〜2.7 秒）。
-
-**Q8_0 のエンコーダー**（upstream #625）: `"vision"` の `"mmproj"` は、このモデルの別の mmproj のファイル、たとえば Q8_0 のものを指せます（`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0` で作れます）。
-ファイルは小さくなります（BF16 の 865 MiB に対して 590 MiB）が、エンコーダーは読み込むときに重みを GPU では FP16 に、CPU では BF16 にするので、メモリと速さは BF16 のファイルと変わりません。
-setup は BF16 のファイルをダウンロードし、やり直しても、まだあるユーザーのファイルは残します。
-
-**CPU のエンコーダーの自前の読み手**（upstream 75ee0ea87 ほか 14 コミット）: CPU 版の `strata-vision` は、mmproj の塔に対応していれば、llama.cpp の mtmd ではなく XeStrata の自前の CPU の読み手（`tools/vision/own`）で画像を読みます。起動の行は `READY <幅> own` です。
-命令は CPU の報告に合わせて AVX-512、AVX2、AVX、SSE4.1 から選びます。
-Qwen3.8-Flash-Next の mmproj では、mtmd の埋め込みとのコサインが平均 0.9996 でした（Ryzen AI 9 HX 370、写真 1 枚）。upstream の測定では、時間は mtmd の CPU の 0.80〜0.95 倍です。
-deepstack のある塔（Mage-Flow の mmproj など）には対応しないので、mtmd で読みます。自前の読み手が読み込みに失敗したときも、同じプロセスで mtmd に戻ります（`READY <幅> mtmd fallback`）。
-Vulkan の GPU 版と `--gpu` では、いつも mtmd です。
-`strata-vision` の `--tower mtmd|own|auto`（既定 auto）か、環境変数 `STRATA_VISION_TOWER` で選べます。
-
-### 画像を送る
-
-**端末の会話**: `/image <画像のパス>` と打って Enter を押し、続けて質問を打ちます。
-
-```text
-you> /image /home/me/Pictures/receipt.jpg
-(picture attached: receipt.jpg - now type your question)
-you> What is the total on this receipt?
-```
-
-**OpenAI の API**（`image_url` の部分。`data:` の URL、`http(s)://` の URL、ローカルのファイルのパス）。
-
-```python
-import base64
-from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8095/v1", api_key="none")
-img = base64.b64encode(open("photo.jpg", "rb").read()).decode()
-r = client.chat.completions.create(model="xestrata", messages=[{"role": "user", "content": [
-    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img}"}},
-    {"type": "text", "text": "What is in this picture?"}]}])
-print(r.choices[0].message.content)
-```
-
-**Anthropic の API**: いつもどおり、`base64`（または `url`）のソースを持つ `image` のブロックです。
-
-JPEG、PNG、BMP、GIF、WebP、TIFF、AVIF が使えます（後ろのいくつかは先に PNG に変えます。omp のようなエージェントは WebP を送ります）。
-`http(s)://` の URL は、サーバーの PC 自身やその LAN のアドレス（ループバック、リンクローカル、私的なアドレス）を指すもの、またはそこへリダイレクトするものは取りに行きません。LAN から画像を出すときは、サーバーを `XESTRATA_IMAGE_URL_PRIVATE=1` で起動します。
-画像をアップロードできるチャットのアプリも、同じように使えます。
-
-**中のしくみ**: エンコーダーは画像を、モデルの単語の埋め込みと同じ幅の行に変えます。
-XeStrata はそれを、プロンプトの `<|image_pad|>` のトークンの位置に置き、それぞれに 2 次元の位置（画像の中の行と列）を与えます。
-モデルは交互に並べた M-RoPE を使います。
-
-## 画像の生成（任意）
-
-使い方、オプション、API の項目の一覧は [IMAGE](IMAGE.ja.md) にあります。ここでは中のしくみも含めて説明します。
-
-`./setup.sh --images qwen-image-turbo` で、文章のモデルとは別に Qwen-Image-2.1-Turbo で画像を作れるようにします（upstream 0.1.44）。
-画像は XeStrata 自身の画像のエンジン `xestrata-image` が作ります。setup が文章のエンジンと一緒にビルドし、同じ SYCL のカーネルでどのメーカーの GPU でも動きます。
-画像の注意は、Intel の GPU では oneDNN、AMD の GPU では aotriton（どちらもパッケージに入ります）、NVIDIA の GPU では cuDNN が入っていれば cuDNN（contrib-llvm。`xestrata --setup` が入れ方を示します）で取り、ほかは XeStrata の核で取ります。画像のモデルの積は、GPU の計算ライブラリが int8 の積を持つとき（contrib-llvm の Intel・NVIDIA、AMD）は重みと活性を int8 にして掛けます。
-setup は画像のモデル、VAE、文の読み手（Qwen3-VL-8B）と、編集のための画像の読み手（Qwen3-VL の mmproj）をダウンロードして、設定に `"images"` を足します。
-`--image-lora-training` を加えると、選んだ画像モデルの LoRA 学習に必要な非蒸留の土台も取得します。取得済みのファイルは再取得しません。指定しなければ学習用の追加ダウンロードはありません。対話とランチャーにも同じ選択があります（[LORA_TRAIN](LORA_TRAIN.ja.md#ブラウザからの作成と-api)）。
-画像のモデルは既定で Q8_0 です。VRAM に入らない層はエンジンが RAM から流し込むので、GPU のメモリでは大きさを選びません。
-流す層は、RAM に空きがあれば（その層を除いて 8 GiB と GPU のメモリの量が残るとき）、最初に流したときにページ固定した RAM に写して持ち、2 回目からはそこから GPU に写します。GPU で並べ替えてから使う層（Qwen-Image の int8、Mage-Flow の FP16）は並べ替えた後の形で持つので、2 回目からは並べ替えもしません。Qwen-Image を 5 GiB の予算で作ると、2 枚目からのサンプリングが B70 で 4.6 → 3.5 秒、RX 9060 XT で 8.1 → 7.4 秒、文の読み手が B70 で 0.66 → 0.27 秒になりました（最初の 1 枚は RAM を取る分だけ遅くなります）。GPU がファイルのページから直接速く写せるとき（RX 9060 XT）は、並べ替えのない層はページ固定せずにそこから写します。画像のエンジンがキャッシュを手放すときは、この RAM も手放します。`XESTRATA_RESIDENT_PIN=0` で常にページ固定せず、`1` で常にページ固定します。
-文の読み手も既定で Q8_0 です。選ぶのは RAM です。4 つのファイル（編集のための画像の読み手を含む）とエンジンの分（両方が Q8_0 で約 20.2 GB）が文章のモデルの残す RAM に入らなければ、setup はまず文の読み手を Q6_K、Q5_K、Q4_K の順に下げ、それでも入らないときに画像のモデルを入る中で最も大きいもの（Q6_K、Q4_K_M）に下げます。画像のモデルを下げたときは、文の読み手をその横に入る中で最も大きいものにします。
-`--image-ssd-offload on` なら下げずにどちらも選んだ大きさのまま入れ、入らない分は SSD から読みます（遅くなります）。
-`--images qwen-image-turbo-uncensored` なら、文の読み手を AtomicChat の Qwen3-VL-8B（拒否の方向を取り除いたもの）に替えます。大きさの選び方は同じです。画像のモデル、VAE、画像の読み手はそのままです。作者の計測では、描けるものは変わらず、絵が全体に少し変わるだけです。
-下げたときは、setup の画面、サーバーの起動時の表示、Web のページ（Images のタブ）がそのことを知らせます。
-同じ種なら、stable-diffusion.cpp がモデルのカードのコマンドで作る画像と同じ画像になります（LPIPS 0.03 以内）。
-`--images qwen-image-base` なら、Turbo の元のモデルの Qwen-Image-2.1 で作ります（`qwen-image-base-uncensored` なら文の読み手が上の AtomicChat のものになります）。別のファイルになるのは画像のモデルだけで、VAE、文の読み手、画像の読み手は Turbo と同じものを使います。
-既定は 40 ステップ（Qwen の diffusers の pipeline の既定で、ガイダンスはなし）で、1 枚に Turbo の約 5 倍の時間がかかります。リクエストの `steps`（2〜100）で変えられます。各ステップの sigma は diffusers の scheduler と同じ式で、画像の大きさに合わせてずらします。
-Qwen-Image-2.1-Turbo と Qwen-Image-2.1 の重みは Qwen Research License で、自由なソフトウェアのライセンスではありません。商用に使う前にそのライセンスを読んでください。
-
-`--images mage-flow-turbo` なら、Microsoft の Mage-Flow-Turbo（4B、4 ステップ）で作ります。`mage-flow`（強化学習で調整した版、20 ステップ）と `mage-flow-base`（元のモデル、30 ステップ）は CFG を掛けます（既定の強さ 5）。`--images magetrail` は、Mage-Flow を Danbooru と e621 の画像で微調整した RicemanT の MageTrail（30 ステップ、CFG 5、編集なし）で作ります。
-setup は生成用と編集用の画像のモデル（Comfy-Org の bf16 の safetensors）、VAE、文の読み手（Qwen3-VL-4B）、編集のための画像の読み手（Qwen3-VL-4B の mmproj）をダウンロードします。文の読み手の大きさの選び方は Qwen-Image-2.1 と同じで、画像のモデルの大きさは 1 つです。
-エンジンは画像のモデルのブロックが文の読み手の層と一緒に VRAM に全部入るときは、16 ビット（FP16）のまま掛けるのと 8 ビットで掛けるのとをその GPU で測り、速い方にします（int8 の積を持たない GPU は 16 ビット）。入らないときは読み込むときに 8 ビットにして、VRAM に入らないブロックを RAM から流します（`--image-dit-q8 on` で常に 8 ビット、`off` で常に 16 ビット）。8 ビットは、GPU の計算ライブラリが int8 の積を持つとき（contrib-llvm の Intel・NVIDIA、AMD）は重みを 256 個ずつアダマール行列で回して行ごとの尺度の int8 にし、活性も同じく回してトークンごとに int8 にして掛けます（int8_convrot の形。時刻の変調の層だけは Q8_0）。ほかは Q8_0 で、掛けるたびに 16 ビットに戻します。
-`-uncensored` なら、文の読み手を huihui-ai の Qwen3-VL-4B（拒否の方向を取り除いたもの、noctrex の GGUF）に替えます。
-API では `steps`（既定はそれぞれのステップ数）、CFG の強さ `true_cfg_scale` か `guidance_scale`（1 なら CFG なし）、`negative_prompt`（既定は空白 1 文字）を受けます。透明な背景はありません（マスクと strength は下の `/v1/images/edits` のとおり）。
-編集（`POST /v1/images/edits`、Web のページの Images のタブ、会話の `edit_image`）は、エンジンが編集用の画像のモデルに差し替えて作ります。参照画像は 3 枚まで（編集のモデルの学習と同じ）、ステップ数の既定は Turbo が 4、ほかの 2 つは 30 です。使っていない方の画像のモデルは 8 ビットのまま RAM に残し（`--image-dit-keep off` なら残さず、差し替えのたびにファイルから読み直します）、差し替えは数秒です。
-Mage-Flow の重みは MIT ですが、Microsoft の README は研究のためのモデルで、製品やサービスに使うことは想定していないとしています。XeStrata は Mage-Flow の内容のフィルターも透かしも入れていません。
-
-`--images magetrail` の MageTrail は、Mage-Flow の DiT を 12 ブロックに作り替えて微調整したもので、各ブロックの modulation を全ブロック共有の低ランクの射影（3072 から 256 へ、1 ステップに 1 回）とブロックごとの小さな射影に分けています（bluvoll の mageflow-lowrank-modulation-v1）。エンジンはこの形をそのまま読み、modulation の重みは形式の指定どおり FP32 のまま使います。
-VAE は作者が使っている Black Forest Labs の Flux2 VAE です。Mage-Flow の潜在はもともと Flux2 VAE の潜在空間（Mage-VAE もそれに合わせて作られています）なので、DiT の出力をそのまま渡せます。setup は、Black Forest Labs が Apache 2.0 で FLUX.2-klein-4B に置いている bf16 の版を取ります（MageTrail のリポジトリにある同じ VAE は FLUX.2-dev の非商用のライセンスのファイルです）。
-Flux2 VAE は 1024x1024 で約 4.3 GB の作業領域を使います。VRAM に入らないときは、入る限り深い段（中央の注意を含む）までを画像全体で計算し、残りの大きな段を 4 トークン（64 ピクセル）ずつ重ねたタイルに分けて、重なりを線形に混ぜます。タイルの段の GroupNorm はタイルごとの統計になるので、色味がわずかに変わることがあります。
-
-`--images hunyuan-image-3-distil` なら、Tencent の HunyuanImage 3.0 Instruct-Distil（MoE、80B、8 ステップ、ガイダンス 2.5）で作ります。文の読み手が無く、DiT がプロンプトの ids を自分で読むので、サーバーがモデル自身の `tokenizer.json`（バイト単位の BPE）で ids を組みます: `<|startoftext|>`、システム文（`system_prompt.py` から setup が取り出した `en_unified.txt` の 5,674 文字）、`User:` とプロンプト、`Assistant:`（どちらもコロンのあとに空白 1 つ）、`<answer>`・`<boi>`・`<img_size_1024>`・`<img_ratio_i>`・`<timestep>`・`<guidance>`・`<timestep_r>`、画像のブロックの `<img>`（16x16 画素に 1 個）、`<eoi>`。エンジンはその ids をそのまま読むので、`xestrata-image` を直に使うときも `--ids` に同じ形の列を渡します。
-大きさは、モデル自身の 37 のバケット（1024 を基準に 64 画素ずつ歩き、各辺を 16 画素に丸めた表）のうち、頼んだ縦横比にいちばん近いもので作ります。表に 1024 未満の正方形が無いので、512×512 は 1024×1024 になります。
-大きさを `auto` にするか付けないと、モデル自身が選びます。生成する画像のブロックの `<boi> <img_size_1024>` までの系列を文として 32 層に通し、最後の行を最後の正規化と出力の行に掛けて、縦横比の 37 のトークンのうち logit がいちばん大きいものを取ります（Tencent の実装の `img_ratio` と同じ、貪欲）。使う重みは bf16 のシャードにしかないので、setup が範囲を指定して取り出します（311 KB）。CPU の FP32 で Tencent のモジュールを回したものと、3 つの系列で選ぶ番号が同じでした。
-ガイダンスは時刻の埋め込みに渡す 1 個のトークンで、CFG のように 2 回計算しません（蒸留で CFG を畳んだモデルです）。ステップの sigma はエンジンがステップ数から作ります（shift 3.0）。Tencent の既定の動かし方（`bot_task: think_recaption`、描く前にモデルが最大 2048 トークンの推論とプロンプトの書き直しを生成する）は使わず、プロンプトからすぐ描きます。
-重みは Tencent の量子化した 2 つ（w4a8 が 46.9 GB、int8_convrot が 81.8 GB。bf16 は Tencent が配っていません）を使います。w4a8 は単一ファイルで、1 ステップが int8 の約 2.5 分の 1 の時間で、int8 のほうが bf16 の重みに近い画像になります。
-編集（参照画像、3 枚まで）はモデル自身の読み方です。参照画像を、縦横比のいちばん近いバケットの大きさに切り出して（PIL の LANCZOS と同じ値になります）VAE のエンコーダで潜在にし（参照の実装と同じく、事後分布からシードで引きます）、SigLIP2（モデル自身の `vision_model`、bf16 の最後のシャードから読みます。1024 パッチまでの naflex）で特徴にして aligner で 4096 次元にし、プロンプトの前に参照画像のブロック（`<boi> <img_size> <img_ratio> <timestep>`、VAE の格子の `<img>`、`<joint_img_sep>`、1024 個の `<img>`、`<eoi>`）として置きます。ブロックの中は全結合の注意で、VAE と SigLIP2 の格子はそれぞれ 2D の RoPE を持ちます。これらの行は要求の間変わらないので、文の行と一緒に 1 度だけ計算します。マスクと strength は、ホストに置いた潜在 [32][th][tw] の上で、ほかのモデルと同じやり方をします（元の画像は参照画像と同じ切り出しで VAE のエンコーダに通し、事後分布の平均を使います）。
-エンジンは、dense の 4 行列と VAE と出入り口（約 6.7 GB）を FP16 で VRAM に置き、32 層のエキスパートの bank（w4a8 で 1 層 1.36 GB、全部で 43.6 GB）は量子化のまま、予算に入る先頭の層を常駐させ、残りを 2 つの入れ物で毎ステップ RAM から流し、エキスパートごとにデバイスで FP16 に戻して掛けます。ルーターの softmax と top-k もデバイスで計算し（FP32、参照と同じ順位）、VRAM に入らない大きさでは VAE のデコードを参照と同じくタイルに分けます。
-B70 の w4a8 で、サンプリングは 256×256（16×16 トークン）が 3.7 秒/step・1024×1024（64×64 トークン）が 6.1 秒/step です。出入り口（patch_embed と final_layer）の 1 ステップ分は 0.074 秒で、16×16 トークンで 30 秒/step だったものを GPU に移しました。
-Tencent 公式のモジュールを CPU の FP32 で回したものと、同じ初期の潜在からの 8 ステップの画像で比べて、B70 の w4a8 が PSNR 35.67 dB（平均 2.83/255）、RTX 4070 の contrib-llvm が 33.97 dB（3.29/255）です（XeStrata がこの比較を受け入れる水準は 30 dB です）。
-HunyuanImage 3.0 の重みは Tencent Hunyuan Community License Agreement で、欧州連合・英国・韓国には適用されません（[Tencent のライセンス](https://github.com/Tencent-Hunyuan/HunyuanImage-3.0/blob/main/LICENSE)）。
-
-ほかに **P-H3-Image**（PrunaAI/P-Image-OSS pruned 20.15B・50 層 DiT・8 ステップ Euler、専用の Qwen3.5-9B プロンプト拡張 Mode C 既定 ON、編集は参照画像 8 枚まで・最大 8 MP 2912×2912、タイル化 36 層 ViT VAE、内蔵スキル `p-h3-image`）、**Nemotron-Labs-Image-30B-A3B**（NVIDIA 30B-A3B 自己回帰型 Mamba-2/MoE + L24SQ デコーダ、英語プロンプト特化・生成専用・NVIDIA 非商用研究ライセンス、内蔵スキル `nemotron-labs-image`）、および画像→SVG ベクター化ツール **Unlimited-SVG**（MIT、`POST /v1/images/vectorize`、Tools タブ 5 番目の `Vectorize (SVG)`、内蔵スキル `vectorize-image`、都度 `0.00 MiB` 解放および常駐セッション対応）も使えます（[IMAGE](IMAGE.ja.md)）。文章のモデルを入れない **`image-only`** モードでも単独で動きます。
-
-サーバーは `POST /v1/images/generations`（OpenAI の images API の形。`seed` と `steps` も受けます）で画像を作り、Web のページには「Images」のタブが出ます。
-画像の API は vLLM-Omni 互換（OpenAI 互換）で、vLLM-Omni の拡張の項目も受けます。`num_inference_steps` は `steps` と同じです（Turbo は 8 ステップのままで、ステップ数の指定は無視します）。`true_cfg_scale` を 1 より大きくして `negative_prompt` を付けると、Qwen-Image-2.1 と Turbo に CFG を掛けます（diffusers の Qwen-Image-2.1 と同じ式です。条件ありとネガティブの 2 つ分を計算するので、時間は 1024×1024 で約 2 倍、512×512 では約 1.5 倍です）。どちらかが欠けていればガイダンスなしで、`guidance_scale` は Qwen-Image-2.1 と Turbo では使いません。
-`output_format` は `png`（既定）、`jpeg`、`webp`、`jxl` で、`output_compression`（0〜100、既定 100）が jpeg、webp、jxl の画質になります（jxl の 100 は可逆）。`jxl`（JPEG XL）は libjxl の cjxl（BSD-3-Clause）があるときだけ使え、`/health` の `image_defaults` の `formats` に出ます。deb と rpm は推奨のパッケージ（Ubuntu の libjxl-tools、Fedora の libjxl-utils）で入り、Podman のイメージと Windows の 7z には入っています。ソースから動かすときは、そのパッケージを入れます。可逆は cjxl の effort 3、ほかは既定の 7 で書きます。入力（参照画像、img2img、道具、チャットのツールが前に作った画像）の JPEG XL は、同じパッケージの djxl で PNG にしてから読みます。djxl が無いときは、その入力だけを理由を添えて断ります。
-`n` は `max_n`（既定 16）までで、サーバーが測った速さ（大きさごとの 1 ステップの秒数と、それ以外の秒数。測った最大の大きさより大きい画像は 1 ステップの時間を画素数の 1.5 乗で伸ばします）で見積もった時間が `budget_s`（既定 600 秒）を超える数は、見積もりを添えてエラー（400）で断ります。まだ 1 枚も作っていないときは 4 枚までです。何枚も作る途中で別の要求が GPU の順番を待っていると、1 枚ごとに順番を譲ります（`unload` のときは譲りません）。`quality` は Qwen-Image-2.1 でステップ数を決めます（`low` 20、`medium` と `standard` 30、`high`・`hd`・`xhigh`・`max`・`auto` は既定の 40。`steps` を付けたときはそちら）。Turbo では 8 ステップのままで、Mage-Flow では使いません。応答の `usage` は画像のエンジンのトークンで数えます（プロンプトのトークンと、参照画像と作った画像の 16×16 画素で 1 つのトークン）。
-`background` を `transparent` にすると、Qwen の推奨する形でプロンプトを包み、透明な背景の画像（アルファ付きの PNG、webp、jxl）を作ります（jpeg とは組み合わせられません）。`opaque` はアルファを白の上に重ねて消し、`auto`（既定）はモデルの作ったままにします。編集の参照画像のアルファも、そのまま画像のモデルに渡します。
-`stream: true` を付けると、OpenAI と同じく SSE で返します。`partial_images`（0〜3、既定 0）を付けると、サンプリングの途中で予測した仕上がり（x0 = x − σ v）を VAE で画像に戻し、`image_generation.partial_image`（編集は `image_edit.partial_image`）で 1 枚あたり最大その枚数だけ送ります（最後のステップの後には作らないので、ステップが少ないと減ります）。最後に画像ごとに `image_generation.completed`（`b64_json`・`usage`、ほかに `seed` と `xestrata-engine` の数字）を送ります。イベントの `size` は、モデルが選んだ大きさ（`size: auto`）も含めて、作った画像の大きさです。multipart の編集の数の項目（`n`、`seed`、`steps`、`num_inference_steps`、`output_compression`、`partial_images`、`guidance_scale`、`true_cfg_scale`）と `stream` は、JSON の要求と同じく数と真偽値として読みます。ノイズは最初に 1 回だけ引くので、途中の画像を作っても最後の画像は変わりません。途中の画像の分だけ VAE の時間が増えます。HunyuanImage 3.0 は途中の画像を作らず、最後の画像だけを送ります。`stream` のない要求は `partial_images` を無視します。Web のページは、「途中の画像を表示」（既定はオフ）で `partial_images: 2` を送ります。
-`POST /v1/images/edits`（OpenAI の形の multipart で `image` か `image[]`、または JSON の `images: [{"image_url": ...}]`）は、参照画像（10 枚まで。PNG・JPEG・GIF・BMP はそのまま、WebP などほかの形式は PNG に変えて読みます）を元に画像を作ります。`mask`（OpenAI と同じく、1 枚目の画像と同じ大きさのアルファ付き PNG）を付けると、その透明な部分だけを描き直し、残りは 1 枚目の画像の画素のまま残します（各ステップでマスクの外の潜在を元の画像のものに戻し、最後に元の画素と合成します）。参照画像は、出力の大きさにかかわらず 1 枚ずつ縦横比を保った約 1024×1024 画素で読みます（diffusers の Qwen-Image-2.1 と同じ。Mage-Flow では、画像の読み手が長い辺 384 ピクセル以下で、VAE が出力の大きさで読みます）。参照画像が多いほど時間とメモリがかかります（B70 の 1024×1024 で 3 枚は約 46 秒、10 枚は約 4 分）。参照画像のトークンの K と V のキャッシュ（1024×1024 の 1 枚で約 2 GB）は、VRAM に入らない分をピン留めした RAM に置いて毎ステップ運びます。それでも VRAM か RAM が足りない画像は、作り始める前にエラー（400）で断ります。参照画像を書き換えたり、その中の人や物を主題にしたりできます。`size` を `auto` にすると、参照画像の縦横比で約 1024×1024 画素にします。Web のページでも、Images のタブで画像を添付すると編集になります。
-マスクと `strength`（0 より大きく 1 以下）はどのモデルでも受けます（`src/image/img_start.hpp`）。strength は diffusers の img2img と同じく、n ステップの表の先頭 floor(n (1 − strength)) を飛ばし、残りの最初の sigma s で元の画像の潜在 z0 とシードのノイズを (1 − s) z0 + s noise に混ぜて始めます（strength 1 は今までの生成や編集と同じ）。飛ばす数はサーバーの Python とエンジンの C++ がどちらも double で数えるので一致します。元の画像は、編集のあるモデルでは 1 枚目の参照画像、編集のないモデル（MageTrail、編集のモデルを入れていない Mage-Flow）では要求の 1 枚の画像（img2img、strength の既定は 0.87（1 − 1/ステップ数 を超えない）、マスクだけなら 1）で、VAE のエンコーダで事後分布の平均の潜在にします（MageTrail は Flux2 VAE のエンコーダ）。
-会話からも画像を作れます。`/v1/chat/completions` に `"xestrata_images": true` を付けると（Web のページは付けます）、モデルに `generate_image` と `edit_image` の道具を渡し、モデルが呼ぶとサーバーが画像を作ってその場に出します。`edit_image` は、会話の最後の画像（添付したものか、会話で作ったもの）を直します。編集のできるモデルでは、ユーザーの最後のメッセージに添付した画像を、直す画像（画像 1）の後ろに参照画像（画像 2、3…）として一緒に渡し、「画像 2 の顔に差し替える」のような編集ができます。画像のモデルがいくつもあるときは、道具に `model`（入っているモデルの名前と、それぞれの向いていることの説明）が付き、モデルがユーザーの言葉に合うものを選びます（なしは既定のモデル。`edit_image` は編集のできるモデルが先で、編集のないモデルでは img2img になり、`strength` も受けます）。`"xestrata_images": {"model": "<名前>"}` なら、道具はそのモデルだけを使います。`"force": true` を加えると（Web のページでは送信ボタンの左の「画像」の切り替えがオンの間）、返事の最初で必ず画像の道具のどれかを呼ばせます（思考があれば思考の後で。道具の名前は、エンジンが文法を受けるときは画像の道具に限ります。要求の `tools` はそのまま使えます。`tool_choice` とは一緒に使えません）。Web のページは、入力欄の下の「Images」でこれを選びます。`"edit": {"image": <data: の URL か /v1/images/files/ のリンク>, "mask": {"image_url": <data: の URL>}}` を加えると、`edit_image` はその画像の、マスクの透明なところだけを直します（マスクは画像の大きさに合わせます）。`"layout": {"size": "<幅>x<高さ>", "items": [{"label", "caption", "text", "box": [x0, y0, x1, y1]}]}`（`box` は辺に対する割合）を加えると、枠は MOSS-Image の枠のプロンプト（その JSON の形）になります。枠だけなら道具は `generate_image` だけで、その枠のとおりに、その大きさで新しく作ります（枠を描いた画像は下敷きで、生成には入りません）。マスクもあれば、`edit_image` がマスクの所をその枠で描き直します。画像のモデルは、自動でも MOSS-Image 以外を選んでいても MOSS-Image のものにし、MOSS-Image のモデルがなければ 400 を返します。Web のページでは、添付した画像や会話で作った画像を押して開くプレビューの「マスク」と「枠」で描き、「次の送信で使う」で次のメッセージに付けます。`/v1/responses` では OpenAI の組み込みの `image_generation` の道具を付けると同じことをし、作った画像を `image_generation_call` の項目（`result` に画像の base64、`size`・`quality`・`background`・`output_format`・`revised_prompt` も）で返します。道具の `size`・`quality`・`output_format`・`output_compression`・`background` は、その道具で作る画像に使います（`size` が `auto` ならモデルの指定した大きさ）。道具の `model` が入っている画像のモデルの名前なら、そのモデルだけを使います（OpenAI の `gpt-image-1` などは既定のモデルか、言葉で選ぶもの）。`input_image_mask`（`image_url` に data: か http(s) の URL。`file_id` は受けません）は、その道具の編集のマスクです（`/v1/images/edits` の `mask` と同じ形）。`stream` の要求で道具の `partial_images`（1〜3）があると、途中の画像を `response.image_generation_call.partial_image`（`partial_image_b64`・`partial_image_index`）で送ります。`moderation`・`input_fidelity` は受けて無視します。
-大きさは一辺 256〜2048 ピクセルです。辺が 16 の倍数でない大きさ（1920×1080 など）は、16 の倍数に切り上げた大きさ（1920×1088）で作って真ん中を切り出し、Web のページはそのことを知らせます。
-画像のエンジンは最初の画像で起動して、そのまま残ります。エンジンはサーバーとは別のプロセスで、文章のモデルを替えても残り、どのサーバーもつながらなくなって 30 分（設定の `daemon_idle_s`）たつと終わります。カーネルの準備は 1 度だけで、同じプロンプトの文の状態と VRAM に載せた層は次の画像まで残ります。
-設定の `"images"` の `"gpu_pci"`（setup の `--image-gpu`）が、サーバーの文章のエンジン（サーバーの GPU、層の分担、レプリカ、分けた serve のカード）のどれも使わない GPU を名指すと、画像はその GPU で作ります。その仕事はその GPU の順番だけを取り、サービスの順番待ちの列を取らないので、その間もチャットに答え、文章のモデルには何もしません（方針 `separate`）。MOSS-Image の文の読み手をチャットのエンジンで動かす間だけ、列を取ります。補助の GPU（`--expert-cache-device1..3` は装置の番号で名指す）か GPU を絞る環境変数（`ONEAPI_DEVICE_SELECTOR`・`ZE_AFFINITY_MASK`・`HIP_VISIBLE_DEVICES`）があるときは、文章のモデルの GPU を使います。文章のモデルが 2 枚使い、その 2 枚目を名指すときは、エンジンに `--split-roles helper` を渡して 2 枚目を補助のキャッシュにするか使わないかにさせ、補助なら画像の仕事の前に `HELPER off` で閉じ、後で `HELPER on` で開き直します（[IMAGE](IMAGE.ja.md)）。
-画像の仕事は GPU で 1 つずつ動きます。エンジンは仕事の前に、その画像に要る VRAM（最低限と、DiT を全部載せて VAE を 1 回で回せる量）を答え、文章のモデルの扱いは `--image-gpu-policy` で決めます: `keep`（そのまま）、`shrink`（`--vram-elastic` で VRAM を空ける）、`unload`（会話を保存して外し、次の起動で戻す）、`auto`（既定。全部が入れば `keep`、入らなければ空けられるときは `shrink`、最低限が入るなら層を流し込んで `keep`、それも入らなければ `unload`）。
-`unload` では、画像を作るモデルがあり画像が文章と同じ GPU で動く単独のエンジンに、サーバーが共有アリーナ（`--shared-expert-arena`。Linux は memfd、Windows はページファイルに裏打ちされた `section:<名前>`）を渡しておき、外す間もエキスパートをそこに残します。画像に要る RAM（`host_mib`、画像のモデルのファイル、2 GiB、`--ram-reserve-mib`）が、エンジンの外しで空く RAM を足しても足りないときは、サーバーがエンジンに `ARENA DROP <MiB> <ファイル>` を送り、エンジンは `--expert-profile` の順位の後ろからその量のエキスパートを放したとアリーナのヘッダーに書きます。エンジンが終わった後、サーバーはそのページを返し（Linux は穴開け、Windows は `MEM_RESET`）、次の起動はその分だけ読み直します。ほかの外しではアリーナを全部返します。`--mmap-experts`・RAM の段・`"keep_arena": false` では渡しません。
-仕事のあと、`keep` か `separate` で VRAM に余裕があるときだけ画像のエンジンは層を残し、それ以外は持っているものを手放します（待機中はプロセスだけの約 200 MiB）。
-`xestrata images --config <設定>`（Windows は `xestrata-cli images`、ソースからは `tools/image/install.py`）で、入っているモデルにあとから足せます。
-
-いくつもの画像のモデル（`--images qwen-image-turbo,magetrail`）を入れると、設定の `"images"` が既定のモデル、`"image_models"` がほかのモデルになり、要求の `model`（Web のページではモデルの選択）で選びます。名前がないか知らない名前は既定のモデルです。チャットの画像の道具は既定のモデルを使います。
-同じ GPU では、画像の仕事はどのサーバーのものでも 1 つずつ順番に動きます。一時フォルダーの GPU ごと（エンジンの環境が名指す GPU）のロックのファイルを、仕事が終わるまで持ち、別のサーバーの仕事はそれを待ちます。順番を取った仕事は、同じ GPU の画像のエンジンの記録（同じ一時フォルダー）を見て、自分のモデルのもの以外を止めてから（エンジンが VRAM を放し終えるのを待って）動きます。止められたサーバーは、次の仕事でエンジンを起動し直します。同じモデルのサーバーどうしは、同じエンジンを共有します。数えるのは画像のエンジンだけで、別のサーバーの文章のエンジンの VRAM は数えません。
-Web のページの Images のタブは、モデルごとの既定値（`/health` の `image_models`）を欄に出し、ネガティブのプロンプト、ステップ数、CFG の強さ、透明な背景、マスク（1 枚目の画像の上で塗る）、strength を送れます。画像を添付すると、編集のないモデルでは img2img になります。
-
-### 画像の LoRA（アダプター）
-
-画像のエンジンは、配布されている LoRA を読むだけでなく、画像を作るたびに DiT の積に当てます（`include/strata/image/image_lora.hpp`・`src/image/image_lora.cpp`）。当てられるのは Qwen-Image-2.1（Turbo と元のモデル）、MOSS-Image、Mage-Flow、MageTrail、Anima、P-H3-Image です。HunyuanImage 3.0 と Nemotron-Labs-Image-30B-A3B にはアダプターの道がなく、`LORA:` が来たら断ります。
-
-- **読み方**: safetensors のヘッダーの JSON、GGUF のメタデータとテンソルの情報だけを読みます。キーは接頭辞（`model.diffusion_model.`・`diffusion_model.`・`transformer.`・`lora_unet_`・`lycoris_`）と役割の接尾辞（`.lora_A`・`.lora_B`・`.lora_down`・`.lora_up`・`.lokr_w1`・`.lokr_w1_a`・`.hada_w1_a`・`.oft_blocks`・`.a1`・`.diff`・`.set_weight`・`.w_norm`・`.diff_b`・`.alpha`・`.dora_scale` など）を長いものから外して、このモデルの重みの名前にします。sd-scripts の `lora_unet_` と LyCORIS 形の `lycoris_` は、その名前を点をすべて下線に書いてくるため、下線を片っぱしから点に直す方法は使いません。一覧は模型自身の名前の表（`serve/loras.py` の `_KOHYA` と `kohya_name`、同じ TARGETS から作る）で写し、エンジンも自分の対象表で同じことをします（`image_lora.cpp` の `lora_key_names`）。だから自分の名前に下線を含む名前（`attn.to_q`・`img_mlp.net.0.proj`・`proj.ffn_up_gate`）が両方の書き方で読めます。
-- **形式**: `kind_of` が役割から lora・lokr・loha・glora・oft・diff のどれかを決めます。1 つの重みに 2 つの形式が並ぶファイルは読み込みで断ります（1 キーに 1 つのパッチしか持たない読み手では、片方が黙って落ちるため）。テキストエンコーダー向けのキー（`lora_te_`・`text_encoder.`・`te.`）を含むファイルは結び付けで断ります。
-- **強さ**: alpha は `<key>.alpha` のテンソル、無ければメタデータの `lora_alpha`、無ければ 1.0。重みの強さは `要求の強さ × alpha / rank` です。`use_rslora` は断ります（alpha / √rank で別の式）。PEFT の `rank_pattern` は読まず、alpha だけを使います。強さ 0 の寄与は結ばず、全部 0 の組は当てないのと同じ道です（画像はビット単位で同じ）。
-- **結び付け**: 組が変わると DiT の重みを結び直します（`QiDit::set_loras`・`MossDit::set_loras`・`MfDit::set_loras`）。各重み `W` は `LoraLayer` を持ち、積のあとに部品を足します（`product()`。呼び側は変わりません）。
-- **形式ごとの道**:
-   - LoRA・LoCon: A/B を FP16 で置き、`x16` から `B (A x)` を積んで足します。alpha は部品の強さに畳みます。
-   - LoKr: `u = x16 · w2^T` のあと、`KronRows` のカーネルで w1 の行に足します（融合した重みの行の範囲はこの対応で切れます）。
-   - DoRA: PEFT の DoRA の重みの分解 `c = dora_scale / (||W + (alpha/rank) BA|| の行 + eps)` を、土台の積の行 `1 + s (c − 1)` とデルタの行 `c` に分けます。合成した重みは作らず、ノルムは `|W|² + 2s' Σ B (W Aᵀ) + s'² B (A Aᵀ) Bᵀ`（s' = alpha/rank）の展開で、LoRA を結ぶときだけ計算します（`dit_dora_norms`。ファイルの元の重みからホストで。Qwen-Image-2.1 の Q8_0 以外のブロック形式は、積と同じ GPU の逆量子化で FP32 に戻してから）。alpha が 0 でも土台の行の係数は当てます。列方向は断ります。
-   - 全体差分: 差分を FP16 で置き、積にそのまま足します。`.set_weight` は土台の行を `1 − s` 倍して補間します（強さ 1 では、差分をそのまま置くのと同じ）。
-   - LoHa: 結び付けのときにホストでデルタを作り（行 64 のタイル、スレッド、FP32 の和）、FP16 で積に足します。ファイルは因子だけを持つので、デルタは `LoraFile` に残しません。
-   - バイアスの差分: 積の出力の、重みのバイアスを足す位置に足します（`add_bias`。行スケール `rs` と DoRA の `c` のあと）。alpha は掛けず、要求の強さだけです。バイアスを足さない重みでは断ります。
-   - OFT/BOFT: 積の出力を回します（`rotate`）。`Q = blocks − blocks^T`、`Q` のフロベニウスノルムをファイルの alpha に切り、`r = (I + Q)(I − Q)^−1`。OFT は転置して持ち（積は r^T W を取る）、BOFT は段ごとに行を交差させます。強さは 1 回だけ補間します。
-   - GLoRA: `b1 b2` を素の LoRA の対としてデルタの道に通し、`W (a1 a2 x)` を重みの積でもう一度計算します（`add_glora`、128 トークンの帯、`kLoraGloraRows`）。4 枚はファイルの向きのまま持ち、正方形の重みでは重みの行と列で 2 つの読みを選びます（`lora_glora_for_weight`）。強さと行スケールは入力の `v` に畳みます。
-- **量子化と持ち越し**: W8A8 の層でも重みの積は int8 のままで、アダプターの当たる積では `defer` を切ります（int32 の和に float を足せないため）。MOSS-Image のブロックは、アダプターが当たると入力を 16 ビットの行（`rows16`）で作ります（差分の入力に要るため。int8 の行だけを作る近道は使いません）。Q8_0 の重みは今までどおりです。ホストの重みの持ち越し（`take_host`/`reuse`）はそのまま使えます。
-- **予算**: A/B、DoRA の係数、LoHa のデルタ、OFT の回転、GLoRA の帯の表は VRAM の固定の分に数えます（`lora_bytes()`・`lora_gpu_bytes()`）。`use_loras` は `plan()` の前に結び、`need()` は結ぶ前なので `lora_gpu_bytes(loras, T_act)` で数えます。予算に入らない画像は、要る VRAM を添えて断ります。
-- **キャッシュ**: 組が変わると、Qwen-Image-2.1 はプリフィックスのキャッシュ（文の行と K・V）を捨てて組み直し、MOSS-Image は文脈（テキスト埋め込みを通した行）を捨てます。同じ組なら残ります。Mage-Flow は要求ごとに文脈を作るので、捨てるものがありません。
-- **エンジンとの受け渡し**: サーバーは IMG 行と NEED 行に `LORA:<強さ>:<道>` を繰り返して渡します（空白などを含む道は `%XX`。`xestrata-image` を直に使うときも同じ）。アダプターのファイルはプロセスで 1 度だけ読み（`Loras`）、`RELEASE ALL` でも持ちます（VRAM だけ手放し、次の要求でホストの写しから結び直します）。同じ組の要求では `set_loras` は何もしません。
-- **serve**: 一覧（`serve/loras.py`）は、DiT の目標表を Python に写した `TARGETS` と `_BIASED` で、そのモデルが当てられるファイルと形式だけを出し、当てないファイルは理由付きで外します（`skipped`）。`TARGETS` と C++ の `build_lora_targets` の一致は、実物の Qwen で名前を突き合わせて確かめています（264 対 264）。要求の `lora` の欄とプロンプトのタグはここで名前を引き、知らないタグは外して警告にします。エンジンが結び付けで断るファイル（rsLoRA、MageTrail の低ランクの変調、テキストエンコーダーの重みなど）は、画像を作る前の失敗になり、キーと理由が付きます。一覧の項目に `steps`（メタデータの `ss_steps`。保存までの step）もあります。ブラウザからの学習（`serve/lora_train.py`・チャットの `train_lora`）は [LORA_TRAIN](LORA_TRAIN.ja.md#ブラウザからの作成と-api) にあります。
-- **確かめ方**: 合成の小モデルで、LoRA を当てた 1 ステップと ΔW を焼き込んだ同じモデルの 1 ステップの cos が 0.9999 以上（Qwen-Image-2.1 0.9999999、MOSS-Image 0.9999709、Mage-Flow 0.9999955。8 ビットでは 0.9999076 以上。XMX のない小構成ではデルタの FP16 の丸めで下がるので、バイト列と予算で確かめます）。形式ごとの式は、強さ 1 のところで、ファイルのテンソルから torch で形式ごとの重みを組んで土台の重みに当てたものと rel 2.3e-6 以下で一致します（OFT と `set_weight` は強さを 1 回だけ補間するので、0 と 1 の間では、組んだ重みの変化を強さ倍するものとは違います）。実物の Mage-Flow の 2 つの DiT に形式ごとの乱数のアダプターを当てると、強さ 1 で画像が変わり、0.5 がその間、0 が当てないのと同じバイト列になります。ほかに、当てない画像のバイト列、エンジンの端から端、API、Web の試験があります。
-- **限界**: 文章エンコーダー向けの LoRA は当てません。Qwen-Image-2.1 の `modulation.1` に当たる OFT は断ります（DiT がその重みを `C` 行ずつの帯で書き、回転は部分の行をまとめて回すため）。
-
----
-
-## 翻訳（任意）
-
-`./setup.sh --translate auto` で、文章のモデルとは別の翻訳のモデル（Preferred Networks の PLaMo 3 Translate。RAM に合わせて 2B か 0.8B、`--translate 8b` で 8B）を入れます。
-サーバーは DeepL の API（`/v2/translate`）、LibreTranslate の API（`/translate`、`/detect`）、`model` に翻訳のモデルの名前を書いた OpenAI 互換の API で訳し、Web のページには「Translate」のタブが出ます。
-翻訳のエンジンは最初の翻訳で起動し、画像のエンジンと GPU ごとの VRAM の帳簿を分け合います（`--translate-gpu` で場所を選びます）。
-選び方、置き場所、API の項目は [TRANSLATE.ja.md](TRANSLATE.ja.md) にあります。
-
----
+- **精細さ（`--vision-detail`）**: `low` / `high` / `xhigh` から選びます（既定は文脈 128K 以上で `high`、それ以外は `low`）。Web UI や API のリクエストごとに既定以下へ下げることも可能です。
+- **Dynamic Vision Loan（`--vision dynamic`）**: 画像待機時の VRAM 消費を 0 に抑え、テキストエンジンのエキスパートキャッシュへ GPU VRAM を全量割り当てます。画像付きリクエスト時のみ RAM に複製がある末尾スロット（または分割 USM ピース）を一時借用して GPU で画像エンコードを実行し、完了直後に RAM から復元します。VRAM が不足する環境では CPU 画像エンコーダへ自動でフォールバックします。
+- **画像エンベッドとビジュアルプレフィックスの再利用**: エンコード済みの画像埋め込みをリクエスト間でキャッシュ（エンジン内ハンドルによる `SVM1` マニフェスト対応）し、会話チェックポイントを最終画像の直前・直後にも配置することで、画像差し替え時に置換前の画像プレフィックスを再計算せずに再利用します。
 
 ## 拒否の方向の除去（`--refusal-removal`）
 
-適用可能な非検閲未済モデルでは、残差から拒否の方向を取り除く制御ベクトル（`--refusal-removal on|off|<GGUF>`）が**既定で有効**になります。
-エンジンは指定された層範囲のブロック出力から 1 つの単位方向を取り除きます（`h -= (h . v) v`、`--cvec-mode block-project`）。
-拒否を取り除くことは安全のための絞り込みを弱めることでもあるため、生成された内容の確認と責任は利用者にあります。
+非検閲未済の対応モデル（Qwen3.8-Flash-Next・Edge0・Qwen3.8-27B・Inkling-2-Mini・Qwen4-35B-A3B）では、`xestrata --setup` が既定で拒否の方向の除去を有効にし、対応する制御ベクトル（`.gguf` `cvec`）を Hugging Face からリビジョン固定・SHA-256 検証付きで `<data>/models/cvec/` へ取得します。
 
-**自動取得される 3 つの Hugging Face リポジトリ**（いずれもリビジョン固定・正確バイト数・SHA-256 検証付きでデータフォルダの `models/cvec/` へ取得し、リポジトリやパッケージへは同梱しません）:
+- **4 層ガード**: すでに非検閲済みのモデル（SC117・huihui-ai・Usuzumi・IndrasMirror 等）では、モデル名・ファミリ属性・メタデータ・チェックにより二重適用を自動で抑止します。
+- **無効化・調整**: `--refusal-removal off` で無効化、`:スケール` で強度を調整できます（既定スケールは Qwen3.8-27B が `1.3`、Qwen4-35B-A3B の SC117 `P3` Rank-2 split 制御ベクトルを含むその他は `1.0`）。
 
 | 制御ベクトル | 適用対象モデル | 既定設定 |
 | --- | --- | --- |
@@ -2461,83 +2269,20 @@ Web のページの Images のタブは、モデルごとの既定値（`/health
 
 | 症状 | すること |
 | --- | --- |
-| `no Intel GPU on the xe or i915 driver, no AMD GPU on amdgpu and no NVIDIA GPU on NVIDIA's driver found` | Intel の GPU が xe か i915 のドライバーに、AMD の GPU が amdgpu に、NVIDIA の GPU が NVIDIA のドライバーにつながっていません。`lspci -k` でドライバーを確かめます。単体の GPU なら、BIOS で Above 4G Decoding と Re-Size BAR を有効にし、CSM を無効にします。 |
-| `Resizable BAR looks off` または CPU から見える VRAM が小さいという警告 | GPU へのコピーが遅くなることがあります。AMD の GPU では処理が長く止まったように見えることや、LoRA の学習が失敗することもあります。BIOS で Above 4G Decoding と Resizable BAR を有効にします。処理が止まったように見えた例では、窓の小ささが原因かは分かっていません。 |
-| `an NVIDIA GPU needs the contrib build` | `--license free` を選んでいます。NVIDIA の GPU は contrib-llvm のビルドでだけ使えるので、`--license contrib` で setup をやり直します。 |
-| `NVIDIA's CUDA toolkit is missing` | NVIDIA の GPU のコードを作る CUDA ツールキットがありません。入れてから setup をやり直します（Ubuntu: `sudo apt install nvidia-cuda-toolkit`）。 |
-| `... hands the Intel GPU's dense matrix products to oneMKL, which is not installed` | contrib-llvm のビルドで、Intel の GPU の密な行列積に使う oneMKL がありません。入れる（[BUILD.ja.md](BUILD.ja.md#パッケージ)）か、`--license free` で setup をやり直します。 |
-| `no access to the GPU` | 自分のユーザーで `/dev/dri/renderD*` を開けません。`sudo usermod -aG render $USER` のあと、ログインし直します。 |
-| `no access to the GPU's compute device (/dev/kfd)` | AMD の GPU の計算に使う `/dev/kfd` を開けません。`sudo usermod -aG render $USER` のあと、ログインし直します。 |
-| `DirectFile: ... does not support O_DIRECT (...): reading it through the page cache instead` | そのファイルシステム（暗号化した home の eCryptfs、2.3 より前の ZFS、古いカーネルの tmpfs、FUSE など）は `O_DIRECT` を断ります。エンジンはページキャッシュを通して読み直すので動きますが、冷えた読みは遅く、ページキャッシュを使います（htbmixbox/Strata-890M d3ed6bb4a）。 |
-| `... the engine needs an RDNA2 or later AMD GPU` | RDNA2 より前の AMD の GPU では動きません。 |
-| `... rocBLAS ... has no code for gfx...`、`... has no code for gfx...` | ディストリビューションの rocBLAS（パッケージではそのエンジン）が、その GPU のコードを持っていません。Ubuntu 26.04 なら、Fedora 44・45 で動くことがあります（[README](../README.ja.md#amd-の-gpu)）。 |
-| `building for the AMD GPU needs ROCm's ...` | AMD の GPU のコードを作る ROCm のパッケージが足りません。示されたものを入れて、setup をやり直します（`./setup.sh --packages` も参照）。 |
-| `... has no HIP target (AMD GPUs)` | intel/llvm が、ROCm を入れる前にビルドされています。setup が尋ねたら作り直すか、`python3 tools/intel_llvm_build.py --rebuild` を実行します。 |
-| Linux で `no progress for 60 s ... reading the prompt` と出て、止まったときの報告に `threads in uninterruptible sleep (state D): 16 ...`（`blk_io_schedule` など、ドライブの待ち）がある | エンジンが止まったのではなく、ドライブを待っています。n-gram の表をランダムに読む（`--ple-io direct`）のに、回転ディスクが追いつきません（upstream #605）。表が回転ディスクにあると、エンジンは起動時に警告します。`--ple-io ram`（表の分の RAM が要ります。`./setup.sh --ple-io ram`、パッケージでは `xestrata --ple-io ram` で記録されます）か、モデルを SSD に置くと直ります。setup は、回転ディスクで RAM に表が入るなら、自分で `--ple-io ram` を付けます（Linux では SSD でも、RAM がモデルの分と表と 16 GB を超えれば付けます）。 |
-| `the SYCL runtime of ... lists no GPU` | GPU の Level Zero のドライバー（`libze-intel-gpu1`、Intel の compute-runtime）がないか、その GPU には古すぎます。新しいものを入れます（[BUILD.ja.md](BUILD.ja.md#パッケージ)）。 |
-| `... gives this GPU no XMX` | そのコンパイラでは GPU の XMX が使えません。setup の選択肢から選びます。XMX なしでも動き、prefill に約 1.6 倍の時間がかかります（[BUILD.ja.md](BUILD.ja.md#sycl-のコンパイラ)）。 |
-| `no SYCL compiler for the engine` | SYCL のコンパイラがありません。ディストリビューションの DPC++ を入れるか、`--intel-llvm-build` を付けます。 |
-| 起動時に `alloc_device: ... refused` | VRAM に空きがあっても確保を断るドライバーの状態です（Intel の [compute-runtime #916](https://github.com/intel/compute-runtime/issues/916)。Linux 7.1 で直った xe カーネルのバグを、compute-runtime 26.22 が回避します。XeStrata の側では [#34](https://github.com/MistVVK/XeStrata/issues/34)。B70 では約 120 回の起動に 3 回起きました）。エンジンは確保を小分けにしてやり直し、確保できる分だけで起動します。カードがそのままのときは再起動でしか戻りません。Ubuntu 24.04/26.04 では [graphics PPA でドライバーを更新](BUILD.ja.md#パッケージ)してください（[XE.ja.md](XE.ja.md#出力ヘッドの-vram-の確保が断られる)）。 |
-| setup・サーバー・Web の画面に「lacks the fix of the xe driver's CVE-2026-68264」と出る | 動いているカーネルの xe ドライバーに CVE-2026-68264 の修正（drm/xe/pt: Reset current_op in xe_pt_update_ops_init()）が入っていません。GPU のメモリーの割り当て（bind）がやり直されると、ドライバーが範囲外に書いて落ちることがあります。Intel の GPU が xe ドライバーで動いているときに、Ubuntu はカーネルの版を [Ubuntu の CVE のページ](https://ubuntu.com/security/CVE-2026-68264)の修正版（26.04 の `linux` と 24.04 の `linux-hwe-7.0` は 7.0.0-38.38 以降）と比べ、Debian は `debsecan`、Arch は `arch-audit` に聞いて判定します（他のディストリビューションでは判定しません）。カーネルを更新して再起動してください。コンテナ（Podman、incus）はホストのカーネルで動くので、ホストのカーネルを更新します。 |
-| 起動のログに `the xe driver's SVM is broken` と出る | Ubuntu 26.04 のカーネル 7.0.0 の ABI 40 以降には、xe ドライバーの drm/pagemap の誤りがあります。SVM がページを移すと、カーネルが落ちたり（Oops）、メモリーが黙って漏れたりします（Intel Arc の GPU）。XeStrata はここでは何も回避しません。Ubuntu 26.04 の HWE カーネル（`linux-hwe-7.3`）に切り替えるか、Fedora 44 か 45（7.2/7.3 のカーネルは上流の一連の修正を全部含みます）、または誤りのないカーネル（Ubuntu の 7.0.0-38 以前）にして再起動してください。コンテナ（Podman、incus）はホストのカーネルで動くので抜け道になりません。 |
-| 起動のログに `IGC's GEP simplification is off` と出る | Intel Graphics Compiler（IGC）の 2.27〜2.30（Ubuntu 26.04 の 2.28.4 など）は、Xe2 以降の GPU（Arc B シリーズ、Lunar Lake、Panther Lake）向けに一部の読みを誤って訳し、GPU が範囲外を読んで止まるか、答えが狂います。Linux のエンジンは、入っている IGC がその版で、Xe2 以降の GPU があるとき、起動時に `IGC_EnableGEPSimplification=0` を設定してその最適化を切ります（B70 では 1K の decode が 5〜10% 遅くなり、32K は変わりません）。自分で `IGC_EnableGEPSimplification=1` を設定していれば、そちらが優先されます。元の速さで動かすには、Fedora 44 か 45 を使うか（IGC が 2.32 以降です。Fedora 45 は 2.41 です）、[Podman で入れます](BUILD.ja.md#podman)（中は Fedora 44 です）。Ubuntu 24.04/26.04 では、HWE カーネルにして [Intel の graphics PPA](BUILD.ja.md#パッケージ) を入れる道もあります（IGC だけの更新はできません: PPA はドライバーも一緒に入れ、そのドライバーは HWE カーネル用です）。 |
-| setup が `the IOMMU translates the GPU's memory accesses` と言う | IOMMU が GPU のメモリの読み書きを変換しています。起動のたびに数十 GB の RAM を GPU に見せるとき、カーネルがページごとに I/O のアドレスを割り当てるため、止めてすぐ起動し直すと GPU への写しが何十倍も遅くなることがあります（起動のログの `pre-filled ... MB/s`）。Linux を `iommu=pt` 付きで起動すると避けられます（PC 自身の機器は直接メモリを読み書きし、仮想マシンに渡した機器は IOMMU を使い続けます）。setup が示すコマンドを実行し、PC を再起動します。 |
-| setup が `memory compaction may move the expert arena under the Intel GPU` と言う | メモリの compaction が、Intel の GPU に登録したエキスパートのアリーナのページを動かすことがあり、そのたびに GPU のドライバーがアリーナ全体を写し直します。IOMMU が変換していると、GPU のコピーが止まったり、コピーエンジンのエラー（`Engine memory CAT error`）になったりします（#42）。エンジンはアリーナを RAM に固定するので、`vm.compact_unevictable_allowed` を 0 にすれば compaction が動かさなくなります。setup が示すコマンドを実行します（再起動は要りません）。memlock の上限も、アリーナの分要ります。 |
-| Python やビルドの道具を入れられなかった | 示されたものを入れて、もう一度実行します。済んだことは残っていて、飛ばします。 |
-| エンジンや画像の読み手が ggml の abort で落ちたときのスタックを見たい | server と setup は、子のプロセスに `GGML_NO_BACKTRACE=1` を渡します。ggml が abort のときに gdb を起動し、そのまま止まったり、gdb の出力が READY の行に混ざったりしないためです（upstream 38ad0bcbd）。スタックが要るときは、`STRATA_BACKTRACE=1` を付けて server を起動します。 |
-| `port 8095 is already in use` | XeStrata がすでに動いている（そのウィンドウを探す）か、ほかのプログラムがそのポートを使っています: `./setup.sh --port 8081`。 |
-| 初回の起動に数分かかる | RAM に 23〜50 GB を読み込んでいます。ファイルが OS のキャッシュにある間は、2 回目の方が速くなります。 |
-| 起動の間、PC が数分固まる | とくに初回はよくあります（server のウィンドウに、そうなる時点が出ます）。エンジンがエキスパートを RAM に読み込み、GPU のためにその一部を登録し、エキスパートのキャッシュの大きさを決めています。ウィンドウを閉じずに待ちます。10 分たっても固まったままなら、PC を再起動し、ほかのプログラムを閉じてやり直すか、小さい大きさを選びます。 |
-| 起動に何分もかかり、その間カーネルがメモリーの圧縮（`kcompactd`）で忙しい | 透過的なヒュージページ（THP）が `madvise` のとき、エンジンはアリーナに `MADV_HUGEPAGE` を頼み、断片化した RAM では fault のたびに圧縮が走ることがあります（upstream #771）。`STRATA_NO_ARENA_THP=1` で頼まなくなります（THP が `always` のとき、Linux の HIP の統合 GPU のときは、エンジンは初めから頼みません。後者は `STRATA_NO_ARENA_THP=0` で頼みます）。 |
-| 起動のエラーに `the engine process ended: ...` とある | システムがエンジンのプロセスを終わらせました。エラーがその終わり方を示します（Linux では `killed by signal 4 (SIGILL, Illegal instruction)`、Windows では `exit code 0xC000001D: illegal instruction` など）。不正な命令（illegal instruction）は、CPU が実行できない命令をエンジンが使ったということで、Linux ではエラーが CPU に欠けている AVX・AVX2・FMA・F16C を挙げるか、すべてあるならエンジンのバグだと示します。CPU の型番を添えて issue を立ててください。 |
-| `the engine stopped unexpectedly (exit code ...)` | 答えの途中でエンジンのプロセスが終わりました。たいていは RAM 不足で、Linux がいちばん大きなプログラムを終わらせます（`journalctl -k \| grep -i -E 'killed process\|out of memory'`）。次の要求で、エンジンは自分で起動し直します。繰り返すなら、ほかのプログラムを閉じるか、小さい大きさを選びます。server は、モデルのエキスパートがほかのために約 6 GB の RAM を残さないとき、起動時に警告します。 |
-| Linux でエンジンが signal 9 で終わったのに、RAM は足りていた | デスクトップのセッションに実時間の CPU の制限（RLIMIT_RTTIME）があると、カーネルが signal 9 でプログラムを何も言わずに終わらせることがあります。rtkit がないとき、音声のシステム（PipeWire）がこの制限を 0 にし、デスクトップから始めたプログラムがそれを受け継ぎます。server は起動時と、エンジンが signal 9 で終わったときに、この制限を見つけると知らせます。`ulimit -R` で確かめ、rtkit を入れるか、セッションの制限の外で起動します（`systemd-run --user --collect -p LimitRTTIME=infinity -- xestrata`）。 |
-| decode が遅く、ディスクのランプが点きっぱなし | 空いている RAM が足りません。ほかのプログラムを閉じるか、Q2_0 か IQ2_XS を選びます。 |
-| `prompt ... exceeds the context` | 要求が、選んだ文脈より長くなっています。もっと大きな `--context` で setup をやり直します。 |
-| 前に空で返った答えが、会話の履歴から抜けている | server は、文章のない終わったアシスタントの発言を、次の答えの手本にしないよう履歴から外します（画像やツールの呼び出しのある発言と最後の発言は残します）。server の環境の `XESTRATA_KEEP_EMPTY_TURNS=1` で、外さずに読みます。 |
-| 思ったより遅い | GPU に挿したモニターやほかの GPU のプログラムが、エキスパートのキャッシュから VRAM を取っています。定格より遅い RAM（BIOS の XMP を確かめる）は、CPU の分を遅くします。XMX なしでビルドしていないかは、setup の `SYCL compiler: ...` の行で確かめます。 |
-| `this server was started without the vision encoder` | 文章だけで setup したモデルです。`--vision gpu` で setup をやり直します。 |
-| 画像が断られる、`cannot read the image` | Pillow で開けない画像のファイルです（JPEG、PNG、WebP、GIF、BMP、TIFF、AVIF は使えます）。 |
-| 画像が遅い | エンコーダーが CPU で動いています。`--vision gpu` で setup をやり直します。 |
-| 要求が終わらない（`no progress for ... s`） | エンジンの処理が進まなくなると、要求は（1 分後に）エラーで終わり、次の要求でエンジンを起動し直します。ログには、どこで止まったかと、CPU のプールの各スレッドと GPU との受け渡しが何をしていたかが出ます。見かけたら、その報告を添えて issue を立ててください（`XESTRATA_WATCHDOG_S` で秒数を変え、0 で切ります）。 |
-| `Xe runtime: waiting for ... for ... s` の後に `GPU wait exceeded the hang limit` | GPU に出した処理が 120 秒たっても終わらず、エンジンが自分を終わらせました（次の要求で起動し直します）。xe のドライバーは 10 秒以内に止まった処理を終わらせるので、Linux の Intel の GPU では止まったままのときにだけ出ます。ほかのドライバーで長い処理が正しく終わるのを待つには、`XESTRATA_GPU_WAIT_LIMIT_S` で秒数を延ばします（0 で切る）。見かけたら、ログを添えて issue を立ててください。 |
-| 要求の途中でエンジンが止まった（Web アプリにトーストと、Monitor の状態に「Engine stopped」） | GPU のランタイムがカーネルの起動を断った（VRAM や資源が足りない）か、GPU が応答しなくなった、などの例外です。エンジンは、何をしていたか（段階と prompt の区切り）、SYCL と Unified Runtime のエラーの番号、VRAM の空き、GPU がまだ応答するか（Level Zero の `zeDeviceGetStatus`）を 1 行に書いて終わり、次の要求で起動し直します（issue #10）。`level_zero backend failed with error: 40` は、Level Zero ではデバイスのメモリ不足でも資源不足でも同じ番号で出ます。GPU が「lost」なら、`sudo dmesg` の xe の行と PCIe の AER の行を添えて issue を立ててください。 |
-| `the engine said nothing for ... s during the request` | エンジンと server の歩調がずれました（エンジンは次の指示を、server は要求の終わりを待っていて、GPU は 0%、ログにも何も出ない。upstream #481）。server は、要求の間にエンジンから 300 秒何も来なければエンジンを終わらせ、要求はエラーで終わり、次の要求でエンジンを起動し直します。`xestrata-<model>.json` の `"engine_silence_s": 600` で時間を変えます（0 で、以前どおりいつまでも待つ）。 |
-| `the engine said nothing for ... s and used no CPU or disk in that time (frozen ...)` | 上の見張りの速い版です（upstream #1317）。エンジンが何も出さず、CPU もディスクも使わないまま 90 秒たつと、止まっているとみなして終わらせ、次の要求で起動し直します。GPU が動いているとき（使用率 10% 以上）と、何も出さなくても働いているときは終わらせず、1 度だけ知らせます。`XESTRATA_ENGINE_STALL_S` で秒数を変えます（0 で切る）。プロンプトの層がファイルの段を読み直している間（メモリが少ないとき）は、エンジン自身の見張りも最大 10 倍まで待ちます（`XESTRATA_WATCHDOG_IO_S`、upstream #1407）。 |
-| ほかのこと | エンジンのログは、実際に使っているモデルの設定の `log` で辿れます。通常は `~/.local/state/xestrata` です（以前の setup で入れたソース版では XeStrata のフォルダーのこともあります）。 |
-
-端末を操作できる LLM エージェント向けに、[復旧と原因調査の指示書](DIAGNOSE.ja.md)があります。
-ソース版と deb/rpm 版で調査の入口を分け、動くように直した場合も、詰まった場合も、原因と根拠を報告します。
-開発者に渡す再現手順、ログ、コード上の調査結果と変更内容を揃える報告の形式もあります。
-issue を立てるときは、秘密や個人情報を除いた報告と必要なログ抜粋を添えてください。
-
----
+| `IGC's GEP simplification is off` | Intel Graphics Compiler（IGC）2.27〜2.30（Ubuntu 26.04 の 2.28.4 等）で Xe2 以降 GPU の誤コンパイルを回避するため最適化を自動無効化しています（1K decode が 5〜10% 低下）。本来の速度で使うには Fedora 44 / 45、Podman（[INSTALL](INSTALL.ja.md#podman)）、または Ubuntu HWE カーネル + Intel graphics PPA を使ってください |
+| `lacks the fix of the xe driver's CVE-2026-68264` | 稼働カーネルの `xe` ドライバーに CVE-2026-68264 修正がありません。カーネルを更新して再起動してください（コンテナはホストカーネルを使うためホスト側を更新） |
+| Ubuntu 26.04 カーネル 7.0.0 ABI 40+ でクラッシュ / メモリリーク | `drm/pagemap` の不具合です。Ubuntu HWE カーネル（`linux-hwe-7.3`）、Fedora 44 / 45、または 7.0.0-38 以前を使ってください |
+| Intel GPU で VRAM 確保が拒否される | `compute-runtime` 26.22 未満（Ubuntu 26.04 既定 26.05）の不具合です。エンジンは小分け確保で自動再試行しますが、再起動が必要な場合があります。26.22 以降（Fedora 44 / 45、Podman、HWE + PPA）へ更新してください |
+| `Resizable BAR looks off` | BIOS で Above 4G Decoding と Resizable BAR を有効にしてください |
+| `... rocBLAS ... has no code for gfx...` | 使用中の ROCm に該当 GPU のコードがありません。[AMD の GPU 表](../README.ja.md#amd-の-gpu)を確認し、Fedora 44 / 45・Podman（ROCm 10.1）・または AMD 公式 `/opt/rocm` を使用してください |
+| `the engine stopped unexpectedly` | 多くは RAM 不足です。他アプリを閉じるか小さい量子化・`--low-ram` を使用してください |
+| ポート 8095 が使用中 | 既に XeStrata が動いているか別アプリが占有しています。`xestrata --port 8081` で別ポートを指定してください |
 
 ## しくみ
 
-![memory tiers](paper/tiers.svg)
-
-- GPU（VRAM）: アテンションと DeltaNet の混合器、ゲートつき残差の重み、ルーター、共有エキスパート、出力ヘッド、MTP の推測の層、KV キャッシュ
-  （64K 以上では、いちばんよく読む部分だけ。残りは RAM から流す）を置き、残りの VRAM をよく使うエキスパートで埋めます（**エキスパートのキャッシュ**）。
-  キャッシュは、会話の間にその会話に合わせて入れ替わります。
-- **RAM**: 24,576 個のエキスパートをすべて置きます。
-  置き場は、デバイスへのコピー用に登録した 1 つの大きなマッピングです。
-  GPU にないエキスパートは、CPU がその場で計算し、GPU がキャッシュにあるものを計算するのと同時に進めます（AVX-512 と AVX2 のカーネル、i-quant には ggml のもの。AVX-VNNI のある CPU では Q2_0 と IQ4_NL の内積をそれで計算し、`XESTRATA_NO_AVXVNNI=1` で AVX2 に戻せます）。
-- **SSD**: 28.8 GB の n-gram の表を置き、1 トークンごとに数行だけを OS のキャッシュ経由で読みます。
-  RAM に表とエキスパートの置き場と 8 GiB の余りが入るときは、エンジンが表を RAM に置きます（`--ple-io ram` を自分で選びます。`--ple-io` を指定すればそれが勝ち、`STRATA_PLE_AUTO_RAM=0` で止まります）。
-- **推測**: モデル自身の MTP の層が最大 3 トークンを推測し、48 層すべてを 1 回通して確かめます。
-  B70 では、1 回の確認で平均 2.1〜3.4 トークンを進めます。
-  答えが文脈を繰り返すとき（コードの編集、引用）は、**プロンプト照合**や 64 行適応 Copy+Hybrid 推測が前の文脈や下書き連鎖を組み合わせて確かめます。
-  ただし、測った当たり方と費用から、得になるところでだけ使います。
-  推測は MTP のものと同じに確かめるので、出力は変わりません。
-- **共有カーネルと信頼性**: 両文章エンジンと画像エンジンは、XeFlash 共有 KV 復号・レジスタ完結のサブグループ Walsh-Hadamard 変換・ウェーブ占有率に応じた `native_mmvq`/`iq_gemv` 行数選択を共有します。また Intel・AMD・NVIDIA の 3 社 GPU 共通で、実行時ドライバからレジスタスピル量を検査する `--spill-scan`（`--spill-budget`）と、ハング後の再発を防ぐ GPU フェイルセーフ（Probe-and-Clear / `--clear-hang`）を備えています。
-- **prefill** は最大 32,768 トークンの塊で処理し、エキスパートは PCIe で GPU に流します。
-  行列積は Intel の GPU では XMX、AMD の GPU では WMMA（RDNA3 以降）、NVIDIA の GPU では Tensor Core で計算し、
-  密な行列積は oneMath 経由で、contrib-llvm のビルドでは oneMKL か cuBLAS に、AMD の GPU では rocBLAS と hipBLASLt に任せます。
-
-Strata の設計、測定、ボトルネックは、upstream の論文 **[docs/paper/Strata-Paper.pdf](paper/Strata-Paper.pdf)**（英語、CUDA での測定）にあります。
-
----
+- **2 つのテキストエンジン＋共通部品**: Qwen3.8-Flash-Next 系は `src/program/generate.cpp`、その他 LLM は plain エンジン（`src/program/plain_generate.cpp` / `src/core/plain_model.cpp`）で動きますが、注意（XeFlash 共有 KV 復号）・行列積（`prefill::Gemm` / `iq_mmq` / `i8_gemm`）・行演算・QK norm / RoPE・Walsh-Hadamard 変換・KV 圧縮・VRAM 予算管理・GPU フェイルセーフは画像エンジンを含め共通です。
+- **適応型エキスパートキャッシュ**: ホットエキスパートを VRAM に常駐させ、未配置分を CPU（AVX2 / AVX-512）または PCIe 経由で処理します。学習した配置はプロファイルとして再起動後も再利用されます。
+- **ハードウェア独立性**: ベンダー名や製品名ではなく、CPUID・SYCL 行列拡張・sub-group・ローカルメモリ・VRAM 容量など実行時のデバイス報告から最適経路とタイルサイズを自動決定します。
 
 ## クレジットとライセンス
 

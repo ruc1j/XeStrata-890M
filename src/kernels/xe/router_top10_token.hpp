@@ -46,7 +46,7 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
         for (unsigned mask = 16; mask; mask >>= 1u) maximum = sycl::fmax(maximum, strata_shfl_xor(sg, maximum, mask));
         float sum = 0.0f;
         for (int i = 0; i < NPL; ++i) {
-            values[i] = sycl::exp(values[i] - maximum);
+            values[i] = (full || lane + i * 32 < n_expert) ? sycl::native::exp(values[i] - maximum) : 0.0f;
             sum += values[i];
         }
         for (unsigned mask = 16; mask; mask >>= 1u) sum += strata_shfl_xor(sg, sum, mask);

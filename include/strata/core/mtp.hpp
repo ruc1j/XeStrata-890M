@@ -99,6 +99,10 @@ public:
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     uint64_t vram_bytes() const { return vram_; }
+    /// Device bytes reclaimed when releasing this drafter (`keep_kv` keeps only the K/V state for saved sessions).
+    uint64_t releasable_vram_bytes(bool keep_kv) const {
+        return keep_kv && vram_ > kv_vram_bytes_ ? vram_ - kv_vram_bytes_ : vram_;
+    }
     /// The 512 routed experts moved from VRAM to pinned host memory, which the drafter's kernels read in place (the
     /// few a draft routes to): a card the expert cache would otherwise leave short (generate's cache sizing).  Fails,
     /// leaving them where they are, where this GPU's kernels cannot read host memory or none can be pinned.  The slot
@@ -283,6 +287,7 @@ private:
     void* cscratch_ = nullptr;
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
+    const uint8_t* hc_q8(const char* name) const;
     const void* q8(const char* name) const;
     void dump_head(int32_t tok);
     bool make_sketch(std::string& err);
@@ -294,11 +299,6 @@ private:
     int32_t* sk_cand_ = nullptr;
     uint8_t* sk_rows_ = nullptr;
     int n_cand_ = 0;
-    // XeStrata-890M: the three hyper-connections' down / up projections as Q8_0 rows (kNativeQ8Rows), made from the
-    // BF16 ones at bind (STRATA_MTP_HC_Q8, default on): the read takes the Q8_0 path (fused_gr_read_multi's v2)
-    bool make_hc_q8(std::string& err);
-    void hc_q8_args(int which, strata::kernels::FusedGrArgs& a) const;
-    uint8_t* hc_q8_[3][2] = {};
     int q8_type(const char* name) const;   // the GGML type to read a q8 tensor with: Q8_0, or kNativeQ8Rows once rewritten
 
     const ModelGeometry* g_ = nullptr;
@@ -315,6 +315,7 @@ private:
     std::vector<float> lg_host_;
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
+    uint64_t kv_vram_bytes_ = 0;
     strata::gpu::Stream cs_ = nullptr;
     strata::gpu::Stream side_ = nullptr;   ///< the shared expert's branch of the draft graphs
     strata::gpu::Graph* prefill_exec_[9] = {};
@@ -343,10 +344,12 @@ private:
         std::string name, kind;
         int64_t rows = 0, cols = 0;
         uint64_t off = 0, bytes = 0;
+        uint64_t hc_q8_off = ~uint64_t{0};
         bool q8_rows = false;   // a Q8_0 matrix rewritten into kNativeQ8Rows' layout at load (the aligned read)
     };
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
+    uint8_t* hc_q8_ = nullptr;   ///< Q8_0 (kNativeQ8Rows) copies of the 6 hyper-connection down/up matrices
     // a slot drafter borrows the immutable weights and the draft head; each still owns its state and scratch
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;

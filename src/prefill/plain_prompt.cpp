@@ -14,6 +14,7 @@
 #include "strata/core/conversation_arena.hpp"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/plain_model.hpp"
+#include "strata/core/vision_loan.hpp"
 #include "strata/core/peer_link.hpp"
 #include "kv_stage_prefetch.hpp"
 #include "strata/core/probe_cache.hpp"
@@ -52,6 +53,7 @@
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/prompt_attn.hpp"
 #include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/rope.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -231,6 +233,7 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
     // the chunk's device bytes from the tier's last slots: halved until they take at most the share lend_lowest
     // allows, within its last piece (the slots lie back to back only inside one)
     borrow_short_ = false;
+    borrow_pieces_ = PromptPieces{};
     uint64_t db = 0, hb = 0;
     const int64_t want = T;
     int64_t first = n;
@@ -239,9 +242,7 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
     for (;; T /= 2) {
         if (T < least) break;
         prompt_carve(T, pb_, nullptr, nullptr, db, hb);
-        first = n;
-        while (first > lowest && off[n] - off[first] < db) --first;
-        if (off[n] - off[first] >= db) break;
+        if (plan_tier_borrow(T, first, &borrow_pieces_)) break;
     }
     // the buffers of their own when their chunk is no shorter than the borrowed one: no slot lent, prompt_return
     // gives back none
@@ -257,9 +258,11 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
         return true;
     }
     if (T < least) {
+        const int64_t total_b = cache_.bytes_of(n);
+        const int64_t lend_b = std::max<int64_t>(0, total_b - cache_.bytes_of(lowest));
         err = "plain prompt: the VRAM tier is too small for the prompt's buffers (" + std::to_string(least) +
               " tokens need " + std::to_string(db >> 20) + " MiB, the tier lends at most " +
-              std::to_string((off[n] - off[lowest]) >> 20) + " MiB of its " + std::to_string(off[n] >> 20) + ")";
+              std::to_string(lend_b >> 20) + " MiB of its " + std::to_string(total_b >> 20) + ")";
         borrow_short_ = true;
         return false;
     }
@@ -274,7 +277,11 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
         }
     for (auto& f : free_) f.erase(std::remove_if(f.begin(), f.end(), [&](int32_t x) { return x >= first; }), f.end());
     borrow_first_ = first;
-    prompt_carve(T, pb_, cache_.device_slot((int32_t) first), (uint8_t*) prompt_host_, db, hb);
+    if (cache_.usm_elastic() && !borrow_pieces_.at.empty()) {
+        prompt_carve(T, pb_, nullptr, (uint8_t*) prompt_host_, db, hb, &borrow_pieces_);
+    } else {
+        prompt_carve(T, pb_, cache_.device_slot((int32_t) first), (uint8_t*) prompt_host_, db, hb);
+    }
     PromptGemm& g = prompt_gemm();
     g.gemm.rebind(pb_.gemm_scratch, pb_.gemm_elems);
     g.identity = false;   // the identity map is rewritten where the buffers now lie
@@ -328,6 +335,144 @@ bool PlainModel::prompt_return(std::string& err) {
     return true;
 }
 
+bool PlainModel::vision_borrow(const std::vector<uint64_t>& block_sizes,
+                               std::vector<std::pair<uint8_t*, uint64_t>>& out_spans, void*& out_stream,
+                               std::string& err) {
+    out_spans.clear();
+    out_stream = nullptr;
+    if (vision_borrow_first_ >= 0 || vision_temp_buf_ != nullptr) {
+        err = "vision loan already active";
+        return false;
+    }
+    if (opt_.cpu) {
+        err = "no_room: engine is running on CPU";
+        return false;
+    }
+    const strata::core::OnDevice on(dev_);
+    if (!settle_swaps(true, err)) return false;
+    if (!strata::gpu::device_sync()) {
+        err = std::string("vision borrow sync failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    uint64_t total_need = 0;
+    for (const uint64_t b : block_sizes) total_need += (b + 255u) & ~uint64_t(255u);
+    if (total_need == 0) {
+        err = "vision borrow: empty block list";
+        return false;
+    }
+    const int64_t L = n_moe_;
+    const int64_t E = spec_.n_expert;
+    const int64_t n = cache_.slots();
+    if (!dense_ && L > 0 && E > 0 && n > 0 && src_ != nullptr) {
+        std::vector<uint8_t> in_ram;
+        if (const auto* fsrc = dynamic_cast<const FileExpertSource*>(src_); fsrc != nullptr && fsrc->complement_ready()) {
+            in_ram.resize((size_t) (L * E), 0);
+            for (int64_t l = 0; l < L; ++l)
+                for (int64_t e = 0; e < E; ++e)
+                    in_ram[(size_t) (l * E + e)] = fsrc->resident_blob(l, e) != nullptr ? 1 : 0;
+        }
+        const int64_t floor = strata::core::image_lend_floor(res_, in_ram, n);
+        const int64_t first = strata::core::plan_vision_loan_slots(
+            n, floor, [&](int64_t s, std::vector<std::pair<uint8_t*, uint64_t>>& sp) {
+                cache_.collect_borrow_pieces(s, sp);
+            },
+            block_sizes, out_spans);
+        if (first >= 0) {
+            vision_borrowed_res_.clear();
+            for (int64_t l = 0; l < L; ++l)
+                for (int64_t e = 0; e < E; ++e) {
+                    int32_t& r = res_[(size_t) (l * E + e)];
+                    if (r >= first) {
+                        vision_borrowed_res_.push_back({(int32_t) l, (int32_t) e, r});
+                        r = -1;
+                    }
+                }
+            for (auto& f : free_)
+                f.erase(std::remove_if(f.begin(), f.end(), [&](int32_t x) { return x >= first; }), f.end());
+            vision_borrow_first_ = first;
+            out_stream = cs_;
+            return true;
+        }
+    }
+    // Fallback for dense models or small MoE caches with ample free VRAM beside the reserve.
+    size_t free_b = 0, total_b = 0;
+    if (strata::gpu::mem_info(&free_b, &total_b)) {
+        const uint64_t reserve =
+            std::max<uint64_t>(256ull << 20, opt_.reserve_mib > 0 ? (uint64_t) opt_.reserve_mib << 20 : 256ull << 20);
+        if (total_need <= strata::core::max_alloc_bytes() && (uint64_t) free_b > reserve &&
+            total_need <= (uint64_t) free_b - reserve) {
+            void* tmp = nullptr;
+            if (strata::gpu::alloc_device(&tmp, (size_t) total_need)) {
+                vision_temp_buf_ = tmp;
+                out_spans.emplace_back(static_cast<uint8_t*>(tmp), total_need);
+                out_stream = cs_;
+                return true;
+            }
+        }
+    }
+    err = "no_room: expert cache cannot lend enough slots for dynamic vision (" +
+          std::to_string((unsigned long long) ((total_need + (1ull << 20) - 1) >> 20)) + " MiB needed)";
+    return false;
+}
+
+bool PlainModel::vision_return(std::string& err) {
+    const strata::core::OnDevice on(dev_);
+    if (vision_temp_buf_ != nullptr) {
+        (void) strata::gpu::stream_sync(cs_);
+        strata::gpu::free(vision_temp_buf_);
+        vision_temp_buf_ = nullptr;
+    }
+    if (vision_borrow_first_ < 0) return true;
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("vision return sync failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    short_prefill_graphs_.clear(cs_);
+    const int64_t n = cache_.slots();
+    const int64_t first = vision_borrow_first_;
+    vision_borrow_first_ = -1;
+    std::vector<uint8_t> restored((size_t) std::max<int64_t>(0, n - first), 0);
+    const auto& lay = k::cpu::expert_layout();
+    std::vector<uint8_t> tmp_blob;
+    bool ok = true;
+    for (const VisionBorrowed& b : vision_borrowed_res_) {
+        if (b.slot < first || b.slot >= n) continue;
+        const size_t nb = (size_t) lay.blob_bytes(b.layer, b.expert);
+        const uint8_t* hb = src_->transient(b.layer, b.expert) ? nullptr : src_->blob(b.layer, b.expert);
+        if (hb != nullptr && (strata::gpu::is_host_usm(hb) || (dev_ >= 0 && src_->registered_on(dev_)))) {
+            if (!strata::gpu::copy_async(cache_.device_slot(b.slot), hb, nb, cs_)) {
+                err = std::string("vision return copy failed: ") + strata::gpu::last_error();
+                ok = false;
+                break;
+            }
+        } else if (hb != nullptr) {
+            if (!cache_.fill_slot_queued(b.slot, hb, err, (int64_t) nb)) {
+                ok = false;
+                break;
+            }
+        } else {
+            tmp_blob.resize(nb);
+            if (!src_->copy_blob(b.layer, b.expert, tmp_blob.data()) ||
+                !cache_.fill_slot_blocking(b.slot, tmp_blob.data(), err, (int64_t) nb)) {
+                if (err.empty()) err = "vision return: failed to read expert blob";
+                ok = false;
+                break;
+            }
+        }
+        res_[(size_t) (b.layer * spec_.n_expert + b.expert)] = b.slot;
+        restored[(size_t) (b.slot - first)] = 1;
+    }
+    for (int64_t s = first; s < n; ++s) {
+        if (!restored[(size_t) (s - first)]) free_[(size_t) slot_layer_[(size_t) s]].push_back((int32_t) s);
+    }
+    vision_borrowed_res_.clear();
+    if (ok && (!strata::gpu::stream_sync(cs_) || !cache_.sync_queued(err))) {
+        if (err.empty()) err = std::string("vision return sync failed: ") + strata::gpu::last_error();
+        ok = false;
+    }
+    return ok;
+}
+
 // After a prompt, as Qwen3.8-Flash-Next's tier (generate.cpp): the counts seeded from its routing at the steady state
 // (seed_usage), and the free slots - which Qwen3.8's cache admits misses into as they come - take what the prompt
 // routed most (an empty tier, no profile, took a hundred windows to fill a round at a time).  Unlike Qwen3.8's, a
@@ -352,7 +497,8 @@ bool PlainModel::prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& expe
     namespace kc = k::cpu;
     PromptBufs& P = pb_;
     const int64_t N = spec_.n_embd;
-    const kc::NativeFmt& f = kc::expert_layout().fmt[(size_t) ml];
+    const kc::ExpertLayout& lay = kc::expert_layout();
+    const kc::NativeFmt& f = lay.fmt[(size_t) ml];
     // the tokens the CPU's rows read, each quantized once; on the pool, 32 tokens a piece (upstream 431a26db1)
     std::vector<char> quantized((size_t) P.T, 0);
     std::vector<int32_t> toks;
@@ -372,6 +518,7 @@ bool PlainModel::prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& expe
     for (int32_t e : experts) {
         kc::ExpertJobMulti j;
         j.blob = src_->blob(ml, e);
+        j.fmt = lay.mixed() ? &lay.format(ml, e) : nullptr;
         if (j.blob == nullptr) { err = "plain prompt: an expert could not be read for the CPU"; return false; }
         for (int32_t r = start[(size_t) e]; r < start[(size_t) e] + count[(size_t) e]; ++r) {
             const int32_t tok = P.h_src[r];
@@ -399,6 +546,7 @@ bool PlainModel::prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& expe
 
 bool PlainModel::prompt_warm(std::string& err) {
     if (ernie_) return ernie_prompt_warm(err);
+    if (suzume_) return suzume_prompt_warm(err);
     if (loop_) return loop_prompt_warm(err);
     if (cpu_ != nullptr) return true;   // the CPU's products need no warming
     for (auto& st : next_) {   // every GPU's products
@@ -1160,6 +1308,42 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         return true;
     }
 
+    // E1 Fast Path 1b: All experts of this layer are VRAM-resident on the FP16 path -> pure GPU grouping + batched
+    // FP16 dequant + compact tile-map grouped GEMM with ZERO per-layer host sync (mirrors prefill.cpp).
+    const bool all_res_f16 =
+        !all_res_mmq && gpu_group && layer_all_res && routes == nullptr && route_dump_ == nullptr &&
+        !opt_.vram_elastic && moe_ced_native_k_eff() == 0 && !situ_fp16 && P.f16 && P.int8 &&
+        k::has_form(k::MatrixForm::f16_grouped) && !prefill::prefill_fp32_ref_enabled() &&
+        !prefill::Gemm::llm_fp8(cs, false) && P.x16 != nullptr && P.xs16 != nullptr && P.h16 != nullptr &&
+        P.dq_gu != nullptr && P.dq_d != nullptr && f.has_gate && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) &&
+        N % 256 == 0 && f.act == 0 && f.situ_beta == 0.0f &&
+        k::xmx_gemm_ok(P.xs16, P.dq_gu, P.gu, 2 * FF, N, 2 * FF) &&
+        k::xmx_gemm_ok(P.h16, P.dq_d, P.dm, N, FF, N) &&
+        (P.gu_elems * 2) % 64 == 0 && (P.d_elems * 2) % 64 == 0;
+    if (all_res_f16 && pg.ensure_grp_bufs(E) && pg.ensure_res_wtab(res_, cache_, n_moe_, E, cs)) {
+        const int64_t nr = T * K;
+        const int64_t avg_rows = std::max<int64_t>(1, (nr + E - 1) / E);
+        const int G_step = std::min<int>(PromptBufs::kGroup, k::kIqDequantBatchMax);
+        const uint8_t* const* layer_wtab = pg.res_wtab_d + ml * E;
+        k::moe_route_lists(P.ids, nullptr, T, K, E, P.bounds, P.src, nullptr, pg.grp_cur_d, cs, P.slot, P.entry);
+        prefill::gather_rows16(P.x16, P.src, P.xs16, nr, N, cs);
+        mark(1);
+        for (int64_t e0 = 0; e0 < E; e0 += G_step) {
+            const int g = (int) std::min<int64_t>(G_step, E - e0);
+            k::iq_dequant_experts_f16_batch(f.gu_type, f.d_type, layer_wtab + e0, g, f.up_off, f.down_off, FF, N,
+                                            P.dq_gu, P.gu_elems, P.dq_d, P.d_elems, P.bounds + e0, cs);
+            k::xmx_gemm_grouped_indirect(P.xs16, P.dq_gu, P.gu_elems, P.gu, P.bounds + e0, g, nr, avg_rows, 2 * FF, N,
+                                         cs);
+            prefill::swiglu_interleaved_range(P.gu, P.h16, P.bounds + e0, g, cs, FF);
+            k::xmx_gemm_grouped_indirect(P.h16, P.dq_d, P.d_elems, P.dm, P.bounds + e0, g, nr, avg_rows, N, FF, cs,
+                                         /*reuse_tiles=*/true);
+        }
+        mark(2);
+        k::gather_rows(reinterpret_cast<const uint8_t*>(P.dm), N * 4, P.slot, nr,
+                       reinterpret_cast<uint8_t*>(P.parts), cs);
+        return true;
+    }
+
     // E1 Fast Path 2 (mixed resident/offloaded or FP16): histogram on GPU (D2H only E+1 ints instead of T*K) and
     // scatter on GPU (H2D only E offsets instead of 2*T*K maps).
     const bool use_gpu_hist = gpu_group && routes == nullptr && route_dump_ == nullptr && pg.ensure_grp_bufs(E);
@@ -1533,6 +1717,8 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         const bool grp_direct = maxr <= direct_most;
         fgu.clear();
         fd.clear();
+        const void* batch_blobs[k::kIqDequantBatchMax];
+        const bool batch_il = !grp_direct && il && G <= k::kIqDequantBatchMax;
         for (int q = 0; q < G; ++q) {   // each expert's weights, then FP16
             const int32_t e = experts[g0 + (size_t) q];
             const int32_t sl = res_[(size_t) (ml * E + e)];
@@ -1553,6 +1739,10 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 fd.push_back(blob + f.down_off);
                 continue;
             }
+            if (batch_il) {
+                batch_blobs[q] = blob;
+                continue;
+            }
             uint16_t* dq = P.dq_gu + (size_t) q * P.gu_elems;
             uint16_t* dqd = P.dq_d + (size_t) q * P.d_elems;
             if (il) {
@@ -1569,6 +1759,10 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 k::dequant_f16(f.gu_type, blob, 0, 2 * FF, N, dq, cs);
             }
             k::dequant_f16(f.d_type, blob + f.down_off, 0, N, FF, dqd, cs);
+        }
+        if (batch_il) {
+            k::iq_dequant_experts_f16_batch_host(f.gu_type, f.d_type, batch_blobs, G, f.up_off, f.down_off, FF, N,
+                                                 P.dq_gu, P.gu_elems, P.dq_d, P.d_elems, cs);
         }
         const int32_t* hbnd = P.h_bounds + g0;
         const int32_t* dbnd = P.bounds + g0;
@@ -1649,6 +1843,7 @@ bool PlainModel::prompt_routed_tuned(int64_t ml, int64_t T, bool cpu_share, int3
 
 bool PlainModel::prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err) {
     if (ernie_) return ernie_prompt(tokens, n, pos, out, logits, err);
+    if (suzume_) return suzume_prompt(tokens, n, pos, out, logits, err);
     if (loop_) return loop_prompt(tokens, n, pos, out, logits, err);
     if (cpu_ != nullptr) return cpu_run(tokens, n, pos, 1, out, logits, err);
     // upstream 711a7e937: the stall report asks this stream (the one the prompt's waits block on) whether its work is done
@@ -2019,7 +2214,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     // goes): 0 the GDN layers, 4 the attention layers, 1 the router and the host's grouping, 2 the experts, 3 the shared
     // expert and the combine
     static const bool profile = strata::env_get("PROMPT_PROFILE") != nullptr;
-    double stage_ms[10] = {};   // 5-9: the GDN layers' parts (stage 0 is their sum)
+    double stage_ms[16] = {};   // 5-9: GDN parts (sum -> 0); 10-15: attention parts (sum -> 4)
     int64_t cpu_n = 0, cpu_rows = 0, miss_n = 0;   // for the profile: the CPU's experts and rows, the missed experts
     auto mark = [&](int stage, std::chrono::steady_clock::time_point& t) {
         if (!profile) return;
@@ -2311,37 +2506,46 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     k::glm5_hc_pre(P.g_hs, P.g_mixes, nullptr, bias, 1e-6f, 0, (int) s.mhc_iterations,
                                    P.g_y, P.g_post, P.g_comb, N, T, cs, 2, (float) s.mhc_pre_scale);
                 };
-                if (mhc) {
-                    if (s.physical_layer(l) == s.mhc_start) k::glm5_hc_init(P.x, P.g_hs, N, T, cs, 2);
-                    route(b.hc_attn_fn, b.hc_attn_bias);
-                }
                 const bool iqr_attn = !nemotron_ &&
                                       (b.recurrent ? (b.qkv_all.iq != nullptr || b.qkv.iq != nullptr) : (b.q.iq != nullptr));
                 const bool iqr_attn_f16 = rad_attn_f16(b);
                 const bool attn_norm_ready = norm_ready == l;
                 norm_ready = -1;
-                if (iqr_attn) {
-                    const bool need_hn = b.recurrent || lr != nullptr ||
-                                         (sparse_qsa_ && (size_t) b.attn < qsa_weights_.size() &&
-                                          qsa_weights_[(size_t) b.attn].q.data != nullptr);
-                    if (iqr_attn_f16) {
-                        if (!attn_norm_ready) {
-                            rad_view(N);
-                            k::rad_ops::rmsnorm_fwht_f16(mhc ? P.g_y : P.x, b.attn_norm, (int) T, (int) N, eps,
-                                                        x16.as_f16(), need_hn ? P.hn : nullptr, cs);
-                        }
-                    } else if (fp32_ref) {
-                        k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
-                        k::iqr::had_quant_act_i8(P.hn, N, (int) T, (int) N, P.iqr_xq, P.iqr_xs, iqr_mode, cs);
-                        if (b.recurrent && b.alpha.type != 0) f16(P.hn, T, N);
-                    } else {
-                        k::iqr::rmsnorm_had_quant_i8(mhc ? P.g_y : P.x, nullptr, b.attn_norm, (int) T, (int) N, eps,
-                                                     0.0f, P.iqr_xq, P.iqr_xs, need_hn ? P.hn : nullptr, iqr_mode, cs);
-                        if (b.recurrent && b.alpha.type != 0) f16(P.hn, T, N);
-                    }
+                if (mhc && !iqr_attn && !fp32_ref && T > 8) {
+                    if (s.physical_layer(l) == s.mhc_start) k::glm5_hc_init(P.x, P.g_hs, N, T, cs, 2);
+                    k::glm5_hc2_route_pre_norm(P.g_hs, static_cast<const float*>(b.hc_attn_fn.data), b.hc_attn_bias,
+                                               1e-6f, (int) s.mhc_iterations, (float) s.mhc_pre_scale, b.attn_norm, eps,
+                                               P.g_post, P.g_comb, P.hn, P.x16, nullptr, N, T, cs);
+                    x16 = {P.x16, T, N, N, ActDtype::FP16};
+                    yskn_in_x = nullptr;
                 } else {
-                    k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
-                    f16(P.hn, T, N);
+                    if (mhc) {
+                        if (s.physical_layer(l) == s.mhc_start) k::glm5_hc_init(P.x, P.g_hs, N, T, cs, 2);
+                        route(b.hc_attn_fn, b.hc_attn_bias);
+                    }
+                    if (iqr_attn) {
+                        const bool need_hn = b.recurrent || lr != nullptr ||
+                                             (sparse_qsa_ && (size_t) b.attn < qsa_weights_.size() &&
+                                              qsa_weights_[(size_t) b.attn].q.data != nullptr);
+                        if (iqr_attn_f16) {
+                            if (!attn_norm_ready) {
+                                rad_view(N);
+                                k::rad_ops::rmsnorm_fwht_f16(mhc ? P.g_y : P.x, b.attn_norm, (int) T, (int) N, eps,
+                                                            x16.as_f16(), need_hn ? P.hn : nullptr, cs);
+                            }
+                        } else if (fp32_ref) {
+                            k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
+                            k::iqr::had_quant_act_i8(P.hn, N, (int) T, (int) N, P.iqr_xq, P.iqr_xs, iqr_mode, cs);
+                            if (b.recurrent && b.alpha.type != 0) f16(P.hn, T, N);
+                        } else {
+                            k::iqr::rmsnorm_had_quant_i8(mhc ? P.g_y : P.x, nullptr, b.attn_norm, (int) T, (int) N, eps,
+                                                         0.0f, P.iqr_xq, P.iqr_xs, need_hn ? P.hn : nullptr, iqr_mode, cs);
+                            if (b.recurrent && b.alpha.type != 0) f16(P.hn, T, N);
+                        }
+                    } else {
+                        k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
+                        f16(P.hn, T, N);
+                    }
                 }
                 if (nemotron_) {
                     if (b.kind == BlockKind::Mamba2) {
@@ -2367,7 +2571,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (!dense(b.ssm_out, P.y, s.ssm_d_inner, P.mix, T))
                             gm.native(P.y16, b.ssm_out.type, b.ssm_out.data, P.mix, T, b.ssm_out.n_out, b.ssm_out.n_in,
                                       0, eff_half_sums);
-                        steer_block_out(b, T, P.mix, cs);
+                        steer_block_out(b, T, P.mix, cs, 0);
                         k::add_inplace(P.x, P.mix, T * N, cs);
                         mark(0, t_mark);
                     } else if (b.kind == BlockKind::Attention) {
@@ -2452,7 +2656,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             f16(P.attn, T, NH * HD);
                             proj(b.o, P.mix, T, 0, eff_half_sums);
                         }
-                        steer_block_out(b, T, P.mix, cs);
+                        steer_block_out(b, T, P.mix, cs, 0);
                         k::add_inplace(P.x, P.mix, T * N, cs);
                         mark(4, t_mark);
                     } else {
@@ -2479,7 +2683,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         }
                         k::native_moe_combine_multi(P.parts, P.w, has_shared_ ? P.shared : nullptr, P.moe_out, N, K,
                                                     (int) T, cs, nullptr);
-                        steer_block_out(b, T, P.moe_out, cs);
+                        steer_block_out(b, T, P.moe_out, cs, 1);
                         k::add_inplace(P.x, P.moe_out, T * N, cs);
                         mark(3, t_mark);
                     }
@@ -2514,6 +2718,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         proj_iqr_f16(b.qkv, x16, P.qkv);
                         if (lr) add_lora(lr->gdn_qkv, P.hn, N, P.qkv, gdn_c, N, gdn_c);
                         proj_iqr_f16(b.z, x16, P.z);
+                    } else if (gdn_fast && b.qkv.iq != nullptr && b.z.iq != nullptr) {
+                        k::iqr::gemm_pair_ex(*b.qkv.iq, *b.z.iq, P.iqr_xq, P.iqr_xs, (int) T, P.qkv, gdn_c, 0, P.z,
+                                             s.ssm_d_inner, 0, cs);
                     } else {
                         proj_hn(b.qkv, P.qkv);
                         if (lr) add_lora(lr->gdn_qkv, P.hn, N, P.qkv, gdn_c, N, gdn_c);
@@ -2636,6 +2843,13 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     }
                     part(9);
                 } else {
+                    auto apart = [&](int stage) {
+                        if (!profile) return;
+                        const auto t0 = t_mark;
+                        mark(stage, t_mark);
+                        if (stage != 4) stage_ms[4] += std::chrono::duration<double, std::milli>(t_mark - t0).count();
+                    };
+                    apart(4);   // layer entry norm / mHC
                     const int64_t a = b.attn;
                     if (iqr_attn_f16) {
                         proj_iqr_f16(b.q, x16, P.qfull);
@@ -2658,8 +2872,13 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             });
                         } else {
                             proj_hn(b.q, P.qfull);
-                            proj_hn(b.k, P.kraw);
-                            proj_hn(b.v, P.vcur);
+                            if (!fp32_ref && !hooked && lr == nullptr && b.k.iq != nullptr && b.v.iq != nullptr) {
+                                k::iqr::gemm_pair_ex(*b.k.iq, *b.v.iq, P.iqr_xq, P.iqr_xs, (int) T, P.kraw, NKV * HD, 0,
+                                                     P.vcur, NKV * HD, 0, cs);
+                            } else {
+                                proj_hn(b.k, P.kraw);
+                                proj_hn(b.v, P.vcur);
+                            }
                         }
                     }
                     if (lr) {
@@ -2676,9 +2895,19 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                            (s.rope_dims == 0 || s.rope_dims == 64 || s.rope_dims == HD) &&
                                            !strata::prefill::prefill_fp32_ref_enabled();
                     if (!fused_i4r) {
-                        // the norm and RoPE take at most 65535 rows a launch: the chunk's heads in token slices
+                        // Use the 3-GPU fused rms_norm_rope_heads kernel for contiguous 1D positions; fall back to
+                        // the 65535-row sliced native kernel for short-prefill graph capture, M-RoPE, or no gamma.
                         auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* out,
                                              int64_t heads, const int32_t* pos) {
+                            const bool can_fused = !fp32_ref && !for_graph && !mrope_custom_ && gamma != nullptr &&
+                                                   (HD == 128 || HD == 256) &&
+                                                   (s.rope_dims == 64 || s.rope_dims == 128 || s.rope_dims == 256) &&
+                                                   s.rope_dims <= HD && in_row >= HD;
+                            if (can_fused) {
+                                k::rms_norm_rope_heads(in, heads * in_row, in_row, gamma, out, heads * HD, T, heads,
+                                                       (int) HD, (int) s.rope_dims, eps, p0, rope_of(b), cs);
+                                return;
+                            }
                             const int64_t per = 65535 / heads;
                             for (int64_t t0 = 0; t0 < T; t0 += per) {
                                 const int n_rows = (int) (std::min(per, T - t0) * heads);
@@ -2772,6 +3001,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     } else {
                         kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs);
                     }
+                    apart(10);   // Q/K/V proj + RoPE + KV append
                     // the prompt attention (prompt_attn: K and V read once a block of queries), else the decode's
                     // kernel: every query reads the cells up to its own; the grid as wide as the chunk's last context (not
                     // the cache's capacity: no graph holds it), as many queries a launch as the scratch takes
@@ -2782,9 +3012,19 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         qsa && twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a]);
                     const k::TwindexRopeArgs tw_rp =
                         use_tw ? k::twindex_make_rope_args(rope_of(b), 64, qsa_bf16_table_, 0) : k::TwindexRopeArgs{};
+                    auto qsa_proj = [&](const W& w, float* dst, int64_t n_out) {
+                        if (!fp32_ref && T >= 16 && w.type == 0 && P.gemm_elems >= N && P.gemm_scratch != nullptr) {
+                            if (x16.data != P.x16 || x16.dtype != ActDtype::FP16 || x16.rot != RotState::None ||
+                                x16.rows != T || x16.cols != N)
+                                f16(P.hn, T, N);
+                            gm.native(P.x16, 0, w.data, dst, T, n_out, N, n_out, /*half_sums=*/false);
+                        } else {
+                            k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.data), dst, n_out, N, n_out, T, cs);
+                        }
+                    };
                     if (qsa && (!qsa_runtime_on_ || pa + T <= qs.idx_top_k)) {
                         const QsaWeights& w = qsa_weights_[(size_t) a];
-                        k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.k.data), P.qsa_raw, 128, N, 128, T, cs);
+                        qsa_proj(w.k, P.qsa_raw, 128);
                         k::native_qsa_indexer_append_batch(P.qsa_raw, T, pa, 0, w.k_norm, eps, qsa_index_[(size_t) a], qs,
                                                            opt_.max_cells, rope_of(b), cs, w.block_norm,
                                                            qsa_bf16_table_);
@@ -2793,8 +3033,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     if (qsa && qsa_runtime_on_ && pa + T > qs.idx_top_k) {
                         const QsaWeights& w = qsa_weights_[(size_t) a];
                         const auto& ib = qsa_index_[(size_t) a];
-                        k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.q.data), P.qsa_query, 512, N, 512, T, cs);
-                        k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.k.data), P.qsa_raw, 128, N, 128, T, cs);
+                        qsa_proj(w.q, P.qsa_query, 512);
+                        qsa_proj(w.k, P.qsa_raw, 128);
                         for (int64_t t = 0; t < T; t += 65535 / 4)
                             k::native_qsa_rms_norm_rope(P.qsa_query + t * 512, 128, w.q_norm,
                                                         P.qsa_query + t * 512, (int) (std::min<int64_t>(65535 / 4, T - t) * 4),
@@ -2803,6 +3043,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                            opt_.max_cells, rope_of(b), cs, w.block_norm,
                                                            qsa_bf16_table_);
                         if (use_tw) twindex_->compress_prompt_chunk(qsa_ord_of_[(size_t) a], pa, T, cs, &tw_rp);
+                        apart(11);   // QSA indexer Q/K proj + append
                         const int64_t blocks = opt_.max_cells / 4 + 1;
                         const int64_t active_blk = std::min<int64_t>((pa + T) / 4 + 1, blocks);
                         const bool staged_tw = use_tw && tw_stage.p != nullptr && active_blk <= tw_stage.blocks &&
@@ -2820,13 +3061,11 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                 twindex_->select(qsa_ord_of_[(size_t) a], ib.dead, P.qsa_query + t * 512, steps, nq,
                                                  2052, true, qs, P.qsa_ids, cs, active_blk, &tw_rp);
                             } else {
-                                // the tiled FP32 scorer (the RX 9060 XT, a 32K prompt: 3% faster)
-                                if (!k::qsa_block_scores_tc(score_pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks,
-                                                            qs, P.qsa_scores, cs, active_blk))
-                                    k::qsa_block_scores(score_pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks, qs,
-                                                        P.qsa_scores, cs, active_blk);
-                                k::qsa_block_topk_with_current(P.qsa_scores, steps, nq, blocks, 2052, qs, P.qsa_ids, cs);
+                                k::qsa_select_prefill_with_current(score_pooled, ib.dead, P.qsa_query + t * 512, steps,
+                                                                   nq, blocks, active_blk, 2052, qs, P.qsa_scores,
+                                                                   P.qsa_ids, cs);
                             }
+                            apart(12);   // QSA block scores + top-k
                             if (twindex_capture_enabled()) {
                                 int64_t qsa_ord = 0;
                                 for (int64_t ja = 0; ja < a; ++ja)
@@ -2848,6 +3087,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                                  sub, cs);
                                 }
                             }
+                            apart(13);   // flash_attn_select per sub-batch
                         }
                     } else {
                         const int64_t cap =
@@ -2871,6 +3111,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         k::native_qsa_gate_apply(P.attn, P.qfull, P.attn32, (int) (T * NH), (int) HD, cs);
                         ao = P.attn32;
                     }
+                    apart(13);   // flash_attn_select / dense attn + FWHT + gate
                     if (b.o.iq != nullptr) {
                         if (can_rad_f16(b.o)) {
                             rad_view(NH * HD);
@@ -2910,6 +3151,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         }
                         if (lr) add_lora(lr->attn_o, ao, NH * HD, P.mix, N, NH * HD, N);
                     }
+                    apart(14);   // O projection
                 }
                 const bool mix_is_16 = mix_dt == prefill::ActDtype::FP16 || mix_dt == prefill::ActDtype::BF16;
                 auto residual_hook = [&](const Block& block, int64_t layer) {
@@ -2933,12 +3175,30 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     }
                     k::add_inplace(P.x, P.moe_out, T * N, cs);
                 };
-                if (!mix_is_16 && !mix_fused_add) steer_block_out(b, T, P.mix, cs);
+                bool mhc_ffn_normed = false;
+                if (!mix_is_16 && !mix_fused_add) steer_block_out(b, T, P.mix, cs, 0);
                 if (mix_fused_add) {
                     // Residual add already fused into `iqr::gemm(..., P.x, N, cs, true)`.
                 } else if (mhc) {
-                    k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
-                    route(b.hc_ffn_fn, b.hc_ffn_bias);
+                    const bool iqr_ffn_here =
+                        (b.gu_all.iq != nullptr || (b.sh_gate.iq != nullptr && b.sh_up.iq != nullptr)) &&
+                        b.sh_down.iq != nullptr;
+                    if (!fp32_ref && T > 8 && (dense_ || b.dense_ffn) && !iqr_ffn_here) {
+                        const bool need_ffn_hn = lr != nullptr || (!hooked && T < dense_native_rows_) ||
+                                                 b.sh_gate.hdmd_block > 0 || b.sh_up.hdmd_block > 0 ||
+                                                 b.prompt_gu.hdmd_block > 0;
+                        k::glm5_hc2_post_route_pre_norm(P.mix, P.g_hs, P.g_post, P.g_comb,
+                                                        static_cast<const float*>(b.hc_ffn_fn.data), b.hc_ffn_bias,
+                                                        1e-6f, (int) s.mhc_iterations, (float) s.mhc_pre_scale,
+                                                        b.post_norm, eps, need_ffn_hn ? P.hn : nullptr, P.x16, nullptr,
+                                                        N, T, cs);
+                        x16 = {P.x16, T, N, N, ActDtype::FP16};
+                        yskn_in_x = nullptr;
+                        mhc_ffn_normed = true;
+                    } else {
+                        k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
+                        route(b.hc_ffn_fn, b.hc_ffn_bias);
+                    }
                 } else if (mix_is_16) {
                     prefill::add_16(prefill::ActSlot{P.x, 0}.bind(prefill::ActDtype::FP32, T, N),
                                     prefill::ActSlot{P.mix, 0}.bind(mix_dt, T, N), cs);
@@ -3029,34 +3289,26 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                              eps, 0.0f, P.iqr_xq, P.iqr_xs, lr ? P.hn : nullptr,
                                                              iqr_mode, cs);
                             }
-                            const bool iqr_bf16_act = !fp32_ref && !(lr != nullptr && lr->mlp_up.a != nullptr) && !has_down_lora;
-                            if (iqr_bf16_act) {
-                                if (b.gu_all.iq != nullptr) {
-                                    auto* gu_bf16 = reinterpret_cast<uint16_t*>(P.sh_gate);
-                                    k::iqr::gemm_bf16(*b.gu_all.iq, P.iqr_xq, P.iqr_xs, (int) T, gu_bf16, 2 * df, cs);
-                                    k::iqr::gated_had_quant_i8_bf16(gu_bf16, nullptr, (int) T, (int) df,
-                                                                    k::iqr::ActMode::SiLU, P.iqr_xq, P.iqr_xs, nullptr,
-                                                                    iqr_mode, cs);
-                                } else {
-                                    auto* g_bf16 = reinterpret_cast<uint16_t*>(P.sh_gate);
-                                    auto* u_bf16 = reinterpret_cast<uint16_t*>(P.sh_up);
-                                    k::iqr::gemm_bf16(*b.sh_gate.iq, P.iqr_xq, P.iqr_xs, (int) T, g_bf16, df, cs);
-                                    k::iqr::gemm_bf16(*b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T, u_bf16, df, cs);
-                                    k::iqr::gated_had_quant_i8_bf16(g_bf16, u_bf16, (int) T, (int) df,
-                                                                    k::iqr::ActMode::SiLU, P.iqr_xq, P.iqr_xs, nullptr,
-                                                                    iqr_mode, cs);
-                                }
-                            } else if (b.gu_all.iq != nullptr) {
+                            // Keep FFN gate/up outputs in FP32 before SiLU + FWHT + INT8 quantization to avoid BF16
+                            // double-rounding (matching prefill.cpp's shared-expert precision contract).
+                            if (b.gu_all.iq != nullptr) {
                                 k::iqr::gemm(*b.gu_all.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, 2 * df, cs);
                                 if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_gate + df, 2 * df, N, df);
                                 k::iqr::gated_had_quant_i8(P.sh_gate, nullptr, (int) T, (int) df, k::iqr::ActMode::SiLU,
-                                                           P.iqr_xq, P.iqr_xs, has_down_lora ? P.gu : nullptr, iqr_mode, cs);
+                                                           P.iqr_xq, P.iqr_xs, has_down_lora ? P.gu : nullptr, iqr_mode,
+                                                           cs, b.sh_down.iq->form.rotated);
                             } else {
-                                k::iqr::gemm(*b.sh_gate.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, df, cs);
-                                k::iqr::gemm(*b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_up, df, cs);
-                                if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
+                                if (!fp32_ref && !(lr != nullptr && lr->mlp_up.a != nullptr)) {
+                                    k::iqr::gemm_pair_ex(*b.sh_gate.iq, *b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T,
+                                                         P.sh_gate, df, 0, P.sh_up, df, 0, cs);
+                                } else {
+                                    k::iqr::gemm(*b.sh_gate.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, df, cs);
+                                    k::iqr::gemm(*b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_up, df, cs);
+                                    if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
+                                }
                                 k::iqr::gated_had_quant_i8(P.sh_gate, P.sh_up, (int) T, (int) df, k::iqr::ActMode::SiLU,
-                                                           P.iqr_xq, P.iqr_xs, has_down_lora ? P.gu : nullptr, iqr_mode, cs);
+                                                           P.iqr_xq, P.iqr_xs, has_down_lora ? P.gu : nullptr, iqr_mode,
+                                                           cs, b.sh_down.iq->form.rotated);
                             }
                             k::iqr::gemm(*b.sh_down.iq, P.iqr_xq, P.iqr_xs, (int) T, fused_add ? P.x : P.moe_out, N, cs,
                                          fused_add);
@@ -3069,7 +3321,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                 prefill::ActSlot{P.moe_out, 0}.bind(ffn_out_dt, T, N), cs);
                             } else {
                                 if (has_down_lora) add_lora(lr->mlp_down, P.gu, df, P.moe_out, N, df, N);
-                                steer_block_out(b, T, P.moe_out, cs);
+                                steer_block_out(b, T, P.moe_out, cs, 1);
                                 if (mhc) {
                                     k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                                     if (s.physical_layer(l) == s.mhc_end - 1) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
@@ -3090,8 +3342,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         unbind_block(l);
                         continue;
                     }
-                    k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
-                    f16(P.hn, T, N);
+                    if (!mhc_ffn_normed) {
+                        k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
+                        f16(P.hn, T, N);
+                    }
                     const W& gu = plamo_ ? b.gu_all : b.prompt_gu;
                     const bool packed_gu = can_combine(gu) && gu.n_out == 2 * df && df <= FS;
                     if (blk_16) {
@@ -3170,7 +3424,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (lr && lr->mlp_down.a) add_lora(lr->mlp_down, P.sh_gate, df, P.moe_out, N, df, N);
                         hook(ProductHook::kDown, b.sh_down, P.x16, P.moe_out);
                     }
-                    steer_block_out(b, T, P.moe_out, cs);
+                    steer_block_out(b, T, P.moe_out, cs, 1);
                     if (mhc) {
                         k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                         if (s.physical_layer(l) == s.mhc_end - 1) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
@@ -3198,8 +3452,11 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 f16(P.hn, T, N);
                 const bool gated_sh = has_shared_ && s.shared_expert_gated;
                 if (has_shared_) {
-                    proj_hn(b.sh_gate, P.sh_gate);
-                    proj_hn(b.sh_up, P.sh_up);
+                    if (!(!fp32_ref && !hooked && lr == nullptr && b.sh_gate.iq != nullptr && b.sh_up.iq != nullptr &&
+                          gm.iqr_pair(P.x16, *b.sh_gate.iq, *b.sh_up.iq, P.sh_gate, FS, 0, P.sh_up, FS, 0, T))) {
+                        proj_hn(b.sh_gate, P.sh_gate);
+                        proj_hn(b.sh_up, P.sh_up);
+                    }
                     if (gated_sh) k::f32_gemm_rows(P.hn, N, b.sh_gate_inp, P.sh_g, 1, N, 1, T, cs);
                 }
                 // the routed experts grouped by expert (prompt_routed), into parts in routing order
@@ -3218,7 +3475,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 }
                 k::native_moe_combine_multi(P.parts, P.w, has_shared_ ? P.shared : nullptr, P.moe_out, N, K, (int) T,
                                             cs, gated_sh ? P.sh_g : nullptr);
-                steer_block_out(b, T, P.moe_out, cs);
+                steer_block_out(b, T, P.moe_out, cs, 1);
                 add_ffn_out();
                 steer(b, T, P.x, cs);
                 tap_rows(l, P.x, 1, T, p0, false, cs);
@@ -3565,6 +3822,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
         std::fprintf(stderr, "xestrata plain: the GDN layers: in-projections %.1f ms, alpha and beta %.1f, gates and conv %.1f, "
                              "recurrence %.1f, out-projection %.1f\n", stage_ms[5], stage_ms[6], stage_ms[7], stage_ms[8],
                      stage_ms[9]);
+    if (profile && stage_ms[4] > 0.0)
+        std::fprintf(stderr, "xestrata plain: the attention layers: qkv+kv %.1f ms, idx_proj %.1f, qsa_select %.1f, "
+                             "attn+gate %.1f, o_proj %.1f\n", stage_ms[10], stage_ms[11], stage_ms[12], stage_ms[13],
+                     stage_ms[14]);
     if (profile)
         std::fprintf(stderr, "xestrata plain: prompt experts not in VRAM %lld, of them on the CPU %lld (%lld rows)\n",
                      (long long) miss_n, (long long) cpu_n, (long long) cpu_rows);
@@ -3660,21 +3921,31 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
     int64_t S = choose_in(room, r_dev);
     bool lm_borrowed = false;
     int64_t lm_borrow_lo = -1, lm_borrow_hi = -1;
+    auto contiguous_with_tail = [&](int64_t lo, int64_t hi) -> bool {
+        if (lo < 0 || hi <= lo) return false;
+        const uint8_t* p0 = cache_.device_slot((int32_t) lo);
+        const uint8_t* p1 = cache_.device_slot((int32_t) (hi - 1));
+        if (p0 == nullptr || p1 == nullptr || p1 < p0) return false;
+        return (uint64_t) (p1 - p0) == (uint64_t) (cache_.bytes_of(hi - 1) - cache_.bytes_of(lo));
+    };
     auto try_borrow = [&]() -> bool {
         const uint64_t* off = cache_.slot_offsets();
         const int64_t n_slots = cache_.slots();
         if (off == nullptr || n_slots < 2 || borrow_first_ < 0) return false;
         const int64_t hi = borrow_first_;
-        const int64_t lo_min = lend_lowest(n_slots);
+        int64_t lo_min = lend_lowest(n_slots);
         if (hi <= lo_min) return false;
-        const int64_t avail = (int64_t) (off[hi] - off[lo_min]);
+        while (lo_min < hi && !contiguous_with_tail(lo_min, hi)) ++lo_min;
+        if (hi <= lo_min) return false;
+        const int64_t avail = cache_.bytes_of(hi) - cache_.bytes_of(lo_min);
         bool rd = false;
         const int64_t sb = choose_in(avail, rd);
         if (sb <= 0) return false;
         const uint64_t need = dev_bytes(sb, rd);
         int64_t lo = hi;
-        while (lo > lo_min && off[hi] - off[lo] < need) --lo;
-        if (off[hi] - off[lo] < need) return false;
+        while (lo > lo_min && (uint64_t) (cache_.bytes_of(hi) - cache_.bytes_of(lo)) < need) --lo;
+        if ((uint64_t) (cache_.bytes_of(hi) - cache_.bytes_of(lo)) < need || !contiguous_with_tail(lo, hi))
+            return false;
         S = sb;
         r_dev = rd;
         lm_borrow_lo = lo;
@@ -3705,10 +3976,9 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
     }
     if (lm_borrowed) {
         // Re-tighten borrowed slot count to the final S (possibly shrunk by even splitting).
-        const uint64_t* off = cache_.slot_offsets();
         const uint64_t need = dev_bytes(S, r_dev);
         int64_t lo = lm_borrow_hi;
-        while (lo > lm_borrow_lo && off[lm_borrow_hi] - off[lo] < need) --lo;
+        while (lo > lm_borrow_lo && (uint64_t) (cache_.bytes_of(lm_borrow_hi) - cache_.bytes_of(lo)) < need) --lo;
         lm_borrow_lo = lo;
         for (int64_t l = 0; l < n_moe_; ++l)
             for (int64_t e = 0; e < E; ++e) {
@@ -3949,7 +4219,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             return false;
                         }
                         const Block& prev_b = blocks_[(size_t) (l - 1)];
-                        steer_block_out(prev_b, T, lm_acc + t0 * N, cs);
+                        steer_block_out(prev_b, T, lm_acc + t0 * N, cs, 1);
                         k::add_inplace(P.x, lm_acc + t0 * N, T * N, cs);
                         steer(prev_b, T, P.x, cs);
                     }
@@ -4134,6 +4404,15 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         if (!fused_i4r) {
                             auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* dst,
                                                  int64_t heads, const int32_t* pos_d) {
+                                const bool can_fused = !fp32_ref && !mrope_custom_ && gamma != nullptr &&
+                                                       (HD == 128 || HD == 256) &&
+                                                       (s.rope_dims == 64 || s.rope_dims == 128 || s.rope_dims == 256) &&
+                                                       s.rope_dims <= HD && in_row >= HD;
+                                if (can_fused) {
+                                    k::rms_norm_rope_heads(in, heads * in_row, in_row, gamma, dst, heads * HD, T, heads,
+                                                           (int) HD, (int) s.rope_dims, eps, p0, rope_of(b), cs);
+                                    return;
+                                }
                                 const int64_t per = 65535 / heads;
                                 for (int64_t rt = 0; rt < T; rt += per)
                                     k::native_qsa_rms_norm_rope(in + rt * heads * in_row, (int) in_row, gamma,
@@ -4219,9 +4498,19 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             qsa && twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a]);
                         const k::TwindexRopeArgs tw_rp =
                             use_tw ? k::twindex_make_rope_args(rope_of(b), 64, qsa_bf16_table_, 0) : k::TwindexRopeArgs{};
+                        auto qsa_proj_lm = [&](const W& w, float* dst, int64_t n_out) {
+                            if (!fp32_ref && T >= 16 && w.type == 0 && P.gemm_elems >= N && P.gemm_scratch != nullptr) {
+                                if (x16.data != P.x16 || x16.dtype != ActDtype::FP16 || x16.rot != RotState::None ||
+                                    x16.rows != T || x16.cols != N)
+                                    f16(P.hn, T, N);
+                                gm.native(P.x16, 0, w.data, dst, T, n_out, N, n_out, /*half_sums=*/false);
+                            } else {
+                                k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.data), dst, n_out, N, n_out, T, cs);
+                            }
+                        };
                         if (qsa && (!qsa_runtime_on_ || pa + T <= qs.idx_top_k)) {
                             const QsaWeights& w = qsa_weights_[(size_t) a];
-                            k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.k.data), P.qsa_raw, 128, N, 128, T, cs);
+                            qsa_proj_lm(w.k, P.qsa_raw, 128);
                             k::native_qsa_indexer_append_batch(P.qsa_raw, T, pa, 0, w.k_norm, eps, qsa_index_[(size_t) a],
                                                                qs, opt_.max_cells, rope_of(b), cs, w.block_norm,
                                                                qsa_bf16_table_);
@@ -4230,8 +4519,8 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         if (qsa && qsa_runtime_on_ && pa + T > qs.idx_top_k) {
                             const QsaWeights& w = qsa_weights_[(size_t) a];
                             const auto& ib = qsa_index_[(size_t) a];
-                            k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.q.data), P.qsa_query, 512, N, 512, T, cs);
-                            k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.k.data), P.qsa_raw, 128, N, 128, T, cs);
+                            qsa_proj_lm(w.q, P.qsa_query, 512);
+                            qsa_proj_lm(w.k, P.qsa_raw, 128);
                             for (int64_t t = 0; t < T; t += 65535 / 4)
                                 k::native_qsa_rms_norm_rope(P.qsa_query + t * 512, 128, w.q_norm,
                                                             P.qsa_query + t * 512,
@@ -4259,11 +4548,9 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                     twindex_->select(qsa_ord_of_[(size_t) a], ib.dead, P.qsa_query + t * 512, steps, nq,
                                                      2052, true, qs, P.qsa_ids, cs, active_blk, &tw_rp);
                                 } else {
-                                    if (!k::qsa_block_scores_tc(score_pooled, ib.dead, P.qsa_query + t * 512, steps, nq,
-                                                                blocks, qs, P.qsa_scores, cs, active_blk))
-                                        k::qsa_block_scores(score_pooled, ib.dead, P.qsa_query + t * 512, steps, nq,
-                                                            blocks, qs, P.qsa_scores, cs, active_blk);
-                                    k::qsa_block_topk_with_current(P.qsa_scores, steps, nq, blocks, 2052, qs, P.qsa_ids, cs);
+                                    k::qsa_select_prefill_with_current(score_pooled, ib.dead, P.qsa_query + t * 512,
+                                                                       steps, nq, blocks, active_blk, 2052, qs,
+                                                                       P.qsa_scores, P.qsa_ids, cs);
                                 }
                                 if (!k::flash_attn_select(P.qcur + t * NH * HD, pools, P.qsa_ids, steps, 2052, qs,
                                                           P.attn + t * NH * HD, nq, cs, attn_scratch_, scratch_b)) {
@@ -4318,7 +4605,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                     }
 
                     const bool mix_is_16 = mix_dt == prefill::ActDtype::FP16 || mix_dt == prefill::ActDtype::BF16;
-                    if (!mix_is_16) steer_block_out(b, T, P.mix, cs);
+                    if (!mix_is_16) steer_block_out(b, T, P.mix, cs, 0);
                     if (mix_is_16) {
                         prefill::add_16(prefill::ActSlot{P.x, 0}.bind(prefill::ActDtype::FP32, T, N),
                                         prefill::ActSlot{P.mix, 0}.bind(mix_dt, T, N), cs);
@@ -4348,8 +4635,11 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                     (int) moe_ced_native_k_eff(), 0.0f);
                     if (has_shared_) {
                         f16(P.hn, T, N);
-                        proj_hn(b.sh_gate, P.sh_gate);
-                        proj_hn(b.sh_up, P.sh_up);
+                        if (!(!fp32_ref && b.sh_gate.iq != nullptr && b.sh_up.iq != nullptr &&
+                              gm.iqr_pair(P.x16, *b.sh_gate.iq, *b.sh_up.iq, P.sh_gate, FS, 0, P.sh_up, FS, 0, T))) {
+                            proj_hn(b.sh_gate, P.sh_gate);
+                            proj_hn(b.sh_up, P.sh_up);
+                        }
                         k::f32_gemm_rows(P.hn, N, b.sh_gate_inp, P.sh_g, 1, N, 1, T, cs);
                         prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, FS);
                         yskn_in_x = nullptr;
@@ -4636,28 +4926,36 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         k::iq_gemm_grouped_f16(f.d_type, P.h16, ddn.data(), 0, out_buf, N, d_bounds + gp.b_at, ngx,
                                                gp.maxr, N, FF, cs);
                     } else {
-                        for (int q = 0; q < ngx; ++q) {
-                            const size_t j = gp.j0 + (size_t) q;
-                            const uint8_t* blob = guard.h_wtab[j];
-                            uint16_t* dq = P.dq_gu + (size_t) q * P.gu_elems;
-                            uint16_t* dqd = P.dq_d + (size_t) q * P.d_elems;
-                            if (lay.mixed()) {
-                                const auto& ef = lay.format(ml, ents[j].e);
-                                k::Bih3R1q2Layer bl;
-                                bl.n_embd = (int) ef.n_embd; bl.n_ff = (int) ef.n_ff;
-                                std::memcpy(bl.p2, ef.p2, sizeof bl.p2);
-                                k::bih3_r1q2_dequant_f16(bl, blob, ef.gu_type - 180, ef.d_type - 180, dq, dqd, cs);
-                            } else if (il) {
-                                k::iq_dequant_expert_f16(f.gu_type, blob, blob + f.up_off, FF, N, dq, f.d_type,
-                                                         blob + f.down_off, dqd, cs);
-                            } else {
-                                if (k::cpu::native_mixed_gu(f)) {
-                                    k::dequant_f16(f.gu_type, blob, 0, FF, N, dq, cs);
-                                    k::dequant_f16(f.up_type, blob + f.up_off, 0, FF, N, dq + FF * N, cs);
+                        if (!lay.mixed() && il && ngx <= k::kIqDequantBatchMax) {
+                            const void* batch_blobs[k::kIqDequantBatchMax];
+                            for (int q = 0; q < ngx; ++q) batch_blobs[q] = guard.h_wtab[gp.j0 + (size_t) q];
+                            k::iq_dequant_experts_f16_batch_host(f.gu_type, f.d_type, batch_blobs, ngx, f.up_off,
+                                                                 f.down_off, FF, N, P.dq_gu, P.gu_elems, P.dq_d,
+                                                                 P.d_elems, cs);
+                        } else {
+                            for (int q = 0; q < ngx; ++q) {
+                                const size_t j = gp.j0 + (size_t) q;
+                                const uint8_t* blob = guard.h_wtab[j];
+                                uint16_t* dq = P.dq_gu + (size_t) q * P.gu_elems;
+                                uint16_t* dqd = P.dq_d + (size_t) q * P.d_elems;
+                                if (lay.mixed()) {
+                                    const auto& ef = lay.format(ml, ents[j].e);
+                                    k::Bih3R1q2Layer bl;
+                                    bl.n_embd = (int) ef.n_embd; bl.n_ff = (int) ef.n_ff;
+                                    std::memcpy(bl.p2, ef.p2, sizeof bl.p2);
+                                    k::bih3_r1q2_dequant_f16(bl, blob, ef.gu_type - 180, ef.d_type - 180, dq, dqd, cs);
+                                } else if (il) {
+                                    k::iq_dequant_expert_f16(f.gu_type, blob, blob + f.up_off, FF, N, dq, f.d_type,
+                                                             blob + f.down_off, dqd, cs);
                                 } else {
-                                    k::dequant_f16(f.gu_type, blob, 0, 2 * FF, N, dq, cs);
+                                    if (k::cpu::native_mixed_gu(f)) {
+                                        k::dequant_f16(f.gu_type, blob, 0, FF, N, dq, cs);
+                                        k::dequant_f16(f.up_type, blob + f.up_off, 0, FF, N, dq + FF * N, cs);
+                                    } else {
+                                        k::dequant_f16(f.gu_type, blob, 0, 2 * FF, N, dq, cs);
+                                    }
+                                    k::dequant_f16(f.d_type, blob + f.down_off, 0, N, FF, dqd, cs);
                                 }
-                                k::dequant_f16(f.d_type, blob + f.down_off, 0, N, FF, dqd, cs);
                             }
                         }
                         prefill::gather_rows16(lm_hn16, d_row_tok + gp.r0, P.xs16, gp.nr, N, cs);

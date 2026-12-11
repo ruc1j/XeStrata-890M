@@ -1,13 +1,16 @@
+# SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-# SPDX-License-Identifier: LGPL-3.0-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 """Starting and ending the engines that communicate over lines."""
 import subprocess
+
+from serve import lifeline
 
 
 def popen(what: str, args: list, **kw):
     """Explain Windows' application-control refusal instead of a bare OSError."""
     try:
-        return subprocess.Popen(args, **kw)
+        return lifeline.popen(args, **kw)
     except OSError as e:
         if getattr(e, "winerror", None) in (4551, 1260):
             raise OSError(f"Windows blocked {what} ({args[0]}): Smart App Control, or an application-control policy, "

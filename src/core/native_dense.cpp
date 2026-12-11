@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2026 hiruhiru2005
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/native_dense.hpp"
 #include "strata/core/mapped_pages.hpp"
 #include "strata/core/run_manifest.hpp"
+#include "strata/core/startup_staging_pool.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/cpu/pinned_copy.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
@@ -18,6 +21,7 @@
 #include "strata/core/runtime.hpp"
 #include "strata/platform/env.hpp"
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <vector>
 #include <cstring>
@@ -32,11 +36,263 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <thread>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace strata::core {
 namespace {
 std::map<std::string, DenseNqEntry> g_dense_nq;
 std::string g_dense_nq_file;
+
+struct DenseUploadJob {
+    const uint8_t* src = nullptr;
+    void* dst = nullptr;
+    uint64_t bytes = 0;
+    uint8_t post_op = 0;   // 0 none, 1 Q6_K rows, 2 Q8_0 rows
+    int ne0 = 0;
+    int ne1 = 0;
+    const uint8_t* release_src = nullptr;
+    size_t release_bytes = 0;
+};
+
+inline void dense_cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+}
+
+bool dense_pipeline_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = strata::env_get("DENSE_PIPELINE");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
+void enqueue_dense_post_op(const DenseUploadJob& j, sycl::queue& compute) {
+    if (j.post_op == 1)
+        strata::kernels::native_q6_k_to_rows(j.dst, j.ne0, j.ne1, &compute);
+    else if (j.post_op == 2)
+        strata::kernels::native_q8_0_to_rows(j.dst, j.ne0, j.ne1, &compute);
+}
+
+bool run_dense_upload_serial(const std::vector<DenseUploadJob>& jobs, sycl::queue& compute, std::string& err) {
+    for (const DenseUploadJob& j : jobs) {
+        if (j.bytes > 0 && !strata::gpu::copy(j.dst, j.src, (size_t) j.bytes)) {
+            err = std::string("native dense upload: ") + strata::gpu::last_error();
+            return false;
+        }
+        if (j.release_src != nullptr && j.release_bytes > 0)
+            strata::core::release_mapped_pages(j.release_src, j.release_bytes);
+        enqueue_dense_post_op(j, compute);
+    }
+    return true;
+}
+
+bool run_dense_upload_pipeline(const std::vector<DenseUploadJob>& jobs, sycl::queue& compute, std::string& err) {
+    if (jobs.empty()) return true;
+    if (!dense_pipeline_enabled() || jobs.size() < 2) return run_dense_upload_serial(jobs, compute, err);
+
+    uint64_t max_bytes = 0;
+    for (const DenseUploadJob& j : jobs) max_bytes = std::max(max_bytes, j.bytes);
+    if (max_bytes == 0) return true;
+
+    size_t chunk = 4u << 20;
+    if (max_bytes < chunk) chunk = std::max<size_t>(64u << 10, (size_t) ((max_bytes + 4095u) & ~uint64_t{4095}));
+    const size_t stride = (chunk + 63u) & ~size_t{63};
+
+    // Plan chunks in ascending source address (= file offset) order, never crossing a tensor.
+    std::vector<uint32_t> order;
+    order.reserve(jobs.size());
+    for (uint32_t i = 0; i < (uint32_t) jobs.size(); ++i)
+        if (jobs[i].bytes > 0) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return jobs[a].src < jobs[b].src; });
+
+    struct Chunk {
+        uint32_t pos = 0;
+        uint64_t off = 0;
+        uint64_t len = 0;
+    };
+    std::vector<Chunk> chunks;
+    std::vector<uint64_t> remaining(jobs.size(), 0);
+    for (uint32_t pos : order) {
+        const DenseUploadJob& j = jobs[pos];
+        for (uint64_t at = 0; at < j.bytes; at += chunk) {
+            const uint64_t len = std::min<uint64_t>(chunk, j.bytes - at);
+            chunks.push_back({pos, at, len});
+            ++remaining[pos];
+        }
+    }
+    const int64_t N = (int64_t) chunks.size();
+    if (N < 2) return run_dense_upload_serial(jobs, compute, err);
+
+    struct Guard {
+        void* slab = nullptr;
+        bool owns_s = false;
+        std::vector<strata::gpu::Event*> evs;
+        bool owns_e = false;
+        bool dma_issued = false;
+        ~Guard() {
+            if (dma_issued) (void) strata::gpu::stream_sync(nullptr);
+            if (owns_e)
+                for (strata::gpu::Event* e : evs)
+                    if (e != nullptr) strata::gpu::event_destroy(e);
+            if (owns_s && slab != nullptr) strata::gpu::free(slab);
+        }
+    } guard;
+    size_t S = 0;
+
+    if (StartupStagingPool* pool = StartupStagingPool::active_for_current_device();
+        pool != nullptr && pool->slab_bytes() > 64u) {
+        const size_t fit = (pool->slab_bytes() - 64u) / stride;
+        const size_t ev_fit = pool->events().size();
+        if (fit >= 4 && ev_fit >= 4) {
+            S = std::min<size_t>({fit, ev_fit, (size_t) N, size_t{16}});
+            guard.slab = pool->slab();
+            guard.evs.assign(pool->events().begin(), pool->events().begin() + (std::ptrdiff_t) S);
+        }
+    }
+
+    if (S == 0) {
+        const size_t want_s = std::min<size_t>((size_t) N, size_t{16});
+        for (size_t try_s = want_s; try_s >= 4; try_s /= 2) {
+            if (try_s <= (std::numeric_limits<size_t>::max() - 64u) / stride &&
+                strata::gpu::alloc_host(&guard.slab, try_s * stride + 64u)) {
+                guard.owns_s = true;
+                S = try_s;
+                break;
+            }
+        }
+        if (S >= 4) {
+            guard.evs.reserve(S);
+            guard.owns_e = true;
+            for (size_t i = 0; i < S; ++i) {
+                strata::gpu::Event* ev = nullptr;
+                if (!strata::gpu::event_create(&ev, false)) break;
+                guard.evs.push_back(ev);
+            }
+            if (guard.evs.size() < S) S = 0;
+        }
+    }
+    if (S < 4) return run_dense_upload_serial(jobs, compute, err);
+
+    uint8_t* const stage_base =
+        reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(guard.slab) + 63u) & ~uintptr_t{63});
+    auto& events = guard.evs;
+    const int64_t Si = (int64_t) S;
+    const int64_t F = std::clamp<int64_t>(Si / 2, 2, Si - 2);
+    const int64_t B = std::clamp<int64_t>(2, 1, std::min<int64_t>(F, Si - F + 1));
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t W = std::min<size_t>((size_t) std::clamp(hw / 4u, 2u, 4u), (size_t) N);
+
+    std::vector<std::atomic<int64_t>> ticket(S), filled(S);
+    for (size_t s = 0; s < S; ++s) {
+        ticket[s].store((int64_t) s, std::memory_order_relaxed);
+        filled[s].store(-1, std::memory_order_relaxed);
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<int64_t> next_k{0};
+
+    struct WorkerJoin {
+        std::atomic<bool>& stop_flag;
+        std::vector<std::thread> threads;
+        ~WorkerJoin() {
+            stop_flag.store(true, std::memory_order_release);
+            for (std::thread& t : threads)
+                if (t.joinable()) t.join();
+        }
+    } wjoin{stop, {}};
+
+    auto worker = [&]() {
+        for (;;) {
+            const int64_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+            if (k >= N || stop.load(std::memory_order_acquire)) return;
+            const size_t s = (size_t) (k % Si);
+            for (unsigned spin = 0; ticket[s].load(std::memory_order_acquire) != k; ++spin) {
+                if (stop.load(std::memory_order_acquire)) return;
+                if (spin < 64) dense_cpu_pause();
+                else std::this_thread::yield();
+            }
+            const Chunk& c = chunks[(size_t) k];
+            const DenseUploadJob& j = jobs[c.pos];
+            strata::kernels::cpu::copy_to_pinned(stage_base + s * stride, j.src + c.off, (size_t) c.len, true);
+            filled[s].store(k, std::memory_order_release);
+        }
+    };
+    wjoin.threads.reserve(W);
+    for (size_t i = 0; i < W; ++i) wjoin.threads.emplace_back(worker);
+
+    std::vector<bool> has_ev(S, false);
+    int64_t next_rel = 0;
+    for (int64_t k = 0; k < N; ++k) {
+        const size_t s = (size_t) (k % Si);
+        for (unsigned spin = 0; filled[s].load(std::memory_order_acquire) != k; ++spin) {
+            if (spin < 64) dense_cpu_pause();
+            else std::this_thread::yield();
+        }
+        const Chunk& c = chunks[(size_t) k];
+        const DenseUploadJob& j = jobs[c.pos];
+        guard.dma_issued = true;
+        if (!strata::gpu::copy_async(static_cast<uint8_t*>(j.dst) + c.off, stage_base + s * stride, (size_t) c.len,
+                                     nullptr)) {
+            err = std::string("native dense pipeline upload: ") + strata::gpu::last_error();
+            return false;
+        }
+        const bool is_tail = (B == 1) || (k % B == B - 1) || (k == N - 1);
+        if (is_tail) {
+            if (!strata::gpu::event_record(events[s], nullptr)) {
+                err = std::string("native dense pipeline event: ") + strata::gpu::last_error();
+                return false;
+            }
+            has_ev[s] = true;
+        }
+        if (--remaining[c.pos] == 0) {
+            if (j.release_src != nullptr && j.release_bytes > 0)
+                strata::core::release_mapped_pages(j.release_src, j.release_bytes);
+            enqueue_dense_post_op(j, compute);
+        }
+        if (k + 1 >= F) {
+            const int64_t done_k = k + 1 - F;
+            if (B == 1) {
+                const size_t ds = (size_t) (done_k % Si);
+                if (has_ev[ds]) {
+                    if (!strata::gpu::event_sync(events[ds])) {
+                        err = std::string("native dense pipeline wait: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    has_ev[ds] = false;
+                }
+                ticket[ds].store(done_k + Si, std::memory_order_release);
+                next_rel = done_k + 1;
+            } else {
+                while (next_rel <= done_k) {
+                    const int64_t tail = std::min<int64_t>(next_rel + B - 1, N - 1);
+                    if (tail > done_k) break;
+                    const size_t ts = (size_t) (tail % Si);
+                    if (has_ev[ts]) {
+                        if (!strata::gpu::event_sync(events[ts])) {
+                            err = std::string("native dense pipeline wait: ") + strata::gpu::last_error();
+                            return false;
+                        }
+                        has_ev[ts] = false;
+                    }
+                    for (int64_t kk = next_rel; kk <= tail; ++kk)
+                        ticket[(size_t) (kk % Si)].store(kk + Si, std::memory_order_release);
+                    next_rel = tail + 1;
+                }
+            }
+        }
+    }
+    if (!strata::gpu::stream_sync(nullptr)) {
+        err = std::string("native dense pipeline sync: ") + strata::gpu::last_error();
+        return false;
+    }
+    guard.dma_issued = false;
+    return true;
+}
 }
 
 bool dense_nq_init(const std::string& pack_dir, std::string& err) {
@@ -146,9 +402,32 @@ bool hc_q8_name(const std::string& name) {
     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;
     if (name.rfind("blk.", 0) != 0) return false;
     static const char* suffixes[] = {".hc_attn_down.weight", ".hc_attn_up.weight", ".hc_ffn_down.weight",
-                                     ".hc_ffn_up.weight"};
+                                     ".hc_ffn_up.weight", ".hc_attn_down_inject.weight", ".hc_ffn_down_inject.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
+}
+std::string hc_q8_canonical_name(const std::string& name) {
+    if (name.ends_with(".hc_attn_down_inject.weight"))
+        return name.substr(0, name.size() - std::strlen("down_inject.weight")) + "down.weight";
+    if (name.ends_with(".hc_ffn_down_inject.weight"))
+        return name.substr(0, name.size() - std::strlen("down_inject.weight")) + "down.weight";
+    return name;
+}
+bool is_fused_qkv_gate(const std::string& name) {
+    return name.rfind("blk.", 0) == 0 && name.ends_with(".attn_qkv_gate.weight");
+}
+int64_t gguf_trunk_layers(const strata::GgufFile& g) {
+    const auto* bc = g.get("qwen4exp.block_count");
+    if (!bc || bc->u == 0) return -1;
+    const auto* nn = g.get("qwen4exp.nextn_predict_layers");
+    const uint64_t nextn = nn ? nn->u : 0;
+    return bc->u > nextn ? (int64_t) (bc->u - nextn) : (int64_t) bc->u;
+}
+bool in_trunk(const std::string& name, int64_t trunk_layers) {
+    if (trunk_layers <= 0 || name.rfind("blk.", 0) != 0) return true;
+    char* end = nullptr;
+    const long l = std::strtol(name.c_str() + 4, &end, 10);
+    return end == nullptr || *end != '.' || (l >= 0 && l < trunk_layers);
 }
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
@@ -157,7 +436,7 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     // fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
-    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".attn_qkv_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
         ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
@@ -224,6 +503,8 @@ bool hc_q8_faster(const WeightTable& table, const std::vector<std::pair<WeightRe
             copy_of(up) == nullptr)
             continue;
         strata::kernels::FusedGrArgs w;
+        w.n_embd = (int) (down->ne0 / 4);
+        w.hc_lr = (int) down->ne1;
         w.w_norm = static_cast<const float*>(norm->data);
         w.w_down = static_cast<const uint16_t*>(down->data);
         w.w_up = static_cast<const uint16_t*>(up->data);
@@ -261,12 +542,23 @@ bool hc_q8_faster(const WeightTable& table, const std::vector<std::pair<WeightRe
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
+        int64_t trunk_layers = -1;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
+            if (trunk_layers < 0) trunk_layers = gguf_trunk_layers(gguf);
+            for (const auto& tensor : gguf.tensors()) {
+                if (!in_trunk(tensor.name, trunk_layers)) continue;
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported((int) tensor.type) &&
-                    tensor.shape.size() == 2)
-                    out.insert(tensor.name);
+                    tensor.shape.size() == 2) {
+                    if (is_fused_qkv_gate(tensor.name)) {
+                        const std::string pfx = tensor.name.substr(0, tensor.name.size() - std::strlen("attn_qkv_gate.weight"));
+                        out.insert(pfx + "attn_qkv.weight");
+                        out.insert(pfx + "attn_gate.weight");
+                    } else {
+                        out.insert(tensor.name);
+                    }
+                }
+            }
         }
         return true;
     } catch (const std::exception& error) {
@@ -282,9 +574,12 @@ bool NativeDense::layer_bytes(const std::vector<std::string>& shards, bool inclu
     per_layer.assign((size_t) std::max<int64_t>(n_layers, 0), 0);
     shared = 0;
     try {
+        int64_t trunk_layers = -1;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            if (trunk_layers < 0) trunk_layers = gguf_trunk_layers(gguf);
             for (const auto& tensor : gguf.tensors()) {
+                if (!in_trunk(tensor.name, trunk_layers)) continue;
                 if (!eligible(tensor, include_ple_key) || tensor.shape.size() != 2 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] > INT_MAX)
                     continue;
@@ -484,6 +779,270 @@ const uint16_t* hc_bf16_view(const WeightRef* w, int slot, void* stream) {
     return dst;
 }
 
+bool NativeDense::load_hc_q8_from_host(const std::vector<HcHostRow>& rows, WeightTable& table, std::string& err) {
+    if (!hc_q8_requested() || rows.empty()) return true;
+    try {
+        sycl::queue& compute = strata::core::Runtime::get().compute();
+        std::vector<const HcHostRow*> valid;
+        valid.reserve(rows.size());
+        uint64_t need_total = 0;
+        uint64_t largest_bf16 = 0;
+        for (const auto& r : rows) {
+            if (r.name.rfind("blk.", 0) != 0 || !in_range(r.name) || !hc_q8_name(r.name) || r.bf16 == nullptr)
+                continue;
+            if (r.ne0 <= 0 || r.ne1 <= 0 || r.ne0 > INT_MAX || r.ne1 > INT_MAX ||
+                !strata::kernels::native_q8_0_rows_ok((int) r.ne0))
+                continue;
+            const uint64_t elems = (uint64_t) r.ne0 * (uint64_t) r.ne1;
+            const uint64_t b = elems / 32 * 34;
+            need_total += (b + 255) & ~uint64_t{255};
+            largest_bf16 = (std::max)(largest_bf16, elems * 2);
+            valid.push_back(&r);
+        }
+        if (valid.empty() || need_total == 0) return true;
+
+        // Allocate the persistent single-matrix BF16 scratch (`g_hc_scratch[0..3]`, ~4 MiB each) up front and reuse
+        // slots 0 and 1 to stage the single-layer Auto timing pair without ever uploading a 0.62 GiB BF16 arena.
+        for (void*& p : g_hc_scratch) {
+            if (p == nullptr && !strata::gpu::alloc_device(&p, largest_bf16)) {
+                if (hc_q8_mode() == HcQ8::Auto) return true;
+                err = std::string("native dense (XESTRATA_HC_Q8): the BF16 scratch: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+
+        // Auto mode: time one layer's attn down/up pair using `g_hc_scratch[0..1]` for BF16 and `[2..3]` for Q8_0.
+        if (hc_q8_mode() == HcQ8::Auto) {
+            const HcHostRow* p_down = nullptr;
+            const HcHostRow* p_up = nullptr;
+            const WeightRef* norm = nullptr;
+            const WeightRef* inject = nullptr;
+            for (int l = 0; l < 1024; ++l) {
+                const std::string pfx = "blk." + std::to_string(l) + ".";
+                norm = table.find(pfx + "hc_attn_norm.weight");
+                inject = table.find(pfx + "hc_attn_inject.weight");
+                if (!norm || !inject) continue;
+                const std::string dn_name = pfx + "hc_attn_down.weight";
+                const std::string up_name = pfx + "hc_attn_up.weight";
+                p_down = p_up = nullptr;
+                for (const auto* r : valid) {
+                    if (r->name == dn_name) p_down = r;
+                    else if (r->name == up_name) p_up = r;
+                }
+                if (p_down && p_up) break;
+            }
+            if (p_down && p_up) {
+                const uint64_t dn_elems = (uint64_t) p_down->ne0 * (uint64_t) p_down->ne1;
+                const uint64_t up_elems = (uint64_t) p_up->ne0 * (uint64_t) p_up->ne1;
+                if (!strata::gpu::copy(g_hc_scratch[0], p_down->bf16, dn_elems * 2) ||
+                    !strata::gpu::copy(g_hc_scratch[1], p_up->bf16, up_elems * 2)) {
+                    err = std::string("native dense (XESTRATA_HC_Q8): staging probe pair: ") + strata::gpu::last_error();
+                    return false;
+                }
+                strata::kernels::fused_gr_quantize_q8_0(static_cast<const uint16_t*>(g_hc_scratch[0]),
+                                                        static_cast<uint8_t*>(g_hc_scratch[2]),
+                                                        (int64_t) (dn_elems / 32), &compute);
+                strata::kernels::native_q8_0_to_rows(g_hc_scratch[2], (int) p_down->ne0, (int) p_down->ne1, &compute);
+                strata::kernels::fused_gr_quantize_q8_0(static_cast<const uint16_t*>(g_hc_scratch[1]),
+                                                        static_cast<uint8_t*>(g_hc_scratch[3]),
+                                                        (int64_t) (up_elems / 32), &compute);
+                strata::kernels::native_q8_0_to_rows(g_hc_scratch[3], (int) p_up->ne0, (int) p_up->ne1, &compute);
+                compute.wait();
+
+                WeightRef r_dn{}, r_up{};
+                r_dn.data = g_hc_scratch[0];
+                r_dn.ne0 = p_down->ne0;
+                r_dn.ne1 = p_down->ne1;
+                r_dn.elements = (int64_t) dn_elems;
+                r_dn.bytes = dn_elems * 2;
+                r_dn.kind = WeightKind::Bf16InF32;
+                r_up.data = g_hc_scratch[1];
+                r_up.ne0 = p_up->ne0;
+                r_up.ne1 = p_up->ne1;
+                r_up.elements = (int64_t) up_elems;
+                r_up.bytes = up_elems * 2;
+                r_up.kind = WeightKind::Bf16InF32;
+
+                table.insert(p_down->name, r_dn);
+                table.insert(p_up->name, r_up);
+                std::vector<std::pair<WeightRef*, void*>> probe_q8;
+                probe_q8.emplace_back(&table.table_.at(p_down->name), g_hc_scratch[2]);
+                probe_q8.emplace_back(&table.table_.at(p_up->name), g_hc_scratch[3]);
+                const bool faster = hc_q8_faster(table, probe_q8, &compute);
+                table.table_.erase(p_down->name);
+                table.table_.erase(p_up->name);
+                if (!faster) return true;
+            }
+        }
+
+        std::vector<Block> hc_blocks;
+        auto free_blocks = [&] {
+            for (const Block& b : hc_blocks) strata::gpu::free(b.p);
+            hc_blocks.clear();
+        };
+        const uint64_t bcap = block_target();
+        const uint64_t hc_chunk = bcap > 0 ? std::min(bcap, need_total) : need_total;
+        auto take_hc = [&](uint64_t bytes) -> void* {
+            const uint64_t need = (bytes + 255) & ~uint64_t{255};
+            for (Block& b : hc_blocks) {
+                if (b.cap - b.used >= need) {
+                    void* p = static_cast<uint8_t*>(b.p) + b.used;
+                    b.used += need;
+                    return p;
+                }
+            }
+            const uint64_t cap = std::max(hc_chunk, need);
+            void* p = nullptr;
+            if (!strata::gpu::alloc_device(&p, cap)) return nullptr;
+            hc_blocks.push_back(Block{p, cap, need, -1, -1});
+            return p;
+        };
+
+        std::vector<std::pair<std::string, WeightRef>> built;
+        built.reserve(valid.size());
+        uint64_t hc_q8_bytes = 0;
+        for (size_t i = 0; i < valid.size(); ++i) {
+            const HcHostRow& r = *valid[i];
+            const uint64_t elems = (uint64_t) r.ne0 * (uint64_t) r.ne1;
+            const uint64_t nb = elems / 32;
+            const uint64_t qbytes = nb * 34;
+            void* data = take_hc(qbytes);
+            if (data == nullptr) {
+                free_blocks();
+                if (hc_q8_mode() == HcQ8::Auto) return true;
+                err = "native dense (XESTRATA_HC_Q8) alloc " + r.name + ": " + strata::gpu::last_error();
+                return false;
+            }
+            // Alternate across the 4 reusable scratch slots so copy and quantize can pipeline on the compute queue.
+            void* stage = g_hc_scratch[i & 3u];
+            if (!strata::gpu::copy_async(stage, r.bf16, elems * 2, &compute)) {
+                compute.wait();
+                free_blocks();
+                err = "native dense (XESTRATA_HC_Q8) upload " + r.name + ": " + strata::gpu::last_error();
+                return false;
+            }
+            strata::kernels::fused_gr_quantize_q8_0(static_cast<const uint16_t*>(stage), static_cast<uint8_t*>(data),
+                                                    (int64_t) nb, &compute);
+            strata::kernels::native_q8_0_to_rows(data, (int) r.ne0, (int) r.ne1, &compute);
+            WeightRef ref{};
+            ref.data = nullptr;
+            ref.bytes = elems * 2;
+            ref.ne0 = r.ne0;
+            ref.ne1 = r.ne1;
+            ref.elements = (int64_t) elems;
+            ref.kind = WeightKind::Bf16InF32;
+            ref.resident = false;
+            ref.hc_q8 = data;
+            built.emplace_back(r.name, ref);
+            hc_q8_bytes += qbytes;
+        }
+        compute.wait();
+
+        for (auto& [name, ref] : built) {
+            table.insert(name, ref);
+            hc_q8_refs_.push_back(&table.table_.at(name));
+        }
+        hc_blocks_ = std::move(hc_blocks);
+        hc_q8_bytes_ = hc_q8_bytes;
+        bytes_ += hc_q8_bytes;
+        std::fprintf(stderr, "xestrata: XESTRATA_HC_Q8: %.2f GiB of Q8_0 hyper-connection projections (%zu)\n",
+                     (double) hc_q8_bytes / 1073741824.0, hc_q8_refs_.size());
+        return true;
+    } catch (const std::exception& error) {
+        err = std::string("native dense (XESTRATA_HC_Q8): ") + error.what();
+        return false;
+    }
+}
+
+bool NativeDense::load_hc_q8_only(WeightTable& table, std::string& err) {
+    if (!hc_q8_requested()) return true;
+    try {
+        sycl::queue& compute = strata::core::Runtime::get().compute();
+        std::vector<Block> hc_blocks;
+        auto free_blocks = [&] {
+            for (const Block& b : hc_blocks) strata::gpu::free(b.p);
+            hc_blocks.clear();
+        };
+        const uint64_t bcap = block_target();
+        uint64_t need_total = 0;
+        for (const auto& [name, ref] : table.table_) {
+            if (name.rfind("blk.", 0) != 0 || !in_range(name) || !hc_q8_name(name) || ref.data == nullptr ||
+                ref.hc_q8 != nullptr)
+                continue;
+            if (ref.ne0 <= 0 || ref.ne1 <= 0 || ref.ne0 > INT_MAX || ref.ne1 > INT_MAX ||
+                ref.elements != ref.ne0 * ref.ne1 || ref.bytes != (uint64_t) ref.elements * 2 ||
+                !strata::kernels::native_q8_0_rows_ok((int) ref.ne0))
+                continue;
+            const uint64_t b = (uint64_t) ref.elements / 32 * 34;
+            need_total += (b + 255) & ~uint64_t{255};
+        }
+        if (need_total == 0) return true;
+        const uint64_t hc_chunk = bcap > 0 ? std::min(bcap, need_total) : need_total;
+        auto take_hc = [&](uint64_t bytes) -> void* {
+            const uint64_t need = (bytes + 255) & ~uint64_t{255};
+            for (Block& b : hc_blocks) {
+                if (b.cap - b.used >= need) {
+                    void* p = static_cast<uint8_t*>(b.p) + b.used;
+                    b.used += need;
+                    return p;
+                }
+            }
+            const uint64_t cap = std::max(hc_chunk, need);
+            void* p = nullptr;
+            if (!strata::gpu::alloc_device(&p, cap)) return nullptr;
+            hc_blocks.push_back(Block{p, cap, need, -1, -1});
+            return p;
+        };
+
+        std::vector<std::pair<WeightRef*, void*>> hc_q8;
+        bool hc_q8_short = false;
+        for (auto& [name, ref] : table.table_) {
+            if (name.rfind("blk.", 0) != 0 || !in_range(name) || !hc_q8_name(name) || ref.data == nullptr ||
+                ref.hc_q8 != nullptr)
+                continue;
+            if (ref.ne0 <= 0 || ref.ne1 <= 0 || ref.ne0 > INT_MAX || ref.ne1 > INT_MAX ||
+                ref.elements != ref.ne0 * ref.ne1 || ref.bytes != (uint64_t) ref.elements * 2 ||
+                !strata::kernels::native_q8_0_rows_ok((int) ref.ne0))
+                continue;
+            const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
+            void* data = take_hc(bytes);
+            if (data == nullptr) {
+                if (hc_q8_mode() == HcQ8::Auto) { hc_q8_short = true; break; }
+                free_blocks();
+                err = "native dense (XESTRATA_HC_Q8) alloc " + name + ": " + strata::gpu::last_error();
+                return false;
+            }
+            strata::kernels::fused_gr_quantize_q8_0(static_cast<const uint16_t*>(ref.data),
+                                                    static_cast<uint8_t*>(data), (int64_t) nb, &compute);
+            strata::kernels::native_q8_0_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+            hc_q8.emplace_back(&ref, data);
+        }
+        compute.wait();
+        if (hc_q8_mode() == HcQ8::Auto && !hc_q8_short && !hc_q8.empty()) {
+            if (!hc_q8_faster(table, hc_q8, &compute)) hc_q8.clear();
+        }
+        if (hc_q8_short || hc_q8.empty()) {
+            free_blocks();
+            return true;
+        }
+        uint64_t hc_q8_bytes = 0;
+        for (auto& [ref, data] : hc_q8) {
+            ref->hc_q8 = data;
+            hc_q8_refs_.push_back(ref);
+            hc_q8_bytes += (uint64_t) ref->ne0 / 32 * 34 * (uint64_t) ref->ne1;
+        }
+        hc_blocks_ = std::move(hc_blocks);
+        hc_q8_bytes_ = hc_q8_bytes;
+        bytes_ += hc_q8_bytes;
+        std::fprintf(stderr, "xestrata: XESTRATA_HC_Q8: %.2f GiB of Q8_0 hyper-connection projections (%zu)\n",
+                     (double) hc_q8_bytes / 1073741824.0, hc_q8_refs_.size());
+        return true;
+    } catch (const std::exception& error) {
+        err = std::string("native dense (XESTRATA_HC_Q8): ") + error.what();
+        return false;
+    }
+}
+
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key) {
     if (scratch_ || !blocks_.empty()) { err = "native dense: already loaded"; return false; }
@@ -590,6 +1149,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
+        int64_t trunk_layers = -1;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             const auto* count = gguf.get("split.count");
@@ -600,6 +1160,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = strata::check_architecture(gguf);
                 if (!err.empty()) return false;
                 have_architecture = true;
+                trunk_layers = gguf_trunk_layers(gguf);
                 if (count && number && tensors && number->u == 0 && count->u > 1) {
                     split_count = count->u;
                     split_tensors = tensors->u;
@@ -653,9 +1214,67 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::native_mmvq_supported((int) tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
+            std::vector<DenseUploadJob> shard_uploads;
             for (const auto& tensor : gguf.tensors()) {
+                if (!in_trunk(tensor.name, trunk_layers)) continue;
                 if (!eligible(tensor, include_ple_key)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
+                if (is_fused_qkv_gate(tensor.name)) {
+                    // Qwen4 fused [attn_qkv | attn_gate] along ne1: upload the two contiguous slices into their
+                    // canonical WeightRefs so every downstream GDN path works unchanged.
+                    if (!strata::kernels::native_mmvq_supported((int) tensor.type)) continue;
+                    const std::string pfx = tensor.name.substr(0, tensor.name.size() - std::strlen("attn_qkv_gate.weight"));
+                    const std::string n_qkv = pfx + "attn_qkv.weight";
+                    const std::string n_gate = pfx + "attn_gate.weight";
+                    if (!seen.insert(n_qkv).second || !seen.insert(n_gate).second) {
+                        err = "native dense: duplicate tensor " + tensor.name; return false;
+                    }
+                    auto fq = table.table_.find(n_qkv), fg = table.table_.find(n_gate);
+                    if (fq == table.table_.end() || fg == table.table_.end()) {
+                        err = "native dense: split targets absent from canonical table for " + tensor.name; return false;
+                    }
+                    auto& rq = fq->second;
+                    auto& rg = fg->second;
+                    if (rq.native_data || rg.native_data) { err = "native dense: override already attached"; return false; }
+                    if (!rq.quantized() || !rg.quantized() || tensor.shape.size() != 2 ||
+                        rq.ne0 <= 0 || rq.ne0 > INT_MAX || rq.ne1 <= 0 || rq.ne1 > INT_MAX ||
+                        rg.ne0 != rq.ne0 || rg.ne1 <= 0 || rg.ne1 > INT_MAX ||
+                        tensor.shape[0] != (uint64_t) rq.ne0 ||
+                        tensor.shape[1] != (uint64_t) rq.ne1 + (uint64_t) rg.ne1) {
+                        err = "native dense: incompatible fused matrix " + tensor.name; return false;
+                    }
+                    const auto bq = strata::kernels::native_mmvq_weight_bytes((int) tensor.type, (int) rq.ne0, (int) rq.ne1);
+                    const auto bg = strata::kernels::native_mmvq_weight_bytes((int) tensor.type, (int) rg.ne0, (int) rg.ne1);
+                    const auto* src = static_cast<const uint8_t*>(gguf.tensor_data(tensor));
+                    auto queue_slice = [&](const std::string& nm, WeightRef& ref, const uint8_t* ptr, uint64_t bytes,
+                                           const uint8_t* rel_ptr, size_t rel_bytes) -> bool {
+                        void* data = take(nm, bytes);
+                        if (!data) {
+                            err = "native dense upload " + nm + ": " + strata::gpu::last_error(); return false;
+                        }
+                        int type = (int) tensor.type;
+                        uint8_t post_op = 0;
+                        if (type == 14 && strata::kernels::native_q6_k_rows_ok((int) ref.ne0)) {
+                            post_op = 1;
+                            type = strata::kernels::kNativeQ6KRows;
+                        } else if (type == 8 && strata::kernels::native_q8_0_rows_ok((int) ref.ne0)) {
+                            post_op = 2;
+                            type = strata::kernels::kNativeQ8Rows;
+                        }
+                        shard_uploads.push_back(
+                            DenseUploadJob{ptr, data, bytes, post_op, (int) ref.ne0, (int) ref.ne1, rel_ptr, rel_bytes});
+                        max_in = (std::max)(max_in, (int) ref.ne0);
+                        total += bytes;
+                        if (strata::core::manifest::enabled())
+                            strata::core::manifest::instance().tensors("dense", strata::ggml_type_name((uint32_t) tensor.type), 1, bytes);
+                        pending.push_back(Pending{&ref, type, bytes, data});
+                        return true;
+                    };
+                    if (!queue_slice(n_qkv, rq, src, bq, src, (size_t) bq) ||
+                        !queue_slice(n_gate, rg, src + bq, bg, src + bq, (size_t) bg))
+                        return false;
+                    continue;
+                }
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
                 }
@@ -714,21 +1333,21 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     (int) tensor.type, (int) ref.ne0, (int) ref.ne1);
                 void* data = take(tensor.name, bytes);
-                bool status = data != nullptr;
-                if (status)
-                    status = strata::gpu::copy(data, gguf.tensor_data(tensor), bytes);
-                if (!status) {
+                if (!data) {
                     err = "native dense upload " + tensor.name + ": " + strata::gpu::last_error(); return false;
                 }
-                strata::core::release_mapped_pages(gguf.tensor_data(tensor), (size_t) bytes);
                 int type = (int) tensor.type;
+                uint8_t post_op = 0;
                 if (type == 14 && strata::kernels::native_q6_k_rows_ok((int) ref.ne0)) {   // aligned loads
-                    strata::kernels::native_q6_k_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+                    post_op = 1;
                     type = strata::kernels::kNativeQ6KRows;
                 } else if (type == 8 && strata::kernels::native_q8_0_rows_ok((int) ref.ne0)) {
-                    strata::kernels::native_q8_0_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
+                    post_op = 2;
                     type = strata::kernels::kNativeQ8Rows;
                 }
+                const auto* src = static_cast<const uint8_t*>(gguf.tensor_data(tensor));
+                shard_uploads.push_back(
+                    DenseUploadJob{src, data, bytes, post_op, (int) ref.ne0, (int) ref.ne1, src, (size_t) bytes});
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
                 // upstream 89f4fa18 (XESTRATA_MANIFEST): the dense formats as held
@@ -737,17 +1356,21 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 pending.push_back(Pending{&ref, type, bytes, data});
             }
             for (const auto& tensor : gguf.tensors()) {
+                if (!in_trunk(tensor.name, trunk_layers)) continue;
                 // XeStrata-890M: a GGUF whose hyper-connection matrices are BF16 (the IQ2_XS one) has them quantized
                 // to Q8_0 here, as ggml's quantize_row_q8_0_ref does, so STRATA_HC_Q8 halves their bytes there too
                 if (!hc_q8_requested() || hc_q8_short || (tensor.type != 8 && tensor.type != 30) || !hc_q8_name(tensor.name) ||
                     !in_range(tensor.name))
                     continue;
-                auto found = table.table_.find(tensor.name);
+                const std::string cname = hc_q8_canonical_name(tensor.name);
+                const bool fused_di = cname != tensor.name;
+                auto found = table.table_.find(cname);
                 if (found == table.table_.end()) continue;
                 auto& ref = found->second;
                 if (ref.hc_q8 != nullptr) { err = "native dense: duplicate tensor " + tensor.name; return false; }
+                const uint64_t want_ne1 = fused_di ? (uint64_t) ref.ne1 + 4ull : (uint64_t) ref.ne1;
                 if (tensor.shape.size() != 2 || tensor.shape[0] != (uint64_t) ref.ne0 ||
-                    tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 > INT_MAX || ref.ne1 > INT_MAX ||
+                    tensor.shape[1] != want_ne1 || ref.ne0 > INT_MAX || ref.ne1 > INT_MAX ||
                     !strata::kernels::native_q8_0_rows_ok((int) ref.ne0)) {
                     err = "native dense (XESTRATA_HC_Q8): incompatible matrix " + tensor.name; return false;
                 }
@@ -777,6 +1400,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 hc_q8_bytes += bytes_pad;
                 hc_q8.emplace_back(&ref, data);
             }
+            if (!run_dense_upload_pipeline(shard_uploads, compute, err)) return false;
         }
         for (const auto& [name, entry] : g_dense_nq) {
             (void) entry;

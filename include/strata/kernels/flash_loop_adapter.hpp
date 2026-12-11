@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -37,16 +38,24 @@ enum class Target : int {
     ShGate = 10,
     ShUp = 11,
     ShDown = 12,
-    Count = 13,
+    Attn = 13,   ///< strata_dual_coda_loop_v1: hidden -> r -> hidden delta on token-mixer block output (input: HC-mixed)
+    Mlp = 14,    ///< strata_dual_coda_loop_v1: hidden -> r -> hidden delta on MoE block output (input: HC-mixed)
+    Count = 15,
 };
 
+/// think_start_id value that selects the "sticky close" gate of the dual-coda format: the per-token flag is 1 from the
+/// first `</think>` token (inclusive) to the end of the sequence (the trainer's `cumsum(ids == 248069) > 0`).
+constexpr int32_t kStickyClose = -2;
+
 struct LoraPair {
-    const float* a = nullptr;      ///< device [rank, in_dim] FP32 row-major
-    const float* b_eff = nullptr;  ///< device [out_dim, rank] FP32 row-major (alpha/rank * pass_gate pre-folded)
+    const uint16_t* a_bf16 = nullptr;     ///< device [rank, in_dim] BF16 row-major (rank padded to 32 for xmx_gemm)
+    const uint16_t* b_bf16 = nullptr;     ///< device [out_dim, rank] BF16 row-major (rank padded to 32 for xmx_gemm)
+    const float* rank_scale = nullptr;    ///< optional device [rank] FP32 scale (gated_workspace per-pass gate*scale)
+    float scalar_scale = 1.0f;            ///< uniform scale when rank_scale == nullptr (0.25 for dual_coda)
     int in_dim = 0;
     int out_dim = 0;
     int rank = 0;
-    bool valid() const { return a != nullptr && b_eff != nullptr && rank > 0; }
+    bool valid() const { return a_bf16 != nullptr && b_bf16 != nullptr && rank > 0; }
 };
 
 struct Step {
@@ -73,9 +82,9 @@ struct Adapter {
     int t_max = -1;                ///< checkpoint trained T_max (-1: the pass tables' own slot count bounds)
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;
-    bool cd_thinking = false;          ///< --loop-cd-thinking: LoopCD-Hidden only inside <think> ... </think>
-    int32_t think_start_id = 248068;   ///< <think> (Qwen3.8-Flash-Next's; --loop-cd-think-ids)
-    int32_t think_end_id = 248069;     ///< </think>
+    bool cd_thinking = false;        ///< --loop-cd-thinking: gate LoopCD-Hidden to active <think>...</think> spans
+    int32_t think_start_id = 248068; ///< <think> special token ID (or kStickyClose for dual-coda sticky </think> gate)
+    int32_t think_end_id = 248069;   ///< </think> special token ID
     int64_t n_layers = 48;
     int64_t n_embd = 2560;
     int64_t hc = 4;
@@ -83,8 +92,13 @@ struct Adapter {
     int entry_rank = 128;
     int mixer_rank = 128;
     int total_lora_hooks = 0;
-    std::string mode;   // set to gated_workspace by load()
+    std::string mode;   // set to gated_workspace or dual_coda by load()
     std::string ckpt_path;
+    // strata_dual_coda_loop_v1 (Qwen4-35B-A3B-Loop.safetensors):
+    bool dual_coda = false;          ///< true: anchor entry, SiLU cross-pass mixer, attn/mlp block LoRAs, </think>-gated coda
+    bool bypass_effort_off = false;  ///< metadata bypass_effort_off=true: effort/thinking off bypasses Loop (passes=1)
+    std::string coda_sel;            ///< "universal" | "compact" (coda_lora.<sel>.*, set by load())
+    std::vector<float> coda_cd;      ///< meta.cd_omega, one per coda layer (clamped to [0, 1])
 
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
@@ -112,6 +126,34 @@ struct Adapter {
 /// Global loaded loop adapter (unloaded by default).
 const Adapter& adapter();
 
+/// Cache-compatibility tag for a request's loop settings (0 = no loop / pass-1 bypass).
+/// Two requests with different tags must not reuse each other's cached KV or GDN state.
+inline uint64_t state_tag(int passes, float cd_omega, bool cd_thinking) {
+    const Adapter& la = adapter();
+    if (!la.loaded() || passes <= 1) return 0;
+    uint32_t omega_bits = 0;
+    if (!la.dual_coda) {
+        const float w = cd_omega == 0.0f ? 0.0f : cd_omega;
+        std::memcpy(&omega_bits, &w, sizeof(omega_bits));
+    }
+    const uint64_t flags = la.dual_coda ? 1ull : (cd_thinking ? 2ull : 0ull);
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) {
+        h = (h ^ v) * 1099511628211ull;
+        h ^= h >> 30;
+    };
+    mix((uint64_t) (uint32_t) passes);
+    mix((uint64_t) omega_bits);
+    mix(flags);
+    mix((uint64_t) (uint32_t) la.core_start);
+    mix((uint64_t) (uint32_t) la.core_end);
+    return h == 0 ? 1ull : h;
+}
+
+/// strata_dual_coda_loop_v1 files only: select which coda LoRA set to load ("universal" for Ultra / Balanced / GGUF
+/// quants, "compact" for the Compact tier).  Call before load().  Default "universal".
+void set_coda(const std::string& sel);
+
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + fixed scratch buffers to the current device.
 bool load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers, int64_t n_embd,
@@ -125,33 +167,40 @@ bool replicate(std::string& err);
 /// Free device memory held by the global loop adapter (safe to call on shutdown).
 void free();
 
-/// The thinking state after one more token (upstream 0703867d1; vllm_looped_qwen38's compute_thinking_token_mask with
-/// default_thinking=False, include_end_token=False): <think> turns it on, itself included; </think> turns it off,
-/// itself excluded.
+/// Advance thinking-span (or dual-coda sticky-close) state by one token.
 inline bool think_step(bool in_thinking, int64_t token, int32_t think_start_id, int32_t think_end_id) {
+    if (think_start_id == kStickyClose) return in_thinking || token == (int64_t) think_end_id;
     if (token == (int64_t) think_start_id) return true;
     if (token == (int64_t) think_end_id) return false;
     return in_thinking;
 }
 
-/// The thinking state after `tokens[0 .. n-1]`, from `in_thinking`.
+/// Thinking-span / sticky-close state after consuming `tokens[0 .. n-1]` from initial state `in_thinking`.
 template <class Token>
 inline bool think_state_after(const Token* tokens, int64_t n, int32_t think_start_id, int32_t think_end_id,
                               bool in_thinking = false) {
-    if (tokens == nullptr || n <= 0 || think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id)
+    if (tokens == nullptr || n <= 0 || (think_start_id < 0 && think_start_id != kStickyClose) || think_end_id < 0 ||
+        think_start_id == think_end_id)
         return in_thinking;
     bool s = in_thinking;
     for (int64_t i = 0; i < n; ++i) s = think_step(s, (int64_t) tokens[i], think_start_id, think_end_id);
     return s;
 }
 
-/// `omega_out[0 .. n-1]`: each token's LoopCD-Hidden weight; returns the thinking state after `tokens[n-1]`.
-/// Without `cd_thinking` every token gets `omega`; with it, only the tokens inside a <think> span (the others 0).
+/// Fill `omega_out[0 .. n-1]` with per-token effective LoopCD weights (or dual-coda sticky `</think>` flags in {0, 1}),
+/// returning the updated state after `tokens[n-1]`.
 template <class Token>
 inline bool cd_fill_omega(const Token* tokens, int64_t n, float omega, bool cd_thinking, int32_t think_start_id,
                           int32_t think_end_id, bool in_thinking, float* omega_out) {
     if (n <= 0 || omega_out == nullptr) return in_thinking;
     bool s = in_thinking;
+    if (think_start_id == kStickyClose && think_end_id >= 0) {
+        for (int64_t i = 0; i < n; ++i) {
+            s = think_step(s, (int64_t) tokens[i], think_start_id, think_end_id);
+            omega_out[i] = s ? 1.0f : 0.0f;
+        }
+        return s;
+    }
     if (!cd_thinking || think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id) {
         for (int64_t i = 0; i < n; ++i) omega_out[i] = omega;
         return s;
@@ -168,8 +217,7 @@ int64_t extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval
 int64_t extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval);
 
 /// Build the ordered execution schedule for `[layer_lo, layer_hi)`.
-/// When unloaded, or with `bypass` (a request's loop_passes=1), returns `[layer_lo, ..., layer_hi - 1]` with
-/// `pass = 0` and standard state ordinals.
+/// When unloaded or `bypass == true`, returns `[layer_lo, ..., layer_hi - 1]` with `pass = 0` and standard slots.
 std::vector<Step> schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi,
                            bool bypass = false);
 
@@ -219,16 +267,19 @@ void cross_pass_mixer(const float* x, const float* m_prev, float* R_out, int pas
 void lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, Target target, int n_tok,
               void* stream);
 
+/// Same as `lora_add` for dual-coda hooks (`Target::Attn` / `Target::Mlp`): on coda layers, scales row `t`'s LoRA
+/// delta by `flag[t] > 0.5f ? coda_cd[layer - core_end] : 1.0f` (`flag` is device `[n_tok]`).
+void lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, Target target, int n_tok,
+                    void* stream, const float* flag);
+
 /// Same as `lora_add`, reading IEEE FP16 (`uint16_t`) activations (used by the prefill GEMM path).
 void lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass, int64_t layer, Target target,
                   int n_tok, void* stream);
 
-/// Ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` with per-stream RMS match (`omega == 0`: no-op).
+/// Ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` with per-stream RMS match (`omega == 0` or `dual_coda`: no-op).
 void cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);
 
-/// The same with a weight per token, read from device memory when the kernel runs (`omega_per_tok[t]`), so that a
-/// captured window graph follows a request's loop_cd_omega and the <think> gate without being captured again
-/// (upstream 0703867d1).  A token whose weight is 0 keeps `m_cur`'s bits.
+/// Per-token LoopCD-Hidden on `[n_tok, hc_dim]` (`omega_per_tok` is device `[n_tok]`; no-op when `dual_coda`).
 void cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok, int n_tok,
                        void* stream);
 

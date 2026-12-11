@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
@@ -538,6 +539,15 @@ uint64_t ram_reserve_bytes() {
 }
 
 void set_ram_reserve_bytes(uint64_t bytes) { g_ram_reserve.store((int64_t) bytes); }
+
+uint64_t ram_headroom(uint64_t headroom) {
+    const char* ov = strata::env_get("RAM_HEADROOM_MIB");
+    if (ov != nullptr && ov[0] != '\0') {
+        const long long mib = std::strtoll(ov, nullptr, 10);
+        if (mib > 0) headroom = (uint64_t) mib << 20;
+    }
+    return std::max(headroom, ram_reserve_bytes());
+}
 
 std::string page_cache_hint(const std::string& meminfo_text) {
     const auto kib = [&](const char* key) -> uint64_t {
@@ -1887,20 +1897,24 @@ void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, 
 
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
     if (base_ == nullptr || !direct_.empty() || !strata::platform::read_ahead_enabled()) return false;
-    for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
+    if (pairs == nullptr || n <= 0) return true;
+    std::vector<std::pair<const void*, uint64_t>> ranges;
+    ranges.reserve((size_t) n * (role_ptr_.empty() ? 1u : 3u));
+    for (int64_t i = 0; i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
             if (const uint8_t* b = mapped_blob(l, e))
-                strata::platform::advise_willneed(b, strata::kernels::cpu::expert_layout().blob_bytes(l, e));
+                ranges.emplace_back(b, strata::kernels::cpu::expert_layout().blob_bytes(l, e));
             continue;
         }
         for (int r = 0; r < 3; ++r) {
             const size_t k = (size_t) (3 * l + r);
             if (role_ptr_[k] != nullptr && role_bytes_[k] > 0)
-                strata::platform::advise_willneed(role_ptr_[k] + (size_t) ((uint64_t) e * role_stride_[k]), role_bytes_[k]);
+                ranges.emplace_back(role_ptr_[k] + (size_t) ((uint64_t) e * role_stride_[k]), role_bytes_[k]);
         }
     }
+    if (!ranges.empty()) strata::platform::advise_willneed_ranges(ranges.data(), ranges.size());
     return true;
 }
 
@@ -3646,6 +3660,41 @@ bool FileExpertSource::pin_complement(
         release();
         return false;
     }
+
+#if !defined(_WIN32)
+    // #103 (follow-up to #42): on Linux Level Zero (xe/i915), kernel compaction can relocate an unlocked pageable
+    // std::malloc RAM copy while the copy engine reads it, causing BCS CAT errors.  Lock it in place when
+    // vm.compact_unevictable_allowed=0 (matching PinnedArena::hold_in_place); otherwise note why it stays movable.
+    if (heap && bytes > 0 && locked == 0 && partial_pin == 0 && strata::gpu::backend_is_level_zero()) {
+        int cua = -1;
+        if (std::FILE* f = std::fopen("/proc/sys/vm/compact_unevictable_allowed", "r")) {
+            char buf[32] = {};
+            if (std::fgets(buf, sizeof buf, f) != nullptr) {
+                char* end = nullptr;
+                const long v = std::strtol(buf, &end, 10);
+                if (end != buf) cua = (int) v;
+            }
+            std::fclose(f);
+        }
+        if (cua == 0) {
+            const strata::platform::LockResult lr = strata::platform::lock_resident(arena, bytes);
+            if (lr.ok && lr.locked_bytes > 0) {
+                locked = lr.locked_bytes;
+                lock_off = 0;
+                note += std::string(note.empty() ? "" : "; ") +
+                        "locked in RAM, where compaction leaves it (vm.compact_unevictable_allowed=0)";
+            } else {
+                note += std::string(note.empty() ? "" : "; ") +
+                        "memory compaction can move the pageable copy (" + lr.note +
+                        "; RLIMIT_MEMLOCK for it locks it in place, #103)";
+            }
+        } else {
+            note += std::string(note.empty() ? "" : "; ") +
+                    "memory compaction can move the pageable copy (vm.compact_unevictable_allowed=" +
+                    std::to_string(cua) + "; set 0 with RLIMIT_MEMLOCK to lock it in place, #103)";
+        }
+    }
+#endif
 
     complement_arena_ = arena;
     complement_chunks_ = std::move(chunks);
@@ -5764,16 +5813,16 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
     }
 }
 
-std::vector<std::string> native_layer_problems(bool mixed_gu) {
+std::vector<std::string> native_layer_problems(bool mixed_gu, bool allow_r1q2) {
     using namespace strata::kernels::cpu;
     std::vector<std::string> out;
     const ExpertLayout& lay = expert_layout();
     for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
         const NativeFmt& f = lay.fmt[(size_t) l];
-        // Qwen3.8's window and prompt paths take the mixed R1Q2 format; PlainModel's mixed-gu path does not yet.
-        if (lay.mixed() && !mixed_gu && f.r1q2) continue;
+        // Qwen3.8's window and prompt paths take the mixed R1Q2 format; PlainModel does not yet.
+        if (lay.mixed() && allow_r1q2 && f.r1q2) continue;
         // .strata v1.2's experts (cpu::native_sk_fmt), the same two paths: every code has rows (sk_expert_code_ok)
-        if (lay.mixed() && !mixed_gu && f.sk) continue;
+        if (lay.mixed() && allow_r1q2 && f.sk) continue;
         const std::string at = "MoE layer " + std::to_string(l) + " (block " + std::to_string(lay.block_of(l)) + ")";
         const int up = f.up_type >= 0 ? f.up_type : f.gu_type;
         if (!mixed_gu && native_mixed_gu(f)) {

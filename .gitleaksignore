@@ -2,3 +2,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 #
 # Findings of gitleaks (tools/lint/run.sh) that are not secrets, by fingerprint (file:rule:line).
+# Comment text "tokens a window holds, 1..kVerifyMaxT"
+include/strata/core/moe_window.hpp:generic-api-key:57
+# GGUF tensor name "ple.key_proj.weight"
+src/core/mix_loader.cpp:generic-api-key:650
+# GGUF tensor name "per_layer_token_embd.weight"
+tools/test_iq_pack.py:generic-api-key:149

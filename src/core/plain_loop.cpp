@@ -32,6 +32,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/expert_act.hpp"
+#include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iqr.hpp"
 #include "strata/kernels/iqr_moe.hpp"
@@ -735,10 +736,12 @@ struct PlainModel::LoopState {
     int32_t pending_tok = -1;
     int64_t pending_pos = 0;
     std::vector<int32_t> pending_drafts;
+    std::vector<strata::spec::DraftDist> pending_draft_dists;
     int64_t spec_windows = 0, spec_drafted = 0, spec_accepted = 0;
     double spec_ms_check = 0.0, spec_ms_draft = 0.0;
 
     // ---- Activation buffers ----
+    uint8_t* b_scratch_arena = nullptr;   // unified aliased PrefillScratch arena
     int32_t *b_meta = nullptr, *h_meta = nullptr;
     uint8_t* h_is_img = nullptr;
     int32_t *b_tok_ids = nullptr, *b_slot_ids = nullptr, *b_pos = nullptr;
@@ -885,6 +888,12 @@ struct PlainModel::LoopState {
 
     // ---- Sampler state ----
     k::SamplerParams sampler;
+    k::SamplerParams bonus_sampler;
+    bool bonus_sampler_on = false;
+    bool capture_cands = false;
+    k::SampleCandidates* d_cand = nullptr;
+    k::SampleCandidates* h_cand = nullptr;
+    int cand_cap = 0;
     float* logit_bias_dev = nullptr;
     uint32_t* allowed_dev = nullptr;
     int allowed_rows = 0;
@@ -924,6 +933,8 @@ struct PlainModel::LoopState {
         strata::gpu::free(logit_bias_dev);
         strata::gpu::free(allowed_dev);
         strata::gpu::free(hist_dev);
+        strata::gpu::free(d_cand);
+        strata::gpu::free(h_cand);
         for (float* p : slot_bias_dev) strata::gpu::free(p);
     }
 
@@ -1297,7 +1308,8 @@ void loop_qsa_select(PlainModel::LoopState& L, int f, const float* in_q, const i
     k::qsa_weighted_block_scores(kc, q.qraw, q.w_head[(size_t) f], q.steps, q.q_slot, q.use, M, kc_nf, kc_fi,
                                  q.max_blocks, q.h_idx, q.d_idx, q.idx_block, q.sink / q.idx_block, q.local / q.idx_block,
                                  q.scores, cs);
-    k::qsa_block_topk_with_current(q.scores, q.steps, M, q.max_blocks, q.cap, sh, q.ids, cs);
+    const int64_t active_blk = std::min<int64_t>(max_n_kv / q.idx_block + 1, q.max_blocks);
+    k::qsa_block_topk_with_current(q.scores, q.steps, M, q.max_blocks, q.cap, sh, q.ids, cs, M >= 16 ? active_blk : -1);
 }
 
 bool loop_load_llkv(PlainModel::LoopState& L, const std::string& path, int min_tokens, const ModelSpec& spec,
@@ -2019,7 +2031,32 @@ bool PlainModel::load_loop(std::string& err) {
 
     L.batch_slots = std::clamp(opt_.batch_slots, 0, kMaxLoopSlots);
     L.total_slots = 1 + L.batch_slots;
+    if (opt_.max_cells <= 0) {
+        const int64_t cap = std::clamp<int64_t>(spec_.context_length > 0 ? spec_.context_length : 32768, 4096, 131072);
+        int64_t picked = std::min<int64_t>(cap, 32768);
+        size_t vf = 0, vt = 0;
+        if (strata::gpu::mem_info(&vf, &vt) && vf > 0) {
+            int n_glob = 0;
+            for (int v = 0; v < L.n_visits; ++v) {
+                if (!spec_.layer_swa(L.sched.visits[(size_t) v].phys_layer)) ++n_glob;
+            }
+            std::error_code ec;
+            const uint64_t model_b = std::filesystem::file_size(opt_.gguf, ec);
+            const uint64_t fixed_b = (!ec ? std::min<uint64_t>(model_b, vf / 2) : 0ull) +
+                                     std::max<uint64_t>(2ull << 30, vt / 6);
+            const uint64_t room = vf > fixed_b ? (vf - fixed_b) : 0ull;
+            const uint64_t per_cell =
+                (uint64_t) std::max(1, n_glob) * (uint64_t) L.total_slots * (uint64_t) (L.NKV * L.HD) * 4ull;
+            if (per_cell > 0 && room >= 4096ull * per_cell) {
+                picked = std::clamp<int64_t>((int64_t) (room / per_cell / 1024 * 1024), 4096, cap);
+            } else {
+                picked = 4096;
+            }
+        }
+        opt_.max_cells = picked;
+    }
     L.max_ctx = (int) std::max<int64_t>(256, opt_.max_cells);
+    opt_.max_cells = L.max_ctx;
     int64_t want_chunk = 512;
     if (opt_.prompt_chunk_given) {
         want_chunk = opt_.prompt_chunk > 0 ? opt_.prompt_chunk : 512;
@@ -2033,11 +2070,15 @@ bool PlainModel::load_loop(std::string& err) {
             const uint64_t kv_glob =
                 (uint64_t) n_glob * (uint64_t) L.max_ctx * (uint64_t) (L.NKV * L.HD) * 4ull;
             const uint64_t avail = vf > kv_glob ? (vf - kv_glob) : 0ull;
-            if (avail >= (14ull << 30)) want_chunk = 2048;
-            else if (avail >= (11ull << 30)) want_chunk = 1024;
+            std::error_code ec;
+            const uint64_t model_b = std::filesystem::file_size(opt_.gguf, ec);
+            const uint64_t headroom = (!ec && avail > model_b) ? (avail - model_b) : 0ull;
+            if (headroom >= (5ull << 30)) want_chunk = 4096;
+            else if (headroom >= (3ull << 30) || avail >= (14ull << 30)) want_chunk = 2048;
+            else if (headroom >= (1536ull << 20) || avail >= (9ull << 30)) want_chunk = 1024;
         }
     }
-    L.max_batch = (int) std::clamp<int64_t>(want_chunk, 64, 2048);
+    L.max_batch = (int) std::clamp<int64_t>(want_chunk, 64, 4096);
     opt_.prompt_chunk = L.max_batch;
     L.ring_cap = std::max(8, opt_.max_t);
     L.logit_cap = std::min(L.max_batch, 64);
@@ -2090,6 +2131,23 @@ bool PlainModel::load_loop(std::string& err) {
 
     if (L.is_rad) {
         if (!load_rad_trunk(*rad_, L, spec_, msg_q_host, sconv_host, rel_pad_host, err)) return false;
+        // Pre-compile oneDNN group-scaled INT8 matmul kernels on background CPU threads during the MoE expert
+        // unpack/upload phase so the first prompt avoids synchronous JIT stalls on Intel GPUs.
+        std::set<std::tuple<int, int64_t, int64_t, int64_t>> seen;
+        std::vector<k::I8GroupWarmShape> warm_shapes;
+        for (const auto& wd : L.rad_wdevs) {
+            if (!wd || wd->rows <= 0 || wd->cols <= 0 || (wd->cols % iqr::kBlockK) != 0) continue;
+            if (wd->rows == L.V_un || wd->rows == L.rad_embed.rows) continue;
+            const int64_t gk = (wd->form.scale == iqr::ScaleKind::U8Group256RowBf16) ? 256 : iqr::kBlockK;
+            if (seen.emplace(0, wd->rows, wd->cols, gk).second) {
+                warm_shapes.push_back({0, wd->rows, wd->cols, gk, false});
+            }
+        }
+        if (!warm_shapes.empty()) {
+            const std::vector<int64_t> ms =
+                opt_.prompt_chunk >= 4096 ? std::vector<int64_t>{2048, 8192} : std::vector<int64_t>{2048};
+            k::onednn_i8_group_warm_async(warm_shapes, ms, cs_);
+        }
     } else if (L.is_strata) {
         // the trunk's tensors: the .strata manifest's, or the .yskn container's (all but the routed experts) in the
         // layouts the .strata path runs, each read into the staging buffer by read_tensor
@@ -2558,9 +2616,8 @@ bool PlainModel::load_loop(std::string& err) {
     const int swa_need = L.swa_win + L.max_batch;
     int swa_stride = L.swa_win;
     if (L.max_ctx > L.swa_win) {
-        int p = 1;
-        while (p < swa_need && p < L.max_ctx) p <<= 1;
-        swa_stride = std::min(p, L.max_ctx);
+        const int aligned = (swa_need + 63) & ~63;
+        swa_stride = std::min(aligned, L.max_ctx);
     }
     for (int v = 0; v < L.n_visits; ++v) {
         const int ip = L.sched.visits[(size_t) v].phys_layer;
@@ -2614,43 +2671,93 @@ bool PlainModel::load_loop(std::string& err) {
     L.b_slot_ids = L.dalloc<int32_t>(MB);
     L.b_pos = L.dalloc<int32_t>(MB);
     L.b_is_img = L.dalloc<uint8_t>(MB);
-    L.b_raw_emb = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_img_emb = L.dalloc<float>(MB * (size_t) L.D);
     L.b_active_slots = L.dalloc<int32_t>((size_t) L.total_slots);
     L.b_slot_tok_off = L.dalloc<int32_t>((size_t) L.total_slots);
     L.b_slot_tok_cnt = L.dalloc<int32_t>((size_t) L.total_slots);
     L.b_slot_tok_idx = L.dalloc<int32_t>(MB);
     L.b_cur = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_res = L.dalloc<float>(MB * (size_t) L.D);
     L.b_blocks = L.dalloc<float>(max_blk_slots * MB * (size_t) L.D);
     L.b_prelude = L.dalloc<float>(MB * (size_t) L.D);
     L.b_bank_blk = L.dalloc<float>(max_bank_slots * MB * (size_t) L.D);
     L.b_bank_out = L.dalloc<float>(MB * (size_t) L.D);
     L.b_msgs = L.dalloc<float>(4u * MB * (size_t) L.D);
-    L.b_in3 = L.dalloc<float>(3u * MB * (size_t) L.D);
-    L.b_cat = L.dalloc<float>(MB * 2u * (size_t) L.D);
-    L.b_ctrl_gate = L.dalloc<float>(MB * (size_t) std::max(1, L.gate_rank));
-    L.b_q = L.dalloc<float>(MB * (size_t) q_dim);
-    L.b_k_raw = L.dalloc<float>(MB * (size_t) kv_dim);
-    L.b_v_raw = L.dalloc<float>(MB * (size_t) kv_dim);
-    L.b_k = L.dalloc<float>(MB * (size_t) kv_dim);
-    L.b_v = L.dalloc<float>(MB * (size_t) kv_dim);
-    L.b_r = L.dalloc<float>(MB * (size_t) (L.NH * L.d_rel));
-    L.b_kd_taps = L.dalloc<float>(MB * (size_t) (L.NKV * L.sconv_k));
-    L.b_vd_taps = L.dalloc<float>(MB * (size_t) (L.NKV * L.sconv_k));
-    L.b_sinks = L.dalloc<float>(MB * (size_t) L.NH);
-    L.b_gate_attn = L.dalloc<float>(MB * (size_t) q_dim);
-    L.b_attn_out = L.dalloc<float>(MB * (size_t) q_dim);
-    L.b_wo_raw = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_wo = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_mlp_in = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_r_logits = L.dalloc<float>(MB * (size_t) L.E);
-    L.b_topk_idx = L.dalloc<int32_t>(MB * (size_t) L.K);
-    L.b_topk_w = L.dalloc<float>(MB * (size_t) L.K);
-    L.b_moe_raw = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_moe_out = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_h_out = L.dalloc<float>(MB * (size_t) L.D);
-    L.b_h_norm = L.dalloc<float>(MB * (size_t) L.D);
+    {
+        // Unified 2-slot aliased PrefillScratch arena (256-byte aligned slices):
+        //   Slot 0 overlays non-overlapping phases:
+        //     0-A (Embed):          b_raw_emb, b_img_emb
+        //     0-B (Attn Q/R/G/S):   b_q, b_r, b_sinks, b_gate_attn
+        //     0-C (Ctrl / Out):     b_wo_raw, b_wo, b_cat, b_ctrl_gate, b_moe_out
+        //     0-D (Final Norm):     b_h_norm
+        //   Slot 1 overlays phases live concurrently with Slot 0:
+        //     1-A (Attn In + KV):   b_in3, b_k_raw, b_v_raw, b_k, b_v, b_kd_taps, b_vd_taps
+        //     1-B (Attn Out):       b_attn_out
+        //     1-C (MLP / MoE):      b_mlp_in, b_r_logits, b_topk_idx, b_topk_w, b_moe_raw
+        auto a256 = [](size_t n) noexcept -> size_t { return (n + 255u) & ~size_t{255u}; };
+        const size_t sz_d = a256(MB * (size_t) L.D * sizeof(float));
+        const size_t sz_q = a256(MB * (size_t) q_dim * sizeof(float));
+        const size_t sz_kv = a256(MB * (size_t) kv_dim * sizeof(float));
+        const size_t sz_r = a256(MB * (size_t) (L.NH * L.d_rel) * sizeof(float));
+        const size_t sz_sinks = a256(MB * (size_t) L.NH * sizeof(float));
+        const size_t sz_taps = a256(MB * (size_t) (L.NKV * L.sconv_k) * sizeof(float));
+        const size_t sz_in3 = a256(3u * MB * (size_t) L.D * sizeof(float));
+        const size_t sz_cat = a256(2u * MB * (size_t) L.D * sizeof(float));
+        const size_t sz_cgate = a256(MB * (size_t) std::max(1, L.gate_rank) * sizeof(float));
+        const size_t sz_rlog = a256(MB * (size_t) L.E * sizeof(float));
+        const size_t sz_tki = a256(MB * (size_t) L.K * sizeof(int32_t));
+        const size_t sz_tkw = a256(MB * (size_t) L.K * sizeof(float));
+
+        const size_t s0_a = 2u * sz_d;
+        const size_t s0_b = sz_q + sz_r + sz_sinks + sz_q;
+        const size_t s0_c = sz_d + sz_d + sz_cat + sz_cgate + sz_d;
+        const size_t s0_bytes = std::max({s0_a, s0_b, s0_c, sz_d});
+
+        const size_t s1_a = sz_in3 + 4u * sz_kv + 2u * sz_taps;
+        const size_t s1_b = sz_q;
+        const size_t s1_c = sz_d + sz_rlog + sz_tki + sz_tkw + sz_d;
+        const size_t s1_bytes = std::max({s1_a, s1_b, s1_c});
+
+        L.b_scratch_arena = L.dalloc<uint8_t>(s0_bytes + s1_bytes);
+        if (L.b_scratch_arena) {
+            uint8_t* const s0 = L.b_scratch_arena;
+            uint8_t* const s1 = L.b_scratch_arena + s0_bytes;
+            // Slot 0-A (Embed)
+            L.b_raw_emb = reinterpret_cast<float*>(s0);
+            L.b_img_emb = reinterpret_cast<float*>(s0 + sz_d);
+            // Slot 0-B (Attention Q/R/Sink/Gate)
+            size_t o = 0;
+            L.b_q = reinterpret_cast<float*>(s0 + o); o += sz_q;
+            L.b_r = reinterpret_cast<float*>(s0 + o); o += sz_r;
+            L.b_sinks = reinterpret_cast<float*>(s0 + o); o += sz_sinks;
+            L.b_gate_attn = reinterpret_cast<float*>(s0 + o);
+            // Slot 0-C (Controller + Wo + MoE post-sconv)
+            o = 0;
+            L.b_wo_raw = reinterpret_cast<float*>(s0 + o); o += sz_d;
+            L.b_wo = reinterpret_cast<float*>(s0 + o); o += sz_d;
+            L.b_cat = reinterpret_cast<float*>(s0 + o); o += sz_cat;
+            L.b_ctrl_gate = reinterpret_cast<float*>(s0 + o); o += sz_cgate;
+            L.b_moe_out = reinterpret_cast<float*>(s0 + o);
+            // Slot 0-D (Final Norm)
+            L.b_h_norm = reinterpret_cast<float*>(s0);
+            // Slot 1-A (Attention Input + KV)
+            o = 0;
+            L.b_in3 = reinterpret_cast<float*>(s1 + o); o += sz_in3;
+            L.b_k_raw = reinterpret_cast<float*>(s1 + o); o += sz_kv;
+            L.b_v_raw = reinterpret_cast<float*>(s1 + o); o += sz_kv;
+            L.b_k = reinterpret_cast<float*>(s1 + o); o += sz_kv;
+            L.b_v = reinterpret_cast<float*>(s1 + o); o += sz_kv;
+            L.b_kd_taps = reinterpret_cast<float*>(s1 + o); o += sz_taps;
+            L.b_vd_taps = reinterpret_cast<float*>(s1 + o);
+            // Slot 1-B (Attention Output)
+            L.b_attn_out = reinterpret_cast<float*>(s1);
+            // Slot 1-C (MLP / MoE)
+            o = 0;
+            L.b_mlp_in = reinterpret_cast<float*>(s1 + o); o += sz_d;
+            L.b_r_logits = reinterpret_cast<float*>(s1 + o); o += sz_rlog;
+            L.b_topk_idx = reinterpret_cast<int32_t*>(s1 + o); o += sz_tki;
+            L.b_topk_w = reinterpret_cast<float*>(s1 + o); o += sz_tkw;
+            L.b_moe_raw = reinterpret_cast<float*>(s1 + o);
+        }
+    }
     L.b_logits = L.dalloc<float>((size_t) L.logit_cap * (size_t) L.V_un);
     L.b_out_tok = L.dalloc<int32_t>(MB);
     L.b_xq8 = L.dalloc<uint8_t>(k::native_q8_1_bytes((int) max_x_in, std::max(16, opt_.max_t)));
@@ -2660,8 +2767,8 @@ bool PlainModel::load_loop(std::string& err) {
     L.d_ced_active_dec = L.dalloc<uint32_t>(1);
     L.slot_hist.resize((size_t) L.total_slots);
     L.slot_bias_dev.assign((size_t) L.total_slots, nullptr);
-    if (!L.b_meta || !L.h_meta || !L.h_is_img || !L.h_dspark_tok || !L.b_cur || !L.b_logits || !L.b_xq8 ||
-        !L.h_emb_stage || !L.h_out_stage || !L.slot_sp_dev || !L.d_ced_active_dec) {
+    if (!L.b_meta || !L.h_meta || !L.h_is_img || !L.h_dspark_tok || !L.b_cur || !L.b_raw_emb || !L.b_h_norm ||
+        !L.b_logits || !L.b_xq8 || !L.h_emb_stage || !L.h_out_stage || !L.slot_sp_dev || !L.d_ced_active_dec) {
         err = "plain loop: no VRAM for activation buffers";
         return false;
     }
@@ -3613,19 +3720,10 @@ bool PlainModel::load_loop(std::string& err) {
         strata::gpu::memset_async(L.b_slot_ids, 0, (size_t) wm * sizeof(int32_t), cs_);
         strata::gpu::memset_async(L.b_pos, 0, (size_t) wm * sizeof(int32_t), cs_);
         strata::gpu::memset_async(L.b_raw_emb, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_wo_raw, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
         strata::gpu::memset_async(L.b_wo, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_mlp_in, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_r_logits, 0, (size_t) wm * (size_t) L.E * sizeof(float), cs_);
         if (L.s_moe_yp) {
             strata::gpu::memset_async(L.s_moe_yp, 0, (size_t) wm * (size_t) L.K * (size_t) L.D * sizeof(float), cs_);
         }
-        strata::gpu::memset_async(L.b_q, 0, (size_t) wm * (size_t) (L.NH * L.HD) * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_r, 0, (size_t) wm * (size_t) (L.NH * L.d_rel) * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_sinks, 0, (size_t) wm * (size_t) L.NH * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_gate_attn, 0, (size_t) wm * (size_t) (L.NH * L.HD) * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_k_raw, 0, (size_t) wm * (size_t) kv_dim * sizeof(float), cs_);
-        strata::gpu::memset_async(L.b_v_raw, 0, (size_t) wm * (size_t) kv_dim * sizeof(float), cs_);
         strata::gpu::memset_async(L.kv_k[0], 0, (size_t) wm * (size_t) kv_dim * sizeof(uint16_t), cs_);
         strata::gpu::memset_async(L.kv_v[0], 0, (size_t) wm * (size_t) kv_dim * sizeof(uint16_t), cs_);
         if (L.is_rad) {
@@ -3639,6 +3737,12 @@ bool PlainModel::load_loop(std::string& err) {
             strata::gpu::memset_async(L.b_cur, 0, (size_t) L.D * sizeof(float), cs_);
         }
         k::add_inplace(L.b_cur, L.b_wo, std::min(L.D, 64), cs_);
+        strata::gpu::memset_async(L.b_q, 0, (size_t) wm * (size_t) (L.NH * L.HD) * sizeof(float), cs_);
+        strata::gpu::memset_async(L.b_r, 0, (size_t) wm * (size_t) (L.NH * L.d_rel) * sizeof(float), cs_);
+        strata::gpu::memset_async(L.b_sinks, 0, (size_t) wm * (size_t) L.NH * sizeof(float), cs_);
+        strata::gpu::memset_async(L.b_gate_attn, 0, (size_t) wm * (size_t) (L.NH * L.HD) * sizeof(float), cs_);
+        strata::gpu::memset_async(L.b_k_raw, 0, (size_t) wm * (size_t) kv_dim * sizeof(float), cs_);
+        strata::gpu::memset_async(L.b_v_raw, 0, (size_t) wm * (size_t) kv_dim * sizeof(float), cs_);
         k::RelPosAttnShape wsh{};
         wsh.n_head = L.NH;
         wsh.n_head_kv = L.NKV;
@@ -3660,15 +3764,19 @@ bool PlainModel::load_loop(std::string& err) {
             const auto& sl0 = L.slayers[0];
             strata::gpu::memset_async(L.b_in3, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
             loop_linear_strata(L, *sl0.wq, L.b_in3, L.b_q, wm, -1, cs_);
-            loop_linear_strata(L, *sl0.wrouter, L.b_in3, L.b_r_logits, wm, -1, cs_);
+            strata::gpu::memset_async(L.b_mlp_in, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
+            loop_linear_strata(L, *sl0.wrouter, L.b_mlp_in, L.b_r_logits, wm, -1, cs_);
             strata::gpu::memset_async(L.b_topk_idx, 0, (size_t) wm * (size_t) L.K * sizeof(int32_t), cs_);
             strata::gpu::memset_async(L.b_topk_w, 0, (size_t) wm * (size_t) L.K * sizeof(float), cs_);
-            strata::gpu::memset_async(L.b_mlp_in, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
             loop_run_moe_rad(L, 0, wm, L.K, nullptr, cs_);
             strata::gpu::memset_async(L.b_h_norm, 0, (size_t) L.D * sizeof(float), cs_);
             loop_linear_strata(L, *L.s_unembed, L.b_h_norm, L.b_logits, 1, L.V_un, cs_);
         }
         if (L.is_strata && !L.is_rad && !L.slayers.empty()) {
+            strata::gpu::memset_async(L.b_wo_raw, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
+            strata::gpu::memset_async(L.b_wo, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
+            strata::gpu::memset_async(L.b_mlp_in, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
+            strata::gpu::memset_async(L.b_r_logits, 0, (size_t) wm * (size_t) L.E * sizeof(float), cs_);
             const auto& sl0 = L.slayers[0];
             if (wm >= 2 && L.D >= 64) {
                 k::strata_linear_decode(k::kStrataFmtF32, reinterpret_cast<const uint8_t*>(L.b_cur), 16, 16, 64,
@@ -3766,6 +3874,7 @@ bool PlainModel::loop_reset(std::string& err) {
     L.pending_tok = -1;
     L.pending_pos = 0;
     L.pending_drafts.clear();
+    L.pending_draft_dists.clear();
     L.last_ver_slot = -1;
     if (!strata::gpu::stream_sync(cs_)) {
         err = std::string("plain loop: reset: ") + strata::gpu::last_error();
@@ -5187,7 +5296,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             // and the projection must come before the short convolution, which mixes each channel over time with its
             // own taps and so does not commute with it.  Its output keeps the fused paths below; a vector switched off
             // for the request leaves b_wo_raw untouched.
-            if (k::cvec().covers_block_out(ip)) k::cvec_apply_block_out(L.b_wo_raw, ip, M, D, cs);
+            if (k::cvec().covers_block_out(ip, 0)) k::cvec_apply_block_out(L.b_wo_raw, ip, M, D, cs, 0);
             if (!ops_ref && !sp_pad && M == 1 && n_active_slots == 1 && !save_ring) {
                 k::sconv4_m1_res_or_block(L.b_wo_raw, sc_layer + L.sconv_attn_off, L.sc_hist_attn[(size_t) visit],
                                           d_slot_ids, L.b_cur,
@@ -5672,7 +5781,44 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                         p.counter = (uint64_t) positions[r0];
                         p.logit_bias = L.logit_bias_dev;
                         p.allowed = L.allowed_dev;
-                        k::sample_tokens(L.b_logits, rc, V_un, L.hist_dev, L.hist_len, p, L.b_out_tok, cs);
+                        const bool cap_cands = L.capture_cands && L.d_cand != nullptr && L.h_cand != nullptr &&
+                                               r0 + rc <= L.cand_cap && !p.greedy && p.temperature > 0.0f;
+                        if (L.bonus_sampler_on && M >= 2 && r0 + rc == M) {
+                            if (rc > 1) {
+                                if (cap_cands) {
+                                    k::sample_candidates(L.b_logits, rc - 1, V_un, L.hist_dev, L.hist_len, p,
+                                                         L.d_cand + r0, L.b_out_tok, cs);
+                                } else {
+                                    k::sample_tokens(L.b_logits, rc - 1, V_un, L.hist_dev, L.hist_len, p, L.b_out_tok,
+                                                     cs);
+                                }
+                            }
+                            k::SamplerParams bp = L.bonus_sampler;
+                            bp.counter = (uint64_t) positions[M - 1];
+                            bp.logit_bias = L.logit_bias_dev;
+                            const size_t words = ((size_t) V_un + 31) / 32;
+                            bp.allowed = (L.allowed_dev != nullptr && L.allowed_rows >= M)
+                                             ? L.allowed_dev + (size_t) (M - 1) * words
+                                             : L.allowed_dev;
+                            const int32_t* b_hist = (bp.penalty_last_n > 0) ? L.hist_dev : nullptr;
+                            const int b_hlen = b_hist != nullptr ? L.hist_len : 0;
+                            if (cap_cands) {
+                                k::sample_candidates(L.b_logits + (size_t) (rc - 1) * (size_t) V_un, 1, V_un, b_hist,
+                                                     b_hlen, bp, L.d_cand + (r0 + rc - 1), L.b_out_tok + (rc - 1), cs);
+                            } else {
+                                k::sample_tokens(L.b_logits + (size_t) (rc - 1) * (size_t) V_un, 1, V_un, b_hist,
+                                                 b_hlen, bp, L.b_out_tok + (rc - 1), cs);
+                            }
+                        } else if (cap_cands) {
+                            k::sample_candidates(L.b_logits, rc, V_un, L.hist_dev, L.hist_len, p, L.d_cand + r0,
+                                                 L.b_out_tok, cs);
+                        } else {
+                            k::sample_tokens(L.b_logits, rc, V_un, L.hist_dev, L.hist_len, p, L.b_out_tok, cs);
+                        }
+                        if (cap_cands) {
+                            strata::gpu::copy_async(L.h_cand + r0, L.d_cand + r0,
+                                                    (size_t) rc * sizeof(k::SampleCandidates), cs);
+                        }
                     }
                     strata::gpu::copy_async(out_toks + r0, L.b_out_tok, (size_t) rc * 4, cs);
                 }
@@ -5835,11 +5981,13 @@ bool PlainModel::loop_spec_start(int32_t first, int64_t pos, std::string& err, b
     L.pending_tok = first;
     L.pending_pos = pos;
     L.pending_drafts.clear();
+    L.pending_draft_dists.clear();
     if (L.dspark_shortlist && L.dspark_shortlist->active() && L.dspark_unemb_dev != nullptr) {
         L.dspark_shortlist->observe_tokens(&first, 1, L.dspark_unemb_dev, cs_);
     }
     if (!no_mtp && L.dspark.loaded() && pos > 0 && pos + L.dspark.config().block_rows < L.max_ctx) {
         const auto t0 = Clock::now();
+        L.dspark.set_draft_sampling(L.sampler, opt_.coupled_draft);
         const int max_d = opt_.spec >= 2 ? std::min(L.dspark.config().block_rows - 1, opt_.spec - 1)
                                          : (L.dspark.config().block_rows - 1);
         float min_p = 0.0f, min_cum_p = 0.0f;
@@ -5848,6 +5996,10 @@ bool PlainModel::loop_spec_start(int32_t first, int64_t pos, std::string& err, b
         const int nd = L.dspark.draft_block(0, first, (int) pos, d.data(), max_d, min_p, min_cum_p);
         L.spec_ms_draft += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         L.pending_drafts.assign(d.begin(), d.begin() + nd);
+        if (L.dspark.n_draft_dists() > 0 && L.dspark.draft_dists() != nullptr) {
+            const int nc = std::min(nd, L.dspark.n_draft_dists());
+            L.pending_draft_dists.assign(L.dspark.draft_dists(), L.dspark.draft_dists() + nc);
+        }
     }
     (void) err;
     return true;
@@ -5869,13 +6021,30 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
         nd = std::min((int) L.pending_drafts.size(), (int) std::min<int64_t>(limit - 1, L.ring_cap - 1));
     }
 
-    const int M = 1 + nd;
+    int M = 1 + nd;
     std::vector<int32_t> win((size_t) M), sids((size_t) M, 0), posv((size_t) M), out((size_t) M);
     win[0] = L.pending_tok;
     posv[0] = (int32_t) L.pending_pos;
     for (int i = 0; i < nd; ++i) {
         win[(size_t) i + 1u] = draft_ptr[i];
         posv[(size_t) i + 1u] = (int32_t) (L.pending_pos + 1 + i);
+    }
+    const auto pcut = strata::program::cut_window_at_phase(phase_sampling_, cur_phase_, win.data(), M);
+    if (pcut.T < M) {
+        M = pcut.T;
+        nd = M - 1;
+        win.resize((size_t) M);
+        sids.resize((size_t) M);
+        posv.resize((size_t) M);
+        out.resize((size_t) M);
+    }
+    if (pcut.split_bonus) {
+        const auto bsp = strata::program::resolve_phase_sampling(base_sampler_, phase_sampling_, pcut.bonus_phase,
+                                                                 phase_grammar_, phase_hist_n_);
+        if (!strata::program::same_phase_sampling(L.sampler, bsp)) loop_set_bonus_sampler(&bsp);
+        else loop_set_bonus_sampler(nullptr);
+    } else {
+        loop_set_bonus_sampler(nullptr);
     }
 
     // Snapshot ShortConv before verify window if needed.
@@ -5891,11 +6060,63 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
         }
     }
 
+    const bool sampled = !L.sampler.greedy && L.sampler.temperature > 0.0f;
+    const bool from_dspark = (ext == nullptr || n_ext <= 0) && !no_mtp && !L.pending_draft_dists.empty();
+    int valid_trav_nd = 0;
+    if (sampled && opt_.coupled_draft && strata::core::draft_verify_traversal_active() && from_dspark &&
+        follow == nullptr && nd > 0) {
+        const int cap_d = std::min(nd, (int) L.pending_draft_dists.size());
+        while (valid_trav_nd < cap_d &&
+               strata::spec::draft_dist_binds(L.pending_draft_dists[(size_t) valid_trav_nd], L.sampler.seed,
+                                              (uint64_t) (L.pending_pos + valid_trav_nd), win[(size_t) valid_trav_nd + 1u],
+                                              L.V_un)) {
+            ++valid_trav_nd;
+        }
+        if (valid_trav_nd > 0 && L.cand_cap < M) {
+            strata::gpu::free(L.d_cand);
+            strata::gpu::free(L.h_cand);
+            L.d_cand = nullptr;
+            L.h_cand = nullptr;
+            L.cand_cap = 0;
+            const int want = std::max(M, (int) k::kWindowMaxT);
+            if (!strata::gpu::alloc_device(&L.d_cand, (size_t) want * sizeof(k::SampleCandidates)) ||
+                !strata::gpu::alloc_host(&L.h_cand, (size_t) want * sizeof(k::SampleCandidates))) {
+                strata::gpu::free(L.d_cand);
+                strata::gpu::free(L.h_cand);
+                L.d_cand = nullptr;
+                L.h_cand = nullptr;
+                loop_set_bonus_sampler(nullptr);
+                err = "plain loop: traversal candidate staging allocation failed";
+                return false;
+            }
+            L.cand_cap = want;
+        }
+    }
+
     const auto t0 = Clock::now();
-    if (!run_loop_forward(*this, L, spec_, cache_, res_, src_, pool_, emb_rows_, cs_, step_form_,
-                          /*allow_timing=*/true, win.data(), sids.data(), posv.data(), M, 2, out.data(), logits,
-                          L.dspark.loaded(), nullptr, {}, err))
-        return false;
+    bool fwd_ok = false;
+    {
+        struct LoopCandGuard {
+            bool& flag;
+            ~LoopCandGuard() { flag = false; }
+        } guard{L.capture_cands};
+        L.capture_cands = (valid_trav_nd > 0);
+        fwd_ok = run_loop_forward(*this, L, spec_, cache_, res_, src_, pool_, emb_rows_, cs_, step_form_,
+                                  /*allow_timing=*/true, win.data(), sids.data(), posv.data(), M, 2, out.data(),
+                                  logits, L.dspark.loaded(), nullptr, {}, err);
+    }
+    loop_set_bonus_sampler(nullptr);
+    if (!fwd_ok) return false;
+    if (valid_trav_nd > 0 && L.h_cand != nullptr && M <= strata::spec::kTravMaxRows) {
+        strata::spec::TargetRowView rows[strata::spec::kTravMaxRows];
+        for (int t = 0; t < M; ++t) {
+            rows[t].ids = L.h_cand[t].ids;
+            rows[t].val = L.h_cand[t].val;
+            rows[t].n = L.h_cand[t].count;
+        }
+        (void) strata::spec::trav_verify_chain(win.data(), M, L.pending_draft_dists.data(), valid_trav_nd, rows,
+                                               L.V_un, L.sampler.seed, (uint64_t) L.pending_pos, out.data());
+    }
     L.spec_ms_check += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
     auto is_stop = [&](int32_t t) { return std::find(stop.begin(), stop.end(), t) != stop.end(); };
@@ -5906,6 +6127,7 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
         if (i == nd || tok != draft_ptr[i] || is_stop(tok) || kept >= limit) break;
     }
     n_emit = kept;
+    advance_phase(emitted, kept);
 
     // O(1) ShortConv + DSpark rollback when any draft was rejected.
     ++L.spec_windows;
@@ -5935,6 +6157,7 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
     L.pending_pos += kept;
     L.pending_tok = emitted[kept - 1];
     L.pending_drafts.clear();
+    L.pending_draft_dists.clear();
     if (L.dspark_shortlist && L.dspark_shortlist->active() && L.dspark_unemb_dev != nullptr && kept > 0) {
         L.dspark_shortlist->observe_tokens(emitted, kept, L.dspark_unemb_dev, cs_);
     }
@@ -5942,6 +6165,7 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
                             L.pending_pos + L.dspark.config().block_rows < L.max_ctx;
     if (will_draft) {
         const auto td0 = Clock::now();
+        L.dspark.set_draft_sampling(L.sampler, opt_.coupled_draft);
         const int max_d = opt_.spec >= 2 ? std::min(L.dspark.config().block_rows - 1, opt_.spec - 1)
                                          : (L.dspark.config().block_rows - 1);
         float min_p = 0.0f, min_cum_p = 0.0f;
@@ -5950,6 +6174,10 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
         const int nnew = L.dspark.draft_block(0, L.pending_tok, (int) L.pending_pos, d.data(), max_d, min_p, min_cum_p);
         L.spec_ms_draft += std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
         L.pending_drafts.assign(d.begin(), d.begin() + nnew);
+        if (L.dspark.n_draft_dists() > 0 && L.dspark.draft_dists() != nullptr) {
+            const int nc = std::min(nnew, L.dspark.n_draft_dists());
+            L.pending_draft_dists.assign(L.dspark.draft_dists(), L.dspark.draft_dists() + nc);
+        }
     } else if (nd > 0 && kept <= nd) {
         strata::gpu::stream_sync(cs_);
     }
@@ -6014,6 +6242,7 @@ bool PlainModel::loop_restore_state(const Snapshot& snap, std::string& err) {
     }
     L.pending_tok = -1;
     L.pending_drafts.clear();
+    L.pending_draft_dists.clear();
     return true;
 }
 
@@ -6206,7 +6435,18 @@ bool PlainModel::loop_set_slot_logit_bias(int slot, const std::vector<float>& bi
     return strata::gpu::copy(L.slot_bias_dev[(size_t) s], bias.data(), bias.size() * 4);
 }
 
-void PlainModel::loop_set_sampler(const k::SamplerParams& sp) { loop_->sampler = sp; }
+void PlainModel::loop_set_sampler(const k::SamplerParams& sp) {
+    loop_->sampler = sp;
+    loop_->bonus_sampler_on = false;
+}
+void PlainModel::loop_set_bonus_sampler(const k::SamplerParams* sp) {
+    if (sp != nullptr) {
+        loop_->bonus_sampler = *sp;
+        loop_->bonus_sampler_on = true;
+    } else {
+        loop_->bonus_sampler_on = false;
+    }
+}
 
 bool PlainModel::loop_prompt_warm(std::string& err) {
     auto& L = *loop_;

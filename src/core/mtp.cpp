@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
@@ -11,6 +12,7 @@
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 
+#include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -18,6 +20,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/iqr.hpp"
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -113,6 +116,10 @@ bool mapped(size_t bytes, void** h, void** d) {
     return strata::gpu::device_pointer(d, *h);
 }
 
+uint64_t s2_blob_bytes(const ModelGeometry& g) {
+    return 3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff * 18ull / 64ull;
+}
+
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
     strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
     s.n_head = g.n_head;
@@ -181,11 +188,11 @@ MtpDrafter::~MtpDrafter() {
     if (cs_) strata::gpu::stream_destroy(cs_);
     if (side_) strata::gpu::stream_destroy(side_);
     if (owns_weights_ && dense_) strata::gpu::free(dense_);
+    if (owns_weights_ && hc_q8_) strata::gpu::free(hc_q8_);
     if (owns_weights_ && experts_) strata::gpu::free(experts_);
     if (state_arena_) strata::gpu::free(state_arena_);
     if (arena_) strata::gpu::free(arena_);
     if (head_logits_) strata::gpu::free(head_logits_);
-    for (auto& w : hc_q8_) for (uint8_t* p : w) if (p) strata::gpu::free(p);
     // (dhead_ and dvocab_ are subset_'s rows and ids, freed with it: upstream's DraftSubset)
     for (void* p : {(void*) sk_bits_, (void*) sk_scale_, (void*) sk_cand_, (void*) sk_logits_, (void*) sk_rows_})
         if (p) strata::gpu::free(p);
@@ -227,9 +234,11 @@ void MtpDrafter::release_weights(bool keep_head) {
     drop(head_logits_);
     if (owns_weights_) {
         drop(dense_);
+        drop(hc_q8_);
         drop(experts_);
     }
     dense_ = nullptr;
+    hc_q8_ = nullptr;
     experts_ = nullptr;
     drop(h_tok_);
     drop(h_step_);
@@ -259,6 +268,12 @@ const float* MtpDrafter::f32(const char* name) const {
 }
 const uint16_t* MtpDrafter::bf16(const char* name) const {
     for (const auto& t : tensors_) if (t.name == name && t.kind == "bf16") return (const uint16_t*) (dense_ + t.off);
+    return nullptr;
+}
+const uint8_t* MtpDrafter::hc_q8(const char* name) const {
+    if (hc_q8_ == nullptr) return nullptr;
+    for (const auto& t : tensors_)
+        if (t.name == name && t.hc_q8_off != ~uint64_t{0}) return hc_q8_ + t.hc_q8_off;
     return nullptr;
 }
 int MtpDrafter::q8_type(const char* name) const {
@@ -295,6 +310,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             return false;
         }
         dense_ = shared->dense_;
+        hc_q8_ = shared->hc_q8_;
         experts_ = shared->experts_;
         experts_host_ = shared->experts_host_;
         tensors_ = shared->tensors_;
@@ -375,16 +391,72 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             }
             Runtime::get().finish(Runtime::get().compute());
         }
+        // Quantize the draft layer's six hyper-connection down/up projections from BF16 into a compact Q8_0
+        // (kNativeQ8Rows) copy when XESTRATA_HC_Q8 is enabled and VRAM allows (~13 MiB for 35B), halving HC traffic
+        // on every draft step while keeping dense_'s BF16 intact for Prefill::draft_kv.  XeStrata-890M: an integrated
+        // GPU's memory is the system RAM, so the copy is made there whatever the free memory (as XESTRATA_HC_Q8's
+        // default for the main layers is on there); XESTRATA_MTP_HC_Q8=0 (STRATA_MTP_HC_Q8=0) keeps the drafter's
+        // BF16 read alone.  The read then takes fused_gr_read_multi's Q8_0 path (its v2 where mixed's q8_1 is not
+        // written by the read, fused_gr_q8_fuse).
+        static const bool mtp_hc_q8 = [] {
+            const char* v = strata::env_get("MTP_HC_Q8");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        if (mtp_hc_q8 && NativeDense::hc_q8_wanted() && strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) &&
+            strata::kernels::native_q8_0_rows_ok((int) g.hc_lr) &&
+            strata::kernels::native_q8_0_rows_ok((int) (g.hc * g.n_embd))) {
+            static const char* const hc_names[] = {
+                "attn_hyper_connection.input_mix_weight_down.weight",
+                "attn_hyper_connection.input_mix_weight_up.weight",
+                "mlp_hyper_connection.input_mix_weight_down.weight",
+                "mlp_hyper_connection.input_mix_weight_up.weight",
+                "hyper_connection_mixer.input_mix_weight_down.weight",
+                "hyper_connection_mixer.input_mix_weight_up.weight",
+            };
+            std::vector<Tensor*> hc_list;
+            uint64_t total_q8 = 0;
+            for (Tensor& t : tensors_) {
+                if (t.kind != "bf16" || t.cols <= 0 || t.rows <= 0 || t.cols % 32 != 0 || t.cols > INT_MAX ||
+                    t.rows > INT_MAX || !strata::kernels::native_q8_0_rows_ok((int) t.cols))
+                    continue;
+                bool wanted = false;
+                for (const char* n : hc_names) wanted = wanted || t.name == n;
+                if (!wanted) continue;
+                const uint64_t q8_bytes = (uint64_t) t.cols / 32 * 34 * (uint64_t) t.rows;
+                total_q8 = (total_q8 + 255u) & ~uint64_t{255};
+                t.hc_q8_off = total_q8;
+                total_q8 += q8_bytes;
+                hc_list.push_back(&t);
+            }
+            const bool forced = strata::env_auto("HC_Q8") == 1 || integrated_gpu(Runtime::get().device());
+            size_t free_b = 0, total_b = 0;
+            const bool vram_ok = forced || (strata::gpu::mem_info(&free_b, &total_b) &&
+                                            free_b > total_q8 && (double) total_q8 / (double) free_b <= 0.05);
+            if (hc_list.size() == 6 && total_q8 > 0 && vram_ok && strata::gpu::alloc_device((void**) &hc_q8_, total_q8)) {
+                void* const cs0 = &Runtime::get().compute();
+                for (Tensor* t : hc_list) {
+                    const uint64_t nb = (uint64_t) t->cols / 32 * (uint64_t) t->rows;
+                    uint8_t* dst = hc_q8_ + t->hc_q8_off;
+                    strata::kernels::fused_gr_quantize_q8_0(reinterpret_cast<const uint16_t*>(dense_ + t->off), dst,
+                                                            (int64_t) nb, cs0);
+                    strata::kernels::native_q8_0_to_rows(dst, (int) t->cols, (int) t->rows, cs0);
+                }
+                Runtime::get().finish(Runtime::get().compute());
+                vram_ += total_q8;
+            } else {
+                for (Tensor* t : hc_list) t->hc_q8_off = ~uint64_t{0};
+            }
+        }
     }
     // ---- the routed experts (Flash-Next's 512), one blob each
     if (shared == nullptr) {
-        const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+        const uint64_t bytes = (uint64_t) g.n_expert * s2_blob_bytes(g);
         std::error_code size_ec;
         const uintmax_t file_bytes = std::filesystem::file_size(rt_dir + "/experts.bin", size_ec);
         if (!size_ec && file_bytes != bytes) {   // another model's experts (a shorter file is "truncated" below too)
             err = "mtp: " + rt_dir + "/experts.bin is " + std::to_string(file_bytes) + " B, and this engine (" +
                   kGeometryName + ") reads " + std::to_string(g.n_expert) + " experts of " +
-                  std::to_string(strata::kernels::cpu::BLOB) + " B: the drafter was made for another model";
+                  std::to_string(s2_blob_bytes(g)) + " B: the drafter was made for another model";
             return false;
         }
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
@@ -449,6 +521,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     qsa_set_kv_hybrid(kv_hybrid_was);
     qsa_state_zero(st_, g, nullptr);
     strata::gpu::device_sync();
+    kv_vram_bytes_ = sb;
     vram_ += sb;
 
     // ---- buffers
@@ -528,9 +601,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     else
         std::fprintf(stderr, "xestrata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in "
                              "%.2f s (%.0f MiB/s)\n",
-                     (double) vram_ / 1048576.0, (double) g.n_expert * strata::kernels::cpu::BLOB / 1048576.0,
+                     (double) vram_ / 1048576.0, (double) g.n_expert * (double) s2_blob_bytes(g) / 1048576.0,
                      (double) tensors_.back().off / 1048576.0, files_s,
-                     files_s > 0 ? ((double) g.n_expert * strata::kernels::cpu::BLOB + (double) tensors_.back().off) /
+                     files_s > 0 ? ((double) g.n_expert * (double) s2_blob_bytes(g) + (double) tensors_.back().off) /
                                        1048576.0 / files_s : 0.0);
     return true;
 }
@@ -584,7 +657,7 @@ bool MtpDrafter::experts_to_host(std::string& err) {
         return false;
     }
     const OnDevice on(device_);
-    const uint64_t bytes = (uint64_t) g_->n_expert * strata::kernels::cpu::BLOB;
+    const uint64_t bytes = (uint64_t) g_->n_expert * s2_blob_bytes(*g_);
     uint8_t* h = nullptr;
     if (!strata::gpu::alloc_host((void**) &h, bytes)) {
         err = "mtp: " + std::to_string(bytes >> 20) + " MiB of pinned memory for the routed experts: " +
@@ -621,19 +694,23 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
     if (dhead_ == nullptr && owns_draft_head_ && !full_head_env())
         bytes += (uint64_t) DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_) * (head_row_bytes + 4);
-    // the draft head's fast path (2-stage sketch or 2-bit), an upper bound (dropped where it does not measure faster)
-    if (sketch_ == nullptr && int2_ == nullptr && owns_draft_head_ && !coupled_draft_env() && g_ != nullptr) {
+    // the draft head's fast path (2-stage sketch or 2-bit), an upper bound (dropped where it does not measure faster);
+    // greedy drafting uses it even when coupled sampling is enabled for sampled requests.
+    if (sketch_ == nullptr && int2_ == nullptr && owns_draft_head_ && g_ != nullptr) {
         const int64_t sub = full_head_env() ? 0 : DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_);
         const int64_t rows = sub > 0 ? sub : n_vocab;
+        const char* int2_env = strata::env_get("DRAFT_INT2");
+        const bool force_int2 = int2_env != nullptr && int2_env[0] != 0 && std::strtol(int2_env, nullptr, 10) != 0;
+        const int sk_mode = DraftHeadSketch::env_mode();
+        const bool try_sketch = !force_int2 && sk_mode != 0 && (sk_mode == 1 || rows >= DraftHeadSketch::kMinVocab);
         uint64_t fast_bytes = 0;
-        if (DraftHeadSketch::env_mode() != 0 && (rows >= DraftHeadSketch::kMinVocab || DraftHeadSketch::env_mode() == 1))
-            fast_bytes = std::max(fast_bytes, DraftHeadSketch::estimate_bytes(rows, (int) g_->n_embd, (size_t) head_row_bytes));
-        if (int2_allowed(g_->n_embd)) {
+        if (try_sketch) {
+            fast_bytes = DraftHeadSketch::estimate_bytes(rows, (int) g_->n_embd, (size_t) head_row_bytes);
+        } else if (int2_allowed(g_->n_embd)) {
             constexpr int kMaxCand = strata::kernels::kTopKMax;
-            const uint64_t int2_b = (uint64_t) rows * strata::kernels::int2_row_bytes((int) g_->n_embd) +
-                                    (uint64_t) kMaxCand * (8 + head_row_bytes) +
-                                    strata::kernels::topk_scratch_bytes(rows, kMaxCand);
-            fast_bytes = std::max(fast_bytes, int2_b);
+            fast_bytes = (uint64_t) rows * strata::kernels::int2_row_bytes((int) g_->n_embd) +
+                         (uint64_t) kMaxCand * (8 + head_row_bytes) +
+                         strata::kernels::topk_scratch_bytes(rows, kMaxCand);
         }
         bytes += fast_bytes;
     }
@@ -782,35 +859,52 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     // the draft head's token subset, when tools/draft_vocab.py wrote one (the shared part: core/draft_head)
     const std::string vocab = rt_dir_ + "/" + vocab_file_;
     if (dhead_ == nullptr && shared == nullptr && !full_head_env() && DraftSubset::file_tokens(vocab) > 0) {
-        auto sub = std::make_shared<DraftSubset>();
-        if (!sub->load(vocab, n_vocab_, head->weights(), head->row_bytes(), nullptr, "xestrata mtp", err, parkable_head_)) return false;
-        if (sub->size() > 0) {
-            subset_ = sub;
-            dhead_ = const_cast<uint8_t*>(sub->rows());
-            dvocab_ = const_cast<int32_t*>(sub->ids_device());
-            dvocab_host_ = sub->ids();
-            n_dvocab_ = sub->size();
-            vram_ += sub->bytes();
+        if (head->weights() != nullptr) {
+            auto sub = std::make_shared<DraftSubset>();
+            if (!sub->load(vocab, n_vocab_, head->weights(), head->row_bytes(), nullptr, "xestrata mtp", err, parkable_head_)) return false;
+            if (sub->size() > 0) {
+                subset_ = sub;
+                dhead_ = const_cast<uint8_t*>(sub->rows());
+                dvocab_ = const_cast<int32_t*>(sub->ids_device());
+                dvocab_host_ = sub->ids();
+                n_dvocab_ = sub->size();
+                vram_ += sub->bytes();
+            }
+        } else if (head->iqr_weight() != nullptr && DraftHeadSketch::env_mode() != 0 &&
+                   head->iqr_weight()->form.kind == strata::kernels::iqr::Kind::SignedI8) {
+            auto sub = std::make_shared<DraftSubset>();
+            if (sub->load_ids(vocab, n_vocab_, "xestrata mtp", err) && sub->size() > 0 && sub->size() <= n_vocab_) {
+                subset_ = sub;
+                dvocab_ = const_cast<int32_t*>(sub->ids_device());
+                dvocab_host_ = sub->ids();
+                n_dvocab_ = sub->size();
+                vram_ += sub->bytes();
+            } else {
+                err.clear();
+            }
         }
     }
     if ((coupled_draft_env() || spec_prob_on()) && cparams_ == nullptr && !setup_coupled(err)) return false;
-    if (!make_hc_q8(err)) return false;
     if (shared == nullptr && !make_sketch(err)) return false;
     if (shared == nullptr && draft_penalty_on() && coupled_ok_ && sk_bits_ != nullptr)
         std::fprintf(stderr, "xestrata mtp: a request's drafts take its penalties over the sketch's candidates "
                              "(XESTRATA_DRAFT_PENALTY=0 turns this off)\n");
-    // upstream XeStrata's fast draft heads (setup_fast_head: its two-stage sketch or the head at 2 bits; the dynamic
-    // shortlist, setup_shortlist): only where the one-bit sketch above is off (STRATA_MTP_SKETCH=0); the sketch already
-    // reads a quarter of the head, and each of them re-picks the head's rows
+    // upstream XeStrata's fast draft heads (setup_fast_head: its two-stage sketch or the head at 2 bits, an IQR head's
+    // sketch; the dynamic shortlist, setup_shortlist): only where the one-bit sketch above is off (STRATA_MTP_SKETCH=0,
+    // or a head without rows of its own to sketch); the sketch already reads a quarter of the head, and each of them
+    // re-picks the head's rows.  The coupled draws (XESTRATA_SPEC_COUPLED, STRATA_SPEC_PROB) read the whole head's
+    // logits: the fast head serves the greedy graphs only, and the shortlist is not taken with them
     if (shared != nullptr) {
         sketch_ = shared->sketch_;
         int2_ = shared->int2_;
-    } else if (sk_bits_ == nullptr && !coupled_draft_env() && !spec_prob_on()) {   // coupled sampling reads the whole head's logits
-        if (DraftShortlist::env_cap() > 0 && dhead_ == nullptr && !full_head_env() && setup_shortlist()) {
+    } else if (sk_bits_ == nullptr) {
+        const bool coupled = coupled_draft_env() || spec_prob_on();
+        if (DraftShortlist::env_cap() > 0 && dhead_ == nullptr && !full_head_env() && !coupled && setup_shortlist()) {
             // Explicit XESTRATA_MTP_SHORTLIST=N requested; skip sketch and 2-bit heads.
         } else {
-            if (sketch_ == nullptr && int2_ == nullptr) setup_fast_head();
-            if (sketch_ == nullptr && int2_ == nullptr && dhead_ == nullptr && !full_head_env()) (void) setup_shortlist();
+            if (sketch_ == nullptr && int2_ == nullptr) setup_fast_head();   // used by greedy graphs; coupled uses full logits
+            if (sketch_ == nullptr && int2_ == nullptr && dhead_ == nullptr && !full_head_env() && !coupled)
+                (void) setup_shortlist();
         }
     }
     return true;
@@ -822,7 +916,9 @@ bool MtpDrafter::make_sketch(std::string& err) {
         const char* v = std::getenv("STRATA_MTP_SKETCH");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    if (!on || sk_bits_ != nullptr || head_ == nullptr) return true;
+    // (an IQR head has no rows of its own here: its sketch is setup_fast_head's)
+    if (!on || sk_bits_ != nullptr || head_ == nullptr || head_->weights() == nullptr || head_->iqr_weight() != nullptr)
+        return true;
     if (head_->type() < 0 || head_->type() >= GGML_TYPE_COUNT) {   // the engine's own row layouts, not GGUF row order
         std::fprintf(stderr, "xestrata: mtp: the head sketch is off: the head's type %d is the engine's row layout, "
                              "not a ggml type\n", (int) head_->type());
@@ -888,47 +984,6 @@ bool MtpDrafter::make_sketch(std::string& err) {
     return true;
 }
 
-namespace {
-const char* const kHcName[3] = {"attn_hyper_connection", "mlp_hyper_connection", "hyper_connection_mixer"};
-}
-
-bool MtpDrafter::make_hc_q8(std::string& err) {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_HC_Q8");
-        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
-    }();
-    if (!on || hc_q8_[0][0] != nullptr) return true;
-    const int64_t D = g_->hc * g_->n_embd, LR = g_->hc_lr;
-    if (!strata::kernels::fused_gr_supported(g_->n_embd, g_->hc, LR) || !strata::kernels::native_q8_0_rows_ok((int) D) ||
-        !strata::kernels::native_q8_0_rows_ok((int) LR))
-        return true;
-    uint64_t bytes_all = 0;
-    for (int w = 0; w < 3; ++w)
-        for (int up = 0; up < 2; ++up) {
-            const std::string name = std::string(kHcName[w]) + (up ? ".input_mix_weight_up.weight" : ".input_mix_weight_down.weight");
-            const uint16_t* src = bf16(name.c_str());
-            const int64_t ne0 = up ? LR : D, ne1 = up ? D : LR;   // a row's values, the rows
-            const uint64_t bytes = (uint64_t) (ne0 / 32 * 34) * (uint64_t) ne1;
-            if (!strata::gpu::alloc_device((void**) &hc_q8_[w][up], bytes)) {
-                err = "mtp: the hyper-connections' Q8_0 copies do not fit (STRATA_MTP_HC_Q8=0 keeps the BF16 read)";
-                return false;
-            }
-            strata::kernels::fused_gr_quantize_q8_0(src, hc_q8_[w][up], ne0 * ne1 / 32, cs_);
-            strata::kernels::native_q8_0_to_rows(hc_q8_[w][up], (int) ne0, (int) ne1, cs_);
-            bytes_all += bytes;
-        }
-    if (!strata::gpu::stream_sync(cs_)) { err = std::string("mtp: hyper-connection Q8_0: ") + strata::gpu::last_error(); return false; }
-    vram_ += bytes_all;
-    std::fprintf(stderr, "xestrata mtp: the hyper-connections read from Q8_0 copies (%.1f MiB; STRATA_MTP_HC_Q8=0: BF16)\n",
-                 (double) bytes_all / 1048576.0);
-    return true;
-}
-
-void MtpDrafter::hc_q8_args(int which, strata::kernels::FusedGrArgs& a) const {
-    a.q8_down = hc_q8_[which][0];
-    a.q8_up = hc_q8_[which][1];
-}
-
 bool MtpDrafter::setup_shortlist() {
     using namespace strata::kernels;
     if (head_ == nullptr || head_->weights() == nullptr || head_->row_bytes() == 0) return false;
@@ -961,6 +1016,68 @@ bool MtpDrafter::setup_shortlist() {
 // Builds the 2-stage exact sketch draft head (vocab >= 64K) and/or falls back to the 2-bit head, reusing a single
 // pinned host copy of the head rows so startup never transfers the head over PCIe twice.
 void MtpDrafter::setup_fast_head() {
+    if (head_ == nullptr) return;
+    if (head_->iqr_weight() != nullptr) {
+        using namespace strata::kernels;
+        const auto* iq_w = head_->iqr_weight();
+        const int sk_mode = DraftHeadSketch::env_mode();
+        const bool has_sub = (subset_ != nullptr && dvocab_ != nullptr && !dvocab_host_.empty());
+        const int64_t nv = has_sub ? n_dvocab_ : n_vocab_;
+        if (sk_mode == 0 || iq_w->form.kind != iqr::Kind::SignedI8 ||
+            (sk_mode < 0 && nv < DraftHeadSketch::kMinVocab)) {
+            if (has_sub) {
+                vram_ -= subset_->bytes();
+                subset_.reset();
+                dvocab_ = nullptr;
+                dvocab_host_.clear();
+                n_dvocab_ = n_vocab_;
+            }
+            return;
+        }
+        strata::gpu::Stream s = strata::gpu::stream_create();
+        bool on = false;
+        auto h = std::make_shared<DraftHeadSketch>();
+        std::string e;
+        if (s != nullptr && h->build_from_iqr(*iq_w, has_sub ? dvocab_host_.data() : nullptr, nv, s, e)) {
+            const DraftHeadSketch::Exact exact{};
+            const DraftHeadSketch::ExactIndexed exact_idx = [this, iq_w](const uint8_t*, const int32_t* cand,
+                                                                         const int32_t* vmap, int n, float* y,
+                                                                         void* st) {
+                iqr::logits_i8_indexed(*iq_w, sample_, cand, vmap, n, y, st);
+                return true;
+            };
+            const auto full_greedy = [this](int32_t* out_id, float* out_p, void* st) {
+                std::string herr;
+                if (!head_->run(sample_, head_logits_, st, herr)) {
+                    throw std::runtime_error(herr.empty() ? "mtp: IQR head failed" : herr);
+                }
+                SamplerParams sp;
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                sample_tokens(head_logits_, 1, (int) n_vocab_, nullptr, 0, sp, out_id, st);
+                row_top_prob(head_logits_, 1, (int) n_vocab_, out_id, out_p, st);
+            };
+            if (strata::gpu::memset(sample_, 0, (size_t) g_->n_embd * sizeof(float))) {
+                on = h->choose(sample_, nullptr, exact, full_greedy, has_sub ? dvocab_ : nullptr, out_ids_, probs_, s,
+                               "xestrata mtp", has_sub, exact_idx);
+            }
+        } else if (!e.empty()) {
+            std::fprintf(stderr, "xestrata mtp: IQR draft sketch head skipped (%s)\n", e.c_str());
+        }
+        if (s != nullptr) strata::gpu::stream_destroy(s);
+        if (on) {
+            sketch_ = h;
+            vram_ += h->bytes();
+        } else if (has_sub) {
+            vram_ -= subset_->bytes();
+            subset_.reset();
+            dvocab_ = nullptr;
+            dvocab_host_.clear();
+            n_dvocab_ = n_vocab_;
+        }
+        return;
+    }
+    if (head_->weights() == nullptr || head_->row_bytes() == 0) return;
     const int64_t N = g_->n_embd;
     const bool sub = dhead_ != nullptr;
     const int64_t nv = sub ? n_dvocab_ : n_vocab_;
@@ -1012,6 +1129,10 @@ bool MtpDrafter::setup_sketch(const uint8_t* host_rows) {
     const DraftHeadSketch::Exact exact = [this, type, N](const uint8_t* r, int n, float* y, void* s) {
         native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
     };
+    const DraftHeadSketch::ExactIndexed exact_idx = [this, type, N](const uint8_t* w, const int32_t* cand,
+                                                                    const int32_t* vmap, int n, float* y, void* s) {
+        return native_mmvq_indexed(type, w, xq_, y, (int) N, n, cand, vmap, s);
+    };
     const auto full_greedy = [this, type, N, rows, nv, sub](int32_t* out_id, float* out_p, void* s) {
         native_mmvq(type, rows, xq_, head_logits_, (int) N, (int) nv, 1, s);
         SamplerParams sp;
@@ -1025,7 +1146,8 @@ bool MtpDrafter::setup_sketch(const uint8_t* host_rows) {
     bool on = false;
     if (s != nullptr && strata::gpu::memset(sample_, 0, (size_t) N * sizeof(float))) {
         quantize_q8_1(sample_, xq_, (int) N, 1, Q81Rule::Decode, s);
-        on = h->choose(sample_, rows, exact, full_greedy, sub ? dvocab_ : nullptr, out_ids_, probs_, s, "xestrata mtp");
+        on = h->choose(sample_, rows, exact, full_greedy, sub ? dvocab_ : nullptr, out_ids_, probs_, s, "xestrata mtp",
+                       false, exact_idx);
     }
     if (s != nullptr) strata::gpu::stream_destroy(s);
     if (!on) return false;
@@ -1149,6 +1271,9 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         // ---- the attention hyper-connection
+        const uint8_t* attn_q8_d = hc_q8("attn_hyper_connection.input_mix_weight_down.weight");
+        const uint8_t* attn_q8_u = hc_q8("attn_hyper_connection.input_mix_weight_up.weight");
+        const bool attn_q8_fused = attn_q8_d != nullptr && attn_q8_u != nullptr && fused_gr_q8_fuse();
         {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
@@ -1157,18 +1282,27 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
-                hc_q8_args(0, fa[t]);
+                if (attn_q8_d != nullptr && attn_q8_u != nullptr) {
+                    fa[t].q8_down = attn_q8_d; fa[t].q8_up = attn_q8_u;
+                    if (attn_q8_fused) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                }
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
         // ---- attention: K/V into the layer's own cache, then (full) dense attention over every cell
-        quantize_q8_1(mixed_, xq_, (int) N, T, Q81Rule::Decode, cs);
-        native_mmvq(q8_type("self_attn.k_proj.weight"), q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(q8_type("self_attn.v_proj.weight"), q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        if (!attn_q8_fused) quantize_q8_1(mixed_, xq_, (int) N, T, Q81Rule::Decode, cs);
+        const int kt = q8_type("self_attn.k_proj.weight"), vt = q8_type("self_attn.v_proj.weight");
+        const void *kw = q8("self_attn.k_proj.weight"), *vw = q8("self_attn.v_proj.weight");
+        if (!native_mmvq_pair2(kt, kw, vt, vw, xq_, kcur_, vcur_, (int) N, (int) (NKV * HD), T, cs)) {
+            native_mmvq(kt, kw, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+            native_mmvq(vt, vw, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        }
         // the T tokens' K norm, rotation and K/V append each run once over all T rows (the rope keeps each token's
-        // positions)
+        // positions); with glue_fuse K's norm and rotation are one fused launch a row (upstream XeStrata fuses the
+        // one-row case alone)
         if (glue_fuse && fused_nr) {
             for (int t = 0; t < T; ++t)
                 norm_rope(kcur_ + t * NKV * HD, f32("self_attn.k_norm.weight"), (int) NKV, (int) HD, pos + t * NH);
@@ -1236,13 +1370,15 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             qsa_dense_attn_batch(qcur_, pools, step, cap_, s, attn_scratch_, attn_, T, cs, window_);
             if (st_.kv_i4r != 0) fwht_i4r(attn_, (int64_t) T * NH, (int) HD, true, cs);
             else if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
-            for (int t = 0; t < T; ++t)
-                native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
+            // the T rows' heads in one launch (token t's head h is head t * NH + h of attn_ and of qfull_'s q|gate)
+            native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
             quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, Q81Rule::Decode, cs);
         }
         native_mmvq(q8_type("self_attn.o_proj.weight"), q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
         {
+            const uint8_t* mlp_q8_d = hc_q8("mlp_hyper_connection.input_mix_weight_down.weight");
+            const uint8_t* mlp_q8_u = hc_q8("mlp_hyper_connection.input_mix_weight_up.weight");
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
@@ -1251,16 +1387,20 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
-                hc_q8_args(1, fa[t]);
+                if (mlp_q8_d != nullptr && mlp_q8_u != nullptr) {
+                    fa[t].q8_down = mlp_q8_d; fa[t].q8_up = mlp_q8_u;
+                }
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
         // ---- MoE: router, the 512 resident experts, the shared expert, the combine, the write.  A window of more than
         // one token routes in two launches (one router GEMV, one top-10 over all rows; each row bitwise the single
         // call) and combines in one (upstream 868f2ef0)
-        const bool multi = T > 1 && g.n_expert == 512 && K == 10;
+        const bool multi = T > 1 && (native_router_takes((int) g.n_expert, (int) K) ||
+                                     (K >= 1 && K <= 32 && K < g.n_expert && g.n_expert <= 1024));
         // The shared expert reads mixed_ (and xq_, its scratch) and writes shared_ only: a branch beside the
         // router and the routed experts, joined before the combine (upstream 4a5713fb).  STRATA_MTP_SHARED_BRANCH=0:
         // one queue.
@@ -1288,19 +1428,22 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         if (multi) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N,
                                       (int) g.n_expert, T, cs);
-            native_router_top10_multi(logits_, ids_, w_, T, cs);
+            if (native_router_takes((int) g.n_expert, (int) K))
+                native_router_top10_multi(logits_, ids_, w_, T, cs, (int) g.n_expert);
+            else
+                router_top10(logits_, T, (int) g.n_expert, (int) K, ids_, w_, cs);
         } else
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (g.n_expert == 512 && K == 10)
-                native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+            if (native_router_takes((int) g.n_expert, (int) K))
+                native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs, (int) g.n_expert);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) s2_blob_bytes(g), grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs);
+                       hit_xs_, hit_scratch_, parts_, cs, (int) N, (int) g.n_ff);
         if (branch && !strata::gpu::stream_join(cs, side_)) {
             err = std::string("mtp: the shared expert's branch: ") + strata::gpu::last_error();
             return false;
@@ -1317,7 +1460,11 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         const bool head_multi = head_mix_multi_on && fused_gr_supported(N, HC, g.hc_lr);
         const bool write_in_read = glue_fuse && head_multi;   // the read folds the write and leaves it in R_
         if (!write_in_read) gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);   // the T residual writes in one launch
+        bool head_q8_fused = false;   // the read writes sample_'s q8_1 into xq_ itself (the head's quantize is skipped)
         if (head_multi) {
+            const uint8_t* mix_q8_d = hc_q8("hyper_connection_mixer.input_mix_weight_down.weight");
+            const uint8_t* mix_q8_u = hc_q8("hyper_connection_mixer.input_mix_weight_up.weight");
+            head_q8_fused = mix_q8_d != nullptr && mix_q8_u != nullptr && fused_gr_q8_fuse();
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = write_in_read;
@@ -1325,8 +1472,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
-                hc_q8_args(2, fa[t]);
+                if (mix_q8_d != nullptr && mix_q8_u != nullptr) {
+                    fa[t].q8_down = mix_q8_d; fa[t].q8_up = mix_q8_u;
+                    if (head_q8_fused) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                }
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
+                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         } else
@@ -1335,33 +1486,67 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                     bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
                     bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
                     sample_ + t * N, dummy_inj_, cs);
-        quantize_q8_1(sample_, xq_, (int) N, T, Q81Rule::Decode, cs);
+        // the draft head.  XeStrata-890M's one-bit sketch (make_sketch, `sketch`) where it is on; else upstream
+        // XeStrata's heads: an IQR head (its own sketch or its whole read), the two-stage sketch, the head at 2 bits,
+        // or the whole head.  STRATA_SPEC_PROB's q may come from the one-bit sketch's candidates alone (any q keeps the
+        // target's distribution): the head's read is the sketch's, not the whole head's (STRATA_SPEC_PROB_SKETCH=0: the
+        // whole head).  An IQR head has no one-bit sketch (make_sketch).
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        // STRATA_SPEC_PROB's q may come from the sketch's candidates alone (any q keeps the target's distribution): the
-        // head's read is the sketch's, not the whole head's (STRATA_SPEC_PROB_SKETCH=0: the whole head)
         const bool prob_sketch = coupled_rec_ && m_q_ != nullptr && spec_prob_sketch();
         const bool sketch = sk_bits_ != nullptr && T == 1 && (!coupled_rec_ || prob_sketch);
-        if (!sketch && sketch_ != nullptr && T == 1 && !coupled_rec_) {   // 2-stage exact sketch head (id mod 64 stratified + exact rerank)
-            const int type = head_->type();
-            const auto* rows = (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights());
-            const DraftHeadSketch::Exact exact = [this, type, N](const uint8_t* r, int n, float* y, void* s) {
-                native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
-            };
-            if (!top2_env()) {
-                sketch_->greedy_pick(sample_, rows, exact, sub ? dvocab_ : nullptr, out_ids_, probs_, cs, false);
-                return true;
+        if (head_->iqr_weight() != nullptr) {
+            const auto* iq_w = head_->iqr_weight();
+            if (sketch_ != nullptr && T == 1 && !coupled_rec_) {
+                const bool has_sub = (dvocab_ != nullptr);
+                const DraftHeadSketch::Exact exact{};
+                const DraftHeadSketch::ExactIndexed exact_idx = [this, iq_w](const uint8_t*, const int32_t* cand,
+                                                                             const int32_t* vmap, int n, float* y,
+                                                                             void* s) {
+                    iqr::logits_i8_indexed(*iq_w, sample_, cand, vmap, n, y, s);
+                    return true;
+                };
+                if (!top2_env()) {
+                    sketch_->greedy_pick(sample_, nullptr, exact, has_sub ? dvocab_ : nullptr, out_ids_, probs_, cs,
+                                         false, has_sub, exact_idx);
+                    return true;
+                }
+                sketch_->logits(sample_, nullptr, exact, head_logits_, cs, pos, has_sub ? dvocab_ : nullptr, has_sub,
+                                exact_idx);
+            } else {
+                if (!head_->run(sample_, head_logits_, cs, err)) return false;
             }
-            sketch_->logits(sample_, rows, exact, head_logits_, cs, pos);
-        } else if (!sketch && int2_ != nullptr && T == 1) {   // the head at 2 bits, its best rows taken again from the head
-            const int type = head_->type();
-            int2_->logits(sample_, (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights()),
-                          [this, type, N](const uint8_t* r, int n, float* y, void* s) {
-                              native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
-                          },
-                          head_logits_, cs, pos);
-        } else if (!sketch) {
-            native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
+        } else {
+            if (!head_q8_fused) quantize_q8_1(sample_, xq_, (int) N, T, Q81Rule::Decode, cs);
+            // 2-stage exact sketch head (id mod 64 stratified + exact rerank)
+            if (!sketch && sketch_ != nullptr && T == 1 && !coupled_rec_) {
+                const int type = head_->type();
+                const auto* rows = (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights());
+                const DraftHeadSketch::Exact exact = [this, type, N](const uint8_t* r, int n, float* y, void* s) {
+                    native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
+                };
+                const DraftHeadSketch::ExactIndexed exact_idx = [this, type, N](const uint8_t* w, const int32_t* cand,
+                                                                                const int32_t* vmap, int n, float* y,
+                                                                                void* s) {
+                    return native_mmvq_indexed(type, w, xq_, y, (int) N, n, cand, vmap, s);
+                };
+                if (!top2_env()) {
+                    sketch_->greedy_pick(sample_, rows, exact, sub ? dvocab_ : nullptr, out_ids_, probs_, cs, false, false,
+                                         exact_idx);
+                    return true;
+                }
+                sketch_->logits(sample_, rows, exact, head_logits_, cs, pos, nullptr, false, exact_idx);
+            } else if (!sketch && int2_ != nullptr && T == 1 && !coupled_rec_) {
+                // the head at 2 bits, its best rows taken again from the head
+                const int type = head_->type();
+                int2_->logits(sample_, (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights()),
+                              [this, type, N](const uint8_t* r, int n, float* y, void* s) {
+                                  native_mmvq(type, r, xq_, y, (int) N, n, 1, s);
+                              },
+                              head_logits_, cs, pos);
+            } else if (!sketch) {
+                native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
+            }
         }
         if (coupled_rec_ && sketch) {
             head_sketch_candidates(sk_, xq_, sk_cand_, cs);

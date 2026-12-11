@@ -31,13 +31,14 @@ import regex
 
 # ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
 _RAD_MAGIC = 0x31444152  # "RAD1" little-endian
+_MIX_MAGIC = 0x3158494D  # "MIX1" little-endian
 _RAD_HEADER_FMT = "<IIQ5Q16Q8Q"
 _RAD_VOCAB_FMT = "<IIIIQQQQQiiiiiiIIQQ3Q"
 _RAD_STEP_FMT = "<IIQQq"
 
 
 def is_rad_file(path) -> bool:
-    """Return True if `path` is a readable .rad v2 container file."""
+    """Return True if `path` is a readable .rad v2 or MIX1 v1 container file."""
     p = pathlib.Path(path)
     if not p.is_file():
         return False
@@ -47,7 +48,7 @@ def is_rad_file(path) -> bool:
         if len(head) < 8:
             return False
         magic, ver = struct.unpack("<II", head)
-        return magic == _RAD_MAGIC and ver == 2
+        return (magic == _RAD_MAGIC and ver == 2) or (magic == _MIX_MAGIC and ver == 1)
     except OSError:
         return False
 
@@ -57,10 +58,10 @@ def _read_rad_vocab(path, want_merges: bool = True):
     with p.open("rb") as f:
         hdr_raw = f.read(248)
         if len(hdr_raw) < 248:
-            raise ValueError(f"{p}: truncated .rad header")
+            raise ValueError(f"{p}: truncated .rad/.mix header")
         hdr = struct.unpack(_RAD_HEADER_FMT, hdr_raw)
-        if hdr[0] != _RAD_MAGIC or hdr[1] != 2:
-            raise ValueError(f"{p}: not a .rad v2 container")
+        if not ((hdr[0] == _RAD_MAGIC and hdr[1] == 2) or (hdr[0] == _MIX_MAGIC and hdr[1] == 1)):
+            raise ValueError(f"{p}: not a .rad v2 or MIX1 v1 container")
         str_off, str_bytes = hdr[8], hdr[9]
         vocab_off, vocab_bytes = hdr[18], hdr[19]
         if vocab_off == 0 or vocab_bytes < 128:
@@ -544,6 +545,28 @@ class Tokenizer:
             norm_type = norm.get("type") if isinstance(norm, dict) else None
             if norm_type != "NFC":
                 raise ValueError("%s: a normalizer (%s) is not applied here" % (f, norm_type))
+        # Record eos/bos token IDs from adjacent config.json / tokenizer_config.json so serve's stop_token_ids()
+        # recognizes model-specific stop tokens such as Suzume-1Bv0's `<eos>` (id 3).
+        for sidecar_name in ("config.json", "tokenizer_config.json"):
+            sc = f.parent / sidecar_name
+            if not sc.is_file():
+                continue
+            try:
+                sj = json.loads(sc.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(sj, dict):
+                continue
+            eos_id = sj.get("eos_token_id")
+            if isinstance(eos_id, int) and not isinstance(eos_id, bool) and 0 <= eos_id < n:
+                special_ids.setdefault("tokenizer.ggml.eos_token_id", eos_id)
+            elif isinstance(sj.get("eos_token"), str) and sj["eos_token"] in special_ids:
+                special_ids.setdefault("tokenizer.ggml.eos_token_id", special_ids[sj["eos_token"]])
+            bos_id = sj.get("bos_token_id")
+            if isinstance(bos_id, int) and not isinstance(bos_id, bool) and 0 <= bos_id < n:
+                special_ids.setdefault("tokenizer.ggml.bos_token_id", bos_id)
+            elif isinstance(sj.get("bos_token"), str) and sj["bos_token"] in special_ids:
+                special_ids.setdefault("tokenizer.ggml.bos_token_id", special_ids[sj["bos_token"]])
         return cls(tokens, merges, types, pre, special_ids, normalizer=norm_type)
 
     @classmethod

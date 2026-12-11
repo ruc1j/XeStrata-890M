@@ -106,6 +106,7 @@ class ChatTemplate:
         # Qwen4-35B-A3B's template (serve/qwen4_dialect.py): its efforts are off, low, high and xhigh, and it raises
         # on medium, which Qwen3.8-Flash-Next's takes
         self.qwen4 = qwen4_dialect.is_qwen4_template(self.source)
+        self.qwen4_efforts = self.qwen4    # upstream XeStrata's name for it (server.py reads it)
         self.caps = self._detect_caps()
         self.thinking = self._thinking_levels()
 
@@ -331,7 +332,10 @@ def file_item(part: dict, path: str) -> dict:
         guess = mimetypes.guess_type(name)[0] or "application/octet-stream"   # bare base64: the name's type
         data = f"data:{guess};base64,{data}"
     mime = data[5:data.find(";")] if isinstance(data, str) and data and ";" in data else None
-    return {"type": "file", "data": data or None, "url": None if data else url, "name": name, "mime": mime}
+    item: dict = {"type": "file", "data": data or None, "url": None if data else url, "name": name, "mime": mime}
+    if src.get("pages") is not None:
+        item["pages"] = src["pages"]
+    return item
 
 
 def _image_source(part: dict) -> str:
@@ -991,6 +995,8 @@ def _anthropic_documents(content, path: str):
             elif src.get("type") in ("base64", "url", "file"):   # a PDF: read by Service.expand_files
                 name = str(block.get("title") or "")
                 part: dict = {"type": "input_file", "filename": name}
+                if block.get("pages") is not None:
+                    part["pages"] = block["pages"]
                 if src.get("type") == "base64":
                     part["file_data"] = f"data:{src.get('media_type') or 'application/pdf'};base64,{src.get('data')}"
                 elif src.get("type") == "url":
