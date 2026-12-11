@@ -314,6 +314,54 @@ void product_pq2_0(P::Device& dev) {
                   : "pq2_0    native_mmvq_pair skipped (work-group layout)", pair_ok);
 }
 
+// Verify unequal-row native_mmvq_pair on IQ4_XS (including ncols 3..8 where launch_iq4xs_lds runs) matches two single
+// calls bit for bit for both n_out1 > n_out2 (GDN qkv/z) and n_out1 < n_out2.
+void pair_unequal_iq4xs(P::Device& dev) {
+    constexpr int kType = 23;
+    constexpr int kR1 = kRows, kR2 = 148;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const std::vector<uint8_t> w1 = weights(kType, kR1, kCols);
+    const std::vector<uint8_t> w2 = weights(kType, kR2, kCols);
+    const uint8_t* dw1 = dev.upload(w1);
+    const uint8_t* dw2 = dev.upload(w2);
+    for (int dir = 0; dir < 2; ++dir) {
+        const int r1 = dir == 0 ? kR1 : kR2;
+        const int r2 = dir == 0 ? kR2 : kR1;
+        const uint8_t* a = dir == 0 ? dw1 : dw2;
+        const uint8_t* b = dir == 0 ? dw2 : dw1;
+        for (int ncols : {1, 2, 3, 4, 5, 8}) {
+            std::vector<float> x((size_t) ncols * kCols);
+            for (float& v : x) v = nd(rng());
+            const float* dx = dev.upload(x);
+            uint8_t* dxq = dev.alloc<uint8_t>((size_t) ncols * kCols / 32 * 36);
+            float* dy1 = dev.alloc<float>((size_t) ncols * r1);
+            float* dy2 = dev.alloc<float>((size_t) ncols * r2);
+            float* dp1 = dev.alloc<float>((size_t) ncols * r1);
+            float* dp2 = dev.alloc<float>((size_t) ncols * r2);
+            K::quantize_q8_1(dx, dxq, kCols, ncols, K::Q81Rule::Decode, P::stream());
+            K::native_mmvq(kType, a, dxq, dy1, kCols, r1, ncols, P::stream());
+            K::native_mmvq(kType, b, dxq, dy2, kCols, r2, ncols, P::stream());
+            const bool paired = K::native_mmvq_pair(kType, a, b, dxq, dp1, dp2, kCols, r1, ncols, P::stream(), r2);
+            P::sync();
+            bool ok = true;
+            if (paired) {
+                std::vector<float> e1((size_t) ncols * r1), e2((size_t) ncols * r2);
+                std::vector<float> p1((size_t) ncols * r1), p2((size_t) ncols * r2);
+                P::copy_out(e1.data(), dy1, e1.size());
+                P::copy_out(e2.data(), dy2, e2.size());
+                P::copy_out(p1.data(), dp1, p1.size());
+                P::copy_out(p2.data(), dp2, p2.size());
+                ok = std::memcmp(e1.data(), p1.data(), e1.size() * 4) == 0 &&
+                     std::memcmp(e2.data(), p2.data(), e2.size() * 4) == 0;
+            }
+            char what[96];
+            std::snprintf(what, sizeof what, "IQ4_XS   pair %d+%d cols=%d: %s", r1, r2, ncols,
+                          paired ? "bit for bit" : "skipped");
+            report(what, ok);
+        }
+    }
+}
+
 }  // namespace
 
 int main() try {
@@ -321,6 +369,7 @@ int main() try {
     coverage();
     for (int t : kTypes) product(dev, t);
     product_pq2_0(dev);
+    pair_unequal_iq4xs(dev);
     layout(dev, 14, K::kNativeQ6KRows, "kNativeQ6KRows");
     layout(dev, 8, K::kNativeQ8Rows, "kNativeQ8Rows");
     std::printf("mmvq_parity: %d failures\n", g_fail);

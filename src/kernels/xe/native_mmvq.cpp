@@ -476,10 +476,11 @@ sycl::event launch_iq4xs_rows(sycl::queue& q, const void* weights, const void* x
 // Each row's sums as launch_row's, so every output is bitwise launch_row's.
 template<int NCOLS, int RPG>
 sycl::event launch_iq4xs_lds(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
-                             const void* weights2 = nullptr, float* y2 = nullptr) {
+                             const void* weights2 = nullptr, float* y2 = nullptr, int n_out2 = 0) {
     using F = IQ4XSTraits;
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const int rows_all = weights2 ? 2 * n_out : n_out;
+    const int m2 = weights2 ? (n_out2 > 0 ? n_out2 : n_out) : 0;
+    const int rows_all = n_out + m2;
     const std::size_t groups = (std::size_t(rows_all) + RPG - 1) / RPG;
     const int nb = n_in / Q8K;   // Q8_1 blocks a column
     return q.submit([&](sycl::handler& h) {
@@ -502,10 +503,12 @@ sycl::event launch_iq4xs_lds(sycl::queue& q, const void* weights, const void* x_
             if (row >= rows_all) return;
             const void* wsrc = weights;
             float* ydst = y;
+            int y_stride = n_out;
             if (row >= n_out) {
                 row -= n_out;
                 wsrc = weights2;
                 ydst = y2;
+                y_stride = m2;
             }
             const auto* w = static_cast<const F::Block*>(wsrc);
             const int blocks_per_row = n_in / F::DIV;
@@ -530,7 +533,7 @@ sycl::event launch_iq4xs_lds(sycl::queue& q, const void* weights, const void* x_
             }
             for (int j = 0; j < NCOLS; ++j) {
                 const float s = warp_sum(sg, tmp[j]);
-                if (lane == 0) ydst[std::size_t(j) * n_out + row] = s;
+                if (lane == 0) ydst[std::size_t(j) * y_stride + row] = s;
             }
         });
     });
@@ -702,12 +705,12 @@ bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, fl
     if constexpr (std::is_same_v<F, IQ4XSTraits>) {
         if (iq4xs_lds_fits(ncols, n_in)) {
             switch (ncols) {
-                case 3: launch_iq4xs_lds<3, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); return true;
-                case 4: launch_iq4xs_lds<4, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); return true;
-                case 5: launch_iq4xs_lds<5, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); return true;
-                case 6: launch_iq4xs_lds<6, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); return true;
-                case 7: launch_iq4xs_lds<7, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); return true;
-                case 8: launch_iq4xs_lds<8, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); return true;
+                case 3: launch_iq4xs_lds<3, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                case 4: launch_iq4xs_lds<4, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                case 5: launch_iq4xs_lds<5, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                case 6: launch_iq4xs_lds<6, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                case 7: launch_iq4xs_lds<7, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
+                case 8: launch_iq4xs_lds<8, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2); return true;
                 default: break;
             }
         }
