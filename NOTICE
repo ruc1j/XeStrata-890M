@@ -166,6 +166,26 @@ Every copyright holder whose work is in this repository, its license and where t
   https://github.com/alesha-pro/Strata (branch feat/looped-qwen4exp) and
   https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next; that code stays under MIT, the files as a whole are
   under the LGPL (LGPL-3.0-or-later AND MIT) - LICENSES/MIT.txt.
+- Copyright (c) 2026 ArcHitecture contributors
+  MIT - Windows Job Object and sleep-inhibition helpers (serve/winjob.py, serve/line_process.py), tool-definition
+  normalization, idle keepwarm probes, /metrics latency summaries, and vision startup/timeout recovery
+  (serve/server.py, serve/runconfig.py), vision GGUF embedding-dimension validation and synthetic mini-mmproj selftest
+  (tools/vision/strata_vision.cpp), standalone PE-import/PII audit and API/vision smoke tools
+  (tools/audit_pe_pii.py, tools/smoke_api_vision.py), zero-VRAM QSA sel_batch expansion and single-slab stager with
+  non-temporal pinned copies (src/prefill/prefill.cpp, include/strata/kernels/cpu/pinned_copy.hpp,
+  src/kernels/cpu/pinned_copy.cpp), non-target iGPU probe skip (src/core/device.cpp), shared startup staging pool and
+  pipelined weight/cache loaders with deferred slot zeroing (include/strata/core/startup_staging_pool.hpp,
+  src/core/startup_staging_pool.cpp, include/strata/core/expert_cache.hpp, src/core/expert_cache.cpp,
+  src/core/native_dense.cpp, src/program/generate.cpp, src/core/plain_model.cpp), and same-view batch prefetch and
+  pauseable background RAM locking (include/strata/platform/memory.hpp, src/platform/memory.cpp,
+  src/core/expert_source.cpp), small-N multi-row gemm_rows kernel (src/kernels/xe/xmx_gemm.cpp), bit-select IQ4_NL
+  codebook decode (src/kernels/xe/iq_bits.hpp, src/kernels/xe/iq_kernels.cpp, src/kernels/xe/iq_mmq_kernels.hpp),
+  Intel XMX iq_mmq loop-barrier/active-subgroup and super-block preload refinements
+  (src/kernels/xe/iq_mmq_kernels.hpp), and heterogeneous-format MMVQ pair fusion (include/strata/kernels/native_mmvq.hpp,
+  src/kernels/xe/native_mmvq_kernels.hpp, src/kernels/xe/native_mmvq.cpp, src/core/verify.cpp, src/core/mtp.cpp,
+  src/core/plain_model.cpp), written after
+  https://github.com/rakutuki/ArcHitecture (commit d294c8f, own/ and tools/); that code stays under MIT, the files as
+  a whole are under the LGPL (LGPL-3.0-or-later AND MIT) - LICENSES/MIT.txt.
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after
@@ -197,6 +217,11 @@ Every copyright holder whose work is in this repository, its license and where t
 - Copyright (c) 2026 @Root0ne
   MIT - third_party/main/gguf-radar/ (gguf-radar 0.1.3, its package, unmodified), which tools/strata_inspect.py and
   setup.py check GGUF files and chat templates with - third_party/main/gguf-radar/LICENSE, LICENSES/MIT.txt
+- Copyright Works Applications Co., Ltd.; UniDic parts Copyright (c) 2011-2013 The UniDic Consortium
+  Apache-2.0 and BSD-3-Clause - third_party/main/sudachidict/ (SudachiDict core v20261015, extracted Japanese 2+
+  character pure-Han headwords), which serve/script_guard.py uses in Japanese dictionary modes -
+  third_party/main/sudachidict/LICENSE-2.0.txt, third_party/main/sudachidict/LEGAL, LICENSES/Apache-2.0.txt,
+  LICENSES/BSD-3-Clause.txt
 - Copyright 2021 The Outfit Project Authors (https://github.com/Outfitio/Outfit-Fonts)
   SIL Open Font License 1.1 - third_party/main/outfit/, the web app's font - third_party/main/outfit/OFL.txt
 - Copyright (c) 2013-2020 Khan Academy and other contributors

@@ -218,7 +218,7 @@ fork の形を残したものは次のとおりです。HIP の統合 GPU であ
 - HC の up の積の整数の腕（`XESTRATA_GR_UP_DP4A`）: HIP の統合 GPU では `=1` のときだけ使います。上流は実行中に時間を測って腕を選ぶので、890M の 6 チャットの答えが起動ごとに変わりました。速さは揺れの中でした。
 - KV: HIP の統合 GPU でのエンジンの既定は FP16 のままです。setup は統合 AMD GPU では 8K を超える文脈で int8 を渡します。上流の既定は i6r です。fork の prompt の注意（`PA_FAST`）が読めるのは FP16、int8、q4_0 だけです。i6r では 3,378 トークンの prefill が 324.3 tok/s、int8 では 327.7 tok/s で、decode の速さは同じでした。
 - QSA の decode の注意: ゲートと q8_1 を merge の起動にまとめる形、塊を細かく分けない形、per-cell の点数を使わない形、AMD のシャッフルを残しました。MTP の下書きの層の注意は既定では fork の `qsa_decode_attn_gate_q8_batch` を使います。`XESTRATA_QSA_MERGE_FUSE=0` のときと、回転した K/V（`XESTRATA_KV_ROT`、i4r）のときは、上流の `qsa_dense_attn_batch` を使います。
-- BF16 の GEMV の 1 行の形: HIP の統合 GPU では work-group の形のままです（`XESTRATA_MMVF_T1` で選べます）。上流が時間を測って選ぶ vec2 の形では、同じトークンの行が 1 行の窓と数行の窓でビットが違いました。そのため 890M の答えが窓の大きさに従い、起動ごとに変わりました。
+- BF16 の GEMV: 1 行の形は HIP の統合 GPU では work-group の形のままです（`XESTRATA_MMVF_T1` で選べます）。上流が時間を測って選ぶ vec2 の形では、同じトークンの行が 1 行の窓と数行の窓でビットが違いました。そのため 890M の答えが窓の大きさに従い、起動ごとに変わりました。複数行の形のうち、単一行の呼び出しとビットが変わる MMA の形は `XESTRATA_MMVF_MMA=1` のときだけ、2 行ごとの形は `XESTRATA_MMVF_R2=1` のときだけ使います。
 - 下書きの罰則（`XESTRATA_DRAFT_PENALTY`）: 未設定のときはデバイスに尋ね、HIP の統合 GPU で入ります。上流は結合した下書きの標本化をすべての GPU で既定にしました。
 - router の top-10: 上流の CED-MoE を入れ、AMD のシャッフルを残しました。
 - prefill の密な射影: 上流の新しい本体とタイルの選び方を使います。fork の 128 行のタイルを上流の本体に載せると、2,048 行の積が 2 倍遅くなりました（スタックに 272 バイト）。down の行を FP16 で書く形（`PF_DM16`）と、gfx1150 で本体を 1 回だけ呼ぶ形は残しました。上流の E1 Fast Path 1 は HIP の統合 GPU では `XESTRATA_GPU_ROUTER_GROUP=1` のときだけ使います。

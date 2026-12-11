@@ -11,6 +11,7 @@
 #include "strata/prefill/prefill.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/program/phase_sampling.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -110,6 +112,17 @@ struct SharedOptionFields {
     float* top_p = nullptr;
     uint64_t* seed = nullptr;
     bool* greedy = nullptr;   ///< --seed turns it off
+    // phase-linked sampling & fixed-reference EDT (both engines, check_option_scope parity)
+    float* think_temperature = nullptr;
+    float* tool_temperature = nullptr;
+    std::vector<int32_t>* phase_think_ids = nullptr;
+    std::vector<int32_t>* phase_ans_ids = nullptr;
+    std::vector<int32_t>* phase_tool_ids = nullptr;
+    std::vector<int32_t>* phase_end_ids = nullptr;
+    bool* edt = nullptr;
+    float* edt_min = nullptr;
+    float* edt_max = nullptr;
+    float* edt_kref = nullptr;
     // speculative decoding
     int* spec = nullptr;
     /// --spec auto: the window is one of the candidates the serve engine measures at its start (strata/spec/
@@ -142,6 +155,9 @@ struct SharedOptionFields {
     // the rest of what the two engines take with one meaning
     bool* serve = nullptr;
     bool* vision = nullptr;
+    std::string* vision_mmproj = nullptr;
+    int64_t* vision_max_tokens = nullptr;
+    int64_t* vision_min_tokens = nullptr;
     bool* stop_eos = nullptr;
     bool* session_save_reclaim = nullptr;
     bool* prompt_cache_tail = nullptr;
@@ -253,6 +269,8 @@ struct SharedOptionFields {
     int* conversation_save_checkpoints = nullptr;
     int64_t* conversation_save_mib = nullptr;
     int64_t* conversation_save_hours = nullptr;
+    int64_t* conversation_save_queue_mib = nullptr;
+    int64_t* conversation_save_min_tokens = nullptr;
     int64_t* session_min_free_mib = nullptr;
     int64_t* memory_limit_mib = nullptr;
     int64_t* ram_reserve_mib = nullptr;
@@ -364,7 +382,21 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     if (a == "--expert-profile" && f.expert_profile) { *f.expert_profile = next(a.c_str()); return 1; }
     if (a == "--expert-profile-save" && f.expert_profile_save) { *f.expert_profile_save = next(a.c_str()); return 1; }
     if (a == "--expert-profile-save-every" && f.expert_profile_save_min) return f64(f.expert_profile_save_min);
-    if (a == "--max-context" && f.max_context) return i64(f.max_context);
+    if (a == "--max-context" && f.max_context) {
+        const char* v = next(a.c_str());
+        if (std::string(v) == "auto") {
+            *f.max_context = 0;
+            return 1;
+        }
+        char* end = nullptr;
+        const long long n = std::strtoll(v, &end, 10);
+        if (end == v || *end != '\0') {
+            std::fprintf(stderr, "%s: --max-context takes a positive integer or auto, not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        *f.max_context = n <= 0 ? -1 : n;
+        return 1;
+    }
     if (a == "--max-new" && f.max_new) return i64(f.max_new);
     if (a == "--temperature" && f.temperature) { *f.temperature = std::strtof(next(a.c_str()), nullptr); return 1; }
     if (a == "--top-k" && f.top_k) { *f.top_k = (int) std::strtol(next(a.c_str()), nullptr, 10); return 1; }
@@ -374,6 +406,54 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
         if (f.greedy) *f.greedy = false;
         return 1;
     }
+    if (a == "--think-temperature" && f.think_temperature) {
+        const char* v = next(a.c_str());
+        char* end = nullptr;
+        const float val = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(val) || val < 0.0f) {
+            std::fprintf(stderr, "%s: --think-temperature takes a number >= 0, not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        *f.think_temperature = val;
+        return 1;
+    }
+    if (a == "--tool-temperature" && f.tool_temperature) {
+        const char* v = next(a.c_str());
+        char* end = nullptr;
+        const float val = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(val) || val < 0.0f) {
+            std::fprintf(stderr, "%s: --tool-temperature takes a number >= 0, not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        *f.tool_temperature = val;
+        return 1;
+    }
+    for (const auto& [name, field] :
+         {std::pair<const char*, std::vector<int32_t>*>{"--phase-think-ids", f.phase_think_ids},
+          std::pair<const char*, std::vector<int32_t>*>{"--phase-ans-ids", f.phase_ans_ids},
+          std::pair<const char*, std::vector<int32_t>*>{"--phase-tool-ids", f.phase_tool_ids},
+          std::pair<const char*, std::vector<int32_t>*>{"--phase-end-ids", f.phase_end_ids}}) {
+        if (a != name || field == nullptr) continue;
+        const char* v = next(a.c_str());
+        if (!parse_phase_ids_csv(v, *field)) {
+            std::fprintf(stderr, "%s: %s takes comma-separated nonnegative token IDs, not \"%s\"\n", f.who, name, v);
+            return -1;
+        }
+        return 1;
+    }
+    if (a == "--edt" && f.edt) {
+        const std::string v = next(a.c_str());
+        if (v == "on" || v == "1" || v == "true") *f.edt = true;
+        else if (v == "off" || v == "0" || v == "false") *f.edt = false;
+        else {
+            std::fprintf(stderr, "%s: --edt takes on or off, not \"%s\"\n", f.who, v.c_str());
+            return -1;
+        }
+        return 1;
+    }
+    if (a == "--edt-min" && f.edt_min) { *f.edt_min = std::strtof(next(a.c_str()), nullptr); return 1; }
+    if (a == "--edt-max" && f.edt_max) { *f.edt_max = std::strtof(next(a.c_str()), nullptr); return 1; }
+    if (a == "--edt-kref" && f.edt_kref) { *f.edt_kref = std::strtof(next(a.c_str()), nullptr); return 1; }
     if (a == "--spec" && f.spec) {
         const std::string v = next(a.c_str());
         if (v == "auto" && f.spec_auto) {
@@ -425,6 +505,13 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     // the rest of the two engines' common options
     if (a == "--serve" && f.serve) { *f.serve = true; return 1; }
     if (a == "--vision" && f.vision) { *f.vision = true; return 1; }
+    if (a == "--vision-mmproj" && f.vision_mmproj) {
+        *f.vision_mmproj = next(a.c_str());
+        if (f.vision) *f.vision = true;
+        return 1;
+    }
+    if (a == "--vision-max-tokens" && f.vision_max_tokens) return i64(f.vision_max_tokens);
+    if (a == "--vision-min-tokens" && f.vision_min_tokens) return i64(f.vision_min_tokens);
     if (a == "--greedy" && f.greedy) { *f.greedy = true; return 1; }
     if (a == "--stop-eos" && f.stop_eos) { *f.stop_eos = true; return 1; }
     if (a == "--session-save-reclaim" && f.session_save_reclaim) { *f.session_save_reclaim = true; return 1; }
@@ -724,7 +811,8 @@ int parse_conversation_option(const std::string& a, Next&& next, const SharedOpt
     if (a != "--conversation-cache-mib" && a != "--conversation-cache-slots" &&
         a != "--conversation-cache-min-free-mib" && a != "--conversation-cache-min-tokens" &&
         a != "--conversation-save-checkpoints" && a != "--conversation-save-mib" &&
-        a != "--conversation-save-hours" && a != "--session-min-free-mib" &&
+        a != "--conversation-save-hours" && a != "--conversation-save-queue-mib" &&
+        a != "--conversation-save-min-tokens" && a != "--session-min-free-mib" &&
         a != "--conversation-cache-park-gain" && a != "--memory-limit-mib" && a != "--ram-reserve-mib")
         return 0;
     int64_t parsed = 0;
@@ -732,7 +820,8 @@ int parse_conversation_option(const std::string& a, Next&& next, const SharedOpt
         const std::string value = next(a.c_str());
         const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
         const int64_t limit = a == "--conversation-cache-slots" || a == "--conversation-save-checkpoints" ||
-                                      a == "--conversation-cache-min-tokens" || a == "--conversation-cache-park-gain"
+                                      a == "--conversation-cache-min-tokens" ||
+                                      a == "--conversation-save-min-tokens" || a == "--conversation-cache-park-gain"
                                   ? INT32_MAX
                               : a == "--conversation-save-hours" ? INT64_MAX / 3600
                                                                  : INT64_MAX / (int64_t{1024} * 1024);
@@ -750,6 +839,8 @@ int parse_conversation_option(const std::string& a, Next&& next, const SharedOpt
     else if (a == "--conversation-save-checkpoints" && f.conversation_save_checkpoints) *f.conversation_save_checkpoints = (int) parsed;
     else if (a == "--conversation-save-mib" && f.conversation_save_mib) *f.conversation_save_mib = parsed;
     else if (a == "--conversation-save-hours" && f.conversation_save_hours) *f.conversation_save_hours = parsed;
+    else if (a == "--conversation-save-queue-mib" && f.conversation_save_queue_mib) *f.conversation_save_queue_mib = parsed;
+    else if (a == "--conversation-save-min-tokens" && f.conversation_save_min_tokens) *f.conversation_save_min_tokens = parsed;
     else if (a == "--session-min-free-mib" && f.session_min_free_mib) *f.session_min_free_mib = parsed;
     else if (a == "--memory-limit-mib" && f.memory_limit_mib) *f.memory_limit_mib = parsed;
     else if (a == "--ram-reserve-mib" && f.ram_reserve_mib) *f.ram_reserve_mib = parsed;

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/platform/memory.cpp - see include/strata/platform/memory.hpp.
@@ -12,62 +13,168 @@
 #include <winternl.h>
 #include <d3dkmthk.h>
 #include <dxgi1_4.h>
+#include "strata/platform/working_set.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <system_error>
 #else
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <sstream>
+#include <system_error>
 #include <thread>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
 namespace strata::platform {
 
+namespace {
+struct MemSpan {
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+};
+
+std::vector<MemSpan> merge_page_spans(const std::pair<const void*, uint64_t>* ranges, size_t count, uintptr_t page) {
+    std::vector<MemSpan> iv;
+    iv.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (ranges[i].first == nullptr || ranges[i].second == 0) continue;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ranges[i].first);
+        const uintptr_t b = addr & ~(page - 1);
+        const uintptr_t len = (uintptr_t) ranges[i].second;
+        if (len > std::numeric_limits<uintptr_t>::max() - addr) continue;
+        const uintptr_t raw_e = addr + len;
+        const uintptr_t e = (raw_e > std::numeric_limits<uintptr_t>::max() - (page - 1))
+                                ? (raw_e & ~(page - 1))
+                                : ((raw_e + page - 1) & ~(page - 1));
+        if (e > b) iv.push_back({b, e});
+    }
+    std::sort(iv.begin(), iv.end(), [](const MemSpan& a, const MemSpan& b) {
+        return a.begin != b.begin ? a.begin < b.begin : a.end < b.end;
+    });
+    std::vector<MemSpan> out;
+    out.reserve(iv.size());
+    for (const MemSpan& s : iv) {
+        if (!out.empty() && s.begin <= out.back().end) out.back().end = std::max(out.back().end, s.end);
+        else out.push_back(s);
+    }
+    return out;
+}
+}  // namespace
+
 #if defined(_WIN32)
+namespace {
+// Enables one privilege in this process's token (assigned privileges start disabled on interactive tokens).
+void enable_privilege(LPCWSTR name) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return;
+    TOKEN_PRIVILEGES tp{};
+    tp.PrivilegeCount = 1;
+    if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid)) {
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        (void) AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+    }
+    CloseHandle(tok);
+}
+
+// One process-wide ledger for the hard working-set minimum so released regions return their room instead of
+// monotonically growing the minimum across every park/restore.
+struct WorkingSetQuota {
+    std::mutex mu;
+    bool read = false;
+    bool usable = false;
+    std::string read_note;
+    SIZE_T max0 = 0;
+    DWORD flags0 = 0;
+    WorkingSetLedger ledger;
+};
+
+WorkingSetQuota& working_set_quota() {
+    static WorkingSetQuota* q = new WorkingSetQuota;   // outlives static destructors that unlock resident buffers
+    return *q;
+}
+
+// Applies the ledger's minimum as a hard minimum while any region is held (soft maximum so the process can grow
+// past it), restoring the process's original flags once held bytes return to zero. Caller holds `q.mu`.
+std::string apply_working_set(WorkingSetQuota& q, uint64_t previous) {
+    const uint64_t min_ws = q.ledger.minimum();
+    const uint64_t min_plus = min_ws > (std::numeric_limits<uint64_t>::max)() - WorkingSetLedger::kSlack
+                                  ? (std::numeric_limits<uint64_t>::max)()
+                                  : min_ws + WorkingSetLedger::kSlack;
+    const SIZE_T max_ws = (std::max)(q.max0, static_cast<SIZE_T>(min_plus));
+    const DWORD flags =
+        q.ledger.held() == 0 ? q.flags0 : (QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    if (SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(min_ws), max_ws, flags)) return {};
+    q.ledger.refused(previous);
+    return "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (min_ws >> 20)) +
+           " MiB) failed (error " + std::to_string(GetLastError()) + ")";
+}
+
+std::string hold_working_set(uint64_t bytes) {
+    WorkingSetQuota& q = working_set_quota();
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (!q.read) {
+        q.read = true;
+        enable_privilege(L"SeIncreaseWorkingSetPrivilege");
+        enable_privilege(L"SeLockMemoryPrivilege");
+        SIZE_T min_ws = 0;
+        q.usable = GetProcessWorkingSetSizeEx(GetCurrentProcess(), &min_ws, &q.max0, &q.flags0) != 0;
+        if (q.usable) q.ledger = WorkingSetLedger(static_cast<uint64_t>(min_ws));
+        else q.read_note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
+    }
+    if (!q.usable) return q.read_note;
+    const uint64_t previous = q.ledger.minimum();
+    return q.ledger.hold(bytes) ? apply_working_set(q, previous) : std::string();
+}
+
+void release_working_set(uint64_t bytes) {
+    if (bytes == 0) return;
+    WorkingSetQuota& q = working_set_quota();
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (!q.usable) return;
+    const uint64_t previous = q.ledger.minimum();
+    if (q.ledger.release(bytes)) (void) apply_working_set(q, previous);
+}
+}  // namespace
+
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
-    HANDLE self = GetCurrentProcess();
-    SIZE_T min_ws = 0, max_ws = 0;
-    DWORD flags = 0;
-    if (!GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags)) {
-        r.note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
-        return r;
-    }
-    // Locked pages count against the minimum working set, so it must grow by the region plus headroom for the
-    // rest of the process. Soft limits: the maximum is not enforced, only the minimum is raised.
-    const SIZE_T margin = (SIZE_T) 512 << 20;
-    const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
-    const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
-    if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
-                                    QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
-        r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
-                 " MiB) failed (error " + std::to_string(GetLastError()) + ")";
-        return r;
-    }
+    // Locked pages count against the minimum working set; if raising the quota fails, try VirtualLock anyway so
+    // whatever the existing quota covers can still be locked.
+    const std::string quota_note = hold_working_set(bytes);
     const uint64_t chunk = 1ull << 30;
-    uint8_t* base = (uint8_t*) p;
+    uint8_t* base = static_cast<uint8_t*>(p);
     for (uint64_t off = 0; off < bytes; off += chunk) {
         const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
-        if (!VirtualLock(base + off, (SIZE_T) n)) {
-            r.note = "VirtualLock stopped at " + std::to_string((unsigned long long) (off >> 20)) + " of " +
+        if (!VirtualLock(base + off, static_cast<SIZE_T>(n))) {
+            r.note = (quota_note.empty() ? "" : quota_note + "; ") + "VirtualLock stopped at " +
+                     std::to_string((unsigned long long) (off >> 20)) + " of " +
                      std::to_string((unsigned long long) (bytes >> 20)) + " MiB (error " +
                      std::to_string(GetLastError()) + ")";
             r.ok = off > 0;
+            release_working_set(bytes - r.locked_bytes);
             return r;
         }
         r.locked_bytes = off + n;
     }
     r.ok = true;
-    r.note = "locked " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB via working-set minimum + VirtualLock";
+    const std::string locked = std::to_string((unsigned long long) (bytes >> 20)) + " MiB";
+    r.note = quota_note.empty() ? "locked " + locked + " via working-set minimum + VirtualLock"
+                                : quota_note + "; locked " + locked + " with the quota already in place";
     return r;
 }
 
@@ -75,7 +182,8 @@ void unlock_resident(void* p, uint64_t bytes) {
     if (p == nullptr || bytes == 0) return;
     const uint64_t chunk = 1ull << 30;
     for (uint64_t off = 0; off < bytes; off += chunk)
-        VirtualUnlock((uint8_t*) p + off, (SIZE_T) (bytes - off < chunk ? bytes - off : chunk));
+        VirtualUnlock(static_cast<uint8_t*>(p) + off, static_cast<SIZE_T>(bytes - off < chunk ? bytes - off : chunk));
+    release_working_set(bytes);
 }
 
 bool gpu_shared_memory_budget(const void* luid, uint64_t& budget, uint64_t& usage, std::string& why) {
@@ -211,8 +319,52 @@ uint64_t total_physical_memory() {
     return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullTotalPhys : 0;
 }
 
-bool read_ahead_enabled() { return false; }
-void advise_willneed(const void*, uint64_t) {}
+namespace {
+using PrefetchVirtualMemoryFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+PrefetchVirtualMemoryFn resolve_prefetch_vm() {
+    static const PrefetchVirtualMemoryFn fn = [] {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? reinterpret_cast<PrefetchVirtualMemoryFn>(
+                         reinterpret_cast<void*>(GetProcAddress(k32, "PrefetchVirtualMemory")))
+                   : nullptr;
+    }();
+    return fn;
+}
+}  // namespace
+
+bool read_ahead_enabled() {
+    static const bool on = [] {
+        const char* v = strata::env_get("READ_AHEAD");
+        if (v != nullptr && std::strtol(v, nullptr, 10) == 0) return false;
+        return resolve_prefetch_vm() != nullptr;
+    }();
+    return on;
+}
+void advise_willneed_ranges(const std::pair<const void*, uint64_t>* ranges, size_t count) {
+    if (ranges == nullptr || count == 0 || !read_ahead_enabled()) return;
+    const PrefetchVirtualMemoryFn fn = resolve_prefetch_vm();
+    if (fn == nullptr) return;
+    const std::vector<MemSpan> merged = merge_page_spans(ranges, count, 4096);
+    if (merged.empty()) return;
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+    entries.reserve(merged.size());
+    for (const MemSpan& s : merged) {
+        WIN32_MEMORY_RANGE_ENTRY e{};
+        e.VirtualAddress = reinterpret_cast<PVOID>(s.begin);
+        e.NumberOfBytes = static_cast<SIZE_T>(s.end - s.begin);
+        entries.push_back(e);
+    }
+    HANDLE self = GetCurrentProcess();
+    for (size_t i = 0; i < entries.size(); i += 4096) {
+        const ULONG_PTR n = static_cast<ULONG_PTR>(std::min<size_t>(4096, entries.size() - i));
+        (void) fn(self, n, entries.data() + i, 0);
+    }
+}
+void advise_willneed(const void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return;
+    const std::pair<const void*, uint64_t> one{p, bytes};
+    advise_willneed_ranges(&one, 1);
+}
 void advise_willneed(int, uint64_t, uint64_t) {}
 void drop_file_cache(const std::string&) {}
 bool free_and_cached(uint64_t&, uint64_t&) { return false; }
@@ -230,10 +382,45 @@ double settle_page_migration(double, double, double, double& peak) { peak = 0.0;
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
-    if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
+    // Chunked so a refusal preserves the exact locked prefix; raise the soft RLIMIT_MEMLOCK to the hard limit once on
+    // first refusal so only a hard limit below the region needs operator intervention.
+    const uint64_t chunk = 256ull << 20;
+    bool raised = false;
+    for (uint64_t off = 0; off < bytes; off += chunk) {
+        const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
+        int rc = mlock(static_cast<uint8_t*>(p) + off, static_cast<size_t>(n));
+        if (rc != 0 && (errno == ENOMEM || errno == EPERM) && !raised) {
+            raised = true;
+            struct rlimit rl {};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < rl.rlim_max) {
+                rl.rlim_cur = rl.rlim_max;
+                if (setrlimit(RLIMIT_MEMLOCK, &rl) == 0)
+                    rc = mlock(static_cast<uint8_t*>(p) + off, static_cast<size_t>(n));
+            }
+        }
+        if (rc != 0) {
+            const int err = errno;
+            r.ok = off > 0;
+            std::ostringstream o;
+            o << "mlock locked " << (r.locked_bytes >> 20) << " of " << (bytes >> 20) << " MiB: ";
+            struct rlimit rl {};
+            auto mib = [](rlim_t v) {
+                return v == RLIM_INFINITY ? std::string("unlimited")
+                                          : std::to_string((unsigned long long) (v >> 20)) + " MiB";
+            };
+            if ((err == ENOMEM || err == EPERM) && getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+                o << "RLIMIT_MEMLOCK is " << mib(rl.rlim_cur) << " (hard " << mib(rl.rlim_max)
+                  << "); raise it with `ulimit -l unlimited`, systemd LimitMEMLOCK=infinity, or memlock in "
+                     "/etc/security/limits.conf";
+            else
+                o << std::strerror(err);
+            r.note = o.str();
+            return r;
+        }
+        r.locked_bytes = off + n;
+    }
     r.ok = true;
-    r.locked_bytes = bytes;
-    r.note = "mlock";
+    r.note = raised ? "mlock, soft limit raised to the hard limit" : "mlock";
     return r;
 }
 
@@ -282,6 +469,18 @@ void advise_willneed(const void* p, uint64_t bytes) {
     const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096, end = (uintptr_t) p + bytes;
     for (uintptr_t a = (uintptr_t) p & ~(pg - 1); a < end; a += kAdviseStep)
         (void) madvise((void*) a, (size_t) std::min<uintptr_t>(kAdviseStep, end - a), MADV_WILLNEED);
+}
+
+void advise_willneed_ranges(const std::pair<const void*, uint64_t>* ranges, size_t count) {
+    if (ranges == nullptr || count == 0 || !read_ahead_enabled()) return;
+    const long ps = sysconf(_SC_PAGE_SIZE);
+    const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096;
+    const std::vector<MemSpan> merged = merge_page_spans(ranges, count, pg);
+    for (const MemSpan& s : merged) {
+        for (uintptr_t a = s.begin; a < s.end; a += kAdviseStep)
+            (void) madvise(reinterpret_cast<void*>(a), (size_t) std::min<uintptr_t>(kAdviseStep, s.end - a),
+                           MADV_WILLNEED);
+    }
 }
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
@@ -439,6 +638,193 @@ void settle_before_ready() {
     if (waited > 0.0)
         std::fprintf(stderr, "xestrata: host page migration settled in %.1f s (peak %.0f pages/s; XESTRATA_SETTLE_S=0: no wait)\n",
                      waited, peak);
+}
+
+namespace {
+#if defined(_WIN32)
+struct LockerBackgroundMode {
+    bool background = false;
+    bool below = false;
+    int prior = 0;
+    LockerBackgroundMode() {
+        if (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)) {
+            background = true;
+        } else {
+            prior = GetThreadPriority(GetCurrentThread());
+            below = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0;
+        }
+    }
+    ~LockerBackgroundMode() {
+        if (background) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        else if (below) SetThreadPriority(GetCurrentThread(), prior);
+    }
+};
+
+struct AsyncWsReservation {
+    uint64_t reserved = 0;
+    uint64_t locked = 0;
+    explicit AsyncWsReservation(uint64_t bytes) : reserved(bytes) {
+        if (bytes > 0) (void) hold_working_set(bytes);
+    }
+    ~AsyncWsReservation() {
+        if (reserved > locked) release_working_set(reserved - locked);
+    }
+};
+
+bool lock_one_span(const void* p, uint64_t n) {
+    return VirtualLock(const_cast<void*>(p), static_cast<SIZE_T>(n)) != 0;
+}
+#else
+struct LockerBackgroundMode {};
+struct AsyncWsReservation {
+    uint64_t locked = 0;
+    explicit AsyncWsReservation(uint64_t) {}
+};
+bool lock_one_span(const void* p, uint64_t n) { return mlock(p, static_cast<size_t>(n)) == 0; }
+#endif
+}  // namespace
+
+AsyncMemoryLocker::~AsyncMemoryLocker() { unlock_all(); }
+
+bool AsyncMemoryLocker::wait_runnable() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [this] { return !paused_.load(std::memory_order_relaxed) || stop_.load(std::memory_order_relaxed); });
+    return !stop_.load(std::memory_order_relaxed);
+}
+
+void AsyncMemoryLocker::set_paused(bool paused) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        paused_.store(paused, std::memory_order_release);
+    }
+    if (!paused) cv_.notify_all();
+}
+
+void AsyncMemoryLocker::stop() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_.store(true, std::memory_order_release);
+        paused_.store(false, std::memory_order_release);
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+}
+
+void AsyncMemoryLocker::unlock_all() {
+    stop();
+    for (const auto& l : locks_) unlock_resident(const_cast<void*>(l.first), l.second);
+    locks_.clear();
+    locked_bytes_.store(0, std::memory_order_release);
+    ranges_locked_.store(0, std::memory_order_release);
+}
+
+bool AsyncMemoryLocker::start(const std::vector<std::pair<const void*, uint64_t>>& ranges, uint64_t budget_bytes) {
+    bool was_paused = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        was_paused = paused_.load(std::memory_order_relaxed);
+    }
+    unlock_all();
+    if (budget_bytes == 0 || ranges.empty()) {
+        done_.store(true, std::memory_order_release);
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        paused_.store(was_paused, std::memory_order_release);
+        stop_.store(false, std::memory_order_release);
+    }
+    done_.store(false, std::memory_order_release);
+    std::vector<std::pair<const void*, uint64_t>> copy = ranges;
+    try {
+        thread_ = std::thread([this, r = std::move(copy), budget_bytes]() {
+            worker_entry(r, budget_bytes);
+        });
+    } catch (const std::system_error&) {
+        worker_entry(copy, budget_bytes);
+    }
+    return true;
+}
+
+void AsyncMemoryLocker::worker_entry(const std::vector<std::pair<const void*, uint64_t>>& ranges,
+                                     uint64_t budget_bytes) {
+    try {
+        [[maybe_unused]] LockerBackgroundMode bg;
+        if (!wait_runnable()) {
+            done_.store(true, std::memory_order_release);
+            return;
+        }
+        std::vector<std::pair<const void*, uint64_t>> picked;
+        uint64_t sum = 0;
+        for (const auto& r : ranges) {
+            if (sum >= budget_bytes) break;
+            if (r.first == nullptr || r.second == 0) continue;
+            const uint64_t take = std::min(r.second, budget_bytes - sum);
+            picked.emplace_back(r.first, take);
+            sum += take;
+        }
+        if (picked.empty()) {
+            done_.store(true, std::memory_order_release);
+            return;
+        }
+#if defined(_WIN32)
+        constexpr uintptr_t kPage = 4096;
+#else
+        const long ps = sysconf(_SC_PAGE_SIZE);
+        const uintptr_t kPage = ps > 0 ? static_cast<uintptr_t>(ps) : 4096;
+#endif
+        const std::vector<MemSpan> merged = merge_page_spans(picked.data(), picked.size(), kPage);
+        uint64_t total_req = 0;
+        for (const MemSpan& s : merged) total_req += static_cast<uint64_t>(s.end - s.begin);
+        if (!wait_runnable()) {
+            done_.store(true, std::memory_order_release);
+            return;
+        }
+        AsyncWsReservation ws_res(total_req);
+
+        constexpr uint64_t kSubChunk = 4ull << 20;
+        std::vector<std::pair<const void*, uint64_t>> subs;
+        for (const MemSpan& s : merged) {
+            const uint64_t span_len = static_cast<uint64_t>(s.end - s.begin);
+            for (uint64_t o = 0; o < span_len; o += kSubChunk) {
+                const uint64_t n = std::min(kSubChunk, span_len - o);
+                subs.emplace_back(reinterpret_cast<const void*>(s.begin + o), n);
+            }
+        }
+        constexpr size_t kBatchMax = 8;
+        constexpr uint64_t kBatchBytes = 8ull << 20;
+        size_t i = 0;
+        bool refused = false;
+        while (i < subs.size() && !refused) {
+            if (!wait_runnable()) break;
+            size_t j = i;
+            uint64_t bsum = 0;
+            while (j < subs.size() && (j - i) < kBatchMax && (j == i || bsum + subs[j].second <= kBatchBytes)) {
+                bsum += subs[j].second;
+                ++j;
+            }
+            advise_willneed_ranges(subs.data() + i, j - i);
+            if (!wait_runnable()) break;
+            bool stopped = false;
+            for (size_t k = i; k < j; ++k) {
+                if (!wait_runnable()) { stopped = true; break; }
+                if (!lock_one_span(subs[k].first, subs[k].second)) { refused = true; break; }
+                ws_res.locked += subs[k].second;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    locks_.push_back(subs[k]);
+                }
+                locked_bytes_.fetch_add(subs[k].second, std::memory_order_acq_rel);
+                ranges_locked_.fetch_add(1, std::memory_order_acq_rel);
+            }
+            if (stopped) break;
+            i = j;
+        }
+    } catch (...) {
+        // An allocation failure stops background pinning; already-locked spans stay tracked in locks_.
+        stop_.store(true, std::memory_order_release);
+    }
+    done_.store(true, std::memory_order_release);
 }
 
 }  // namespace strata::platform

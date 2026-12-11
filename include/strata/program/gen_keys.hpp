@@ -9,6 +9,7 @@
 #pragma once
 
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/program/phase_sampling.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -31,8 +32,22 @@ struct GenKeyFields {
     float* penalty_present = nullptr;
     int* penalty_last_n = nullptr;
     bool penalty_last_n_clamp0 = false;   ///< plain: max(0, v); generate takes v as it is
+    int* no_repeat_ngram_size = nullptr;  ///< no_repeat_ngram_size=N (N >= 2 bans repeating N-grams; 0 = off)
     int64_t* pen_from = nullptr;          ///< the request continues one whose reply began at token N (its penalty
                                           ///< window starts there; a solo -> batch slot or slot -> solo leg)
+    // phase-linked sampling & fixed-reference EDT
+    float* think_temperature = nullptr;
+    float* think_top_p = nullptr;
+    float* think_penalty_present = nullptr;
+    float* tool_temperature = nullptr;
+    std::vector<int32_t>* phase_think_ids = nullptr;
+    std::vector<int32_t>* phase_ans_ids = nullptr;
+    std::vector<int32_t>* phase_tool_ids = nullptr;
+    std::vector<int32_t>* phase_end_ids = nullptr;
+    bool* edt = nullptr;
+    float* edt_min = nullptr;
+    float* edt_max = nullptr;
+    float* edt_kref = nullptr;
     // the request
     int* ckpt_int = nullptr;              ///< generate's int
     bool* ckpt_bool = nullptr;            ///< plain's bool
@@ -46,6 +61,7 @@ struct GenKeyFields {
     std::string* script_table = nullptr;
     std::string* script_allow = nullptr;
     std::string* script_pending = nullptr;
+    bool* script_code = nullptr;
     int* cvec_int = nullptr;              ///< generate's int
     bool* cvec_bool = nullptr;            ///< plain's bool
     int* aux_cpus_deferred = nullptr;     ///< generate: 0|1 for the request (-1 = the start-up value)
@@ -63,10 +79,9 @@ struct GenKeyFields {
     long long* hold_n = nullptr;          ///< hold=N:ID (the server's thinking budget, XeStrata-890M): N
     long long* hold_id = nullptr;         ///< ... and ID
     int* qsa = nullptr;                   ///< qsa=0|1: per-request QSA indexer toggle (Inkling2Loop)
-    int* loop_passes = nullptr;           ///< loop_passes=N: the Looped adapter's passes for this request (generate)
-    bool* loop_passes_set = nullptr;      ///< ... and that the key was given
-    float* loop_cd_omega = nullptr;       ///< loop_cd_omega=F: LoopCD-Hidden's weight for this request
-    bool* loop_cd_thinking = nullptr;     ///< loop_cd_thinking=0|1: LoopCD-Hidden only inside <think>
+    int* loop_passes = nullptr;           ///< loop_passes=1|T: per-request Looped adapter pass count (1 = stock bypass)
+    float* loop_cd_omega = nullptr;       ///< loop_cd_omega=F: per-request LoopCD-Hidden weight
+    bool* loop_cd_thinking = nullptr;     ///< loop_cd_thinking=0|1: per-request <think>-gated LoopCD-Hidden
     std::vector<int32_t>* allowed = nullptr;
     std::vector<uint64_t>* img_keys = nullptr;
 };
@@ -97,6 +112,21 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
             else if (key == "penalty_last_n" && f.penalty_last_n)
                 *f.penalty_last_n = f.penalty_last_n_clamp0 ? std::max(0, (int) std::strtol(v, nullptr, 10))
                                                             : (int) std::strtol(v, nullptr, 10);
+            else if (key == "no_repeat_ngram_size" && f.no_repeat_ngram_size)
+                *f.no_repeat_ngram_size = std::max(0, (int) std::strtol(v, nullptr, 10));
+            else if (key == "think_temperature" && f.think_temperature) *f.think_temperature = std::strtof(v, nullptr);
+            else if (key == "think_top_p" && f.think_top_p) *f.think_top_p = std::strtof(v, nullptr);
+            else if (key == "think_penalty_present" && f.think_penalty_present)
+                *f.think_penalty_present = std::strtof(v, nullptr);
+            else if (key == "tool_temperature" && f.tool_temperature) *f.tool_temperature = std::strtof(v, nullptr);
+            else if (key == "phase_think_ids" && f.phase_think_ids) (void) parse_phase_ids_csv(v, *f.phase_think_ids);
+            else if (key == "phase_ans_ids" && f.phase_ans_ids) (void) parse_phase_ids_csv(v, *f.phase_ans_ids);
+            else if (key == "phase_tool_ids" && f.phase_tool_ids) (void) parse_phase_ids_csv(v, *f.phase_tool_ids);
+            else if (key == "phase_end_ids" && f.phase_end_ids) (void) parse_phase_ids_csv(v, *f.phase_end_ids);
+            else if (key == "edt" && f.edt) *f.edt = std::strtol(v, nullptr, 10) != 0;
+            else if (key == "edt_min" && f.edt_min) *f.edt_min = std::strtof(v, nullptr);
+            else if (key == "edt_max" && f.edt_max) *f.edt_max = std::strtof(v, nullptr);
+            else if (key == "edt_kref" && f.edt_kref) *f.edt_kref = std::strtof(v, nullptr);
             else if (key == "ckpt") {
                 const bool on = std::strtol(v, nullptr, 10) != 0;
                 if (f.ckpt_int) *f.ckpt_int = on ? 1 : 0;
@@ -113,6 +143,7 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
             else if (key == "script_table" && f.script_table) *f.script_table = val;
             else if (key == "script_allow" && f.script_allow) *f.script_allow = val;
             else if (key == "script_pending" && f.script_pending) *f.script_pending = val;
+            else if (key == "script_code" && f.script_code) *f.script_code = std::strtol(v, nullptr, 10) != 0;
             else if (key == "cvec") {
                 const long on = std::strtol(v, nullptr, 10);
                 if (f.cvec_int) *f.cvec_int = (int) on;
@@ -134,13 +165,6 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
                 if (f.minp_rule) *f.minp_rule = true;
             }
             else if (key == "route_prior" && f.route_prior) *f.route_prior = std::strtol(v, nullptr, 10) != 0;
-            else if (key == "loop_passes" && f.loop_passes) {
-                *f.loop_passes = (int) std::strtol(v, nullptr, 10);
-                if (f.loop_passes_set) *f.loop_passes_set = true;
-            }
-            else if (key == "loop_cd_omega" && f.loop_cd_omega) *f.loop_cd_omega = std::strtof(v, nullptr);
-            else if (key == "loop_cd_thinking" && f.loop_cd_thinking)
-                *f.loop_cd_thinking = std::strtol(v, nullptr, 10) != 0;
             else if (key == "draft" && f.draft) *f.draft = val;
             else if (key == "spec" && f.spec_cap) *f.spec_cap = std::max(1, (int) std::strtol(v, nullptr, 10));
             else if (key == "probe" && f.probe) *f.probe = (int) std::strtol(v, nullptr, 10);
@@ -154,6 +178,10 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
                 }
             }
             else if (key == "qsa" && f.qsa) *f.qsa = std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
+            else if (key == "loop_passes" && f.loop_passes) *f.loop_passes = (int) std::strtol(v, nullptr, 10);
+            else if (key == "loop_cd_omega" && f.loop_cd_omega) *f.loop_cd_omega = std::strtof(v, nullptr);
+            else if (key == "loop_cd_thinking" && f.loop_cd_thinking)
+                *f.loop_cd_thinking = std::strtol(v, nullptr, 10) != 0;
             else if (key == "allowed" && f.allowed) {
                 f.allowed->clear();
                 for (const char* q = v; *q != '\0';) {

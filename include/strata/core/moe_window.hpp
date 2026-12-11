@@ -129,6 +129,8 @@ public:
     void set_segments(const std::vector<strata::gpu::Graph*>* segments) { segs_ = segments; }
     /// Whether `resident_plan` can run here (the VRAM tier and its slot offsets on the device).
     bool device_plans() const { return skip_ != nullptr && tier_.cache_base != nullptr; }
+    /// Syncs updated host slot offsets (after Tier 2/3 USM piece reallocation) into `slot_off_d_` in place.
+    bool sync_slot_offsets(const uint64_t* host_off, int64_t count);
     /// STRATA_VERIFY_RESIDENT_GRAPH=0: no window graph without the host, even with every expert in VRAM.
     static bool resident_graph_on();
 
@@ -227,6 +229,8 @@ public:
     /// The device's view of the flag `answer` raises last (the ring served): a graph that waits on the host's work
     /// before a ring's answer waits on it.
     const uint32_t* served_flag() const { return m_flag_; }
+    /// Raise `served_flag()` from the host (used when a resident graph overlaps host PLE gather with layer 0).
+    void signal_served(uint32_t value);
     /// The highest ring the GPU rang (a cheap host read).
     uint32_t rung() const { return *(volatile const uint32_t*) h_seq_; }
     /// The plan the pool fills (ExpertDispatch::plan).

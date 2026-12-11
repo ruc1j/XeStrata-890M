@@ -30,6 +30,7 @@
 #include <vector>
 
 namespace strata::kernels::cpu { class ExpertPool; }
+namespace strata::core { class MixLoader; }
 namespace strata::gpu { struct Event; }
 
 namespace strata::prefill {
@@ -234,6 +235,9 @@ public:
     /// callbacks stay.  The device `init` ran on must be current.
     void reset();
 
+    /// Attach a MIX1 loader so prefill dispatches routed experts through `MixLoader::run_moe`.
+    void set_mix_loader(core::MixLoader* loader);
+
     /// `host_res`: the static residency table (n_layers x n_expert, slot or -1) or null; `cache` its slots.
     /// `borrow`/`borrow_bytes`: device memory to carve every buffer from (the top slots of the expert cache,
     /// lent for the prompt and refilled after it); null = allocate normally.
@@ -272,17 +276,15 @@ public:
     static int64_t moe_top_k();
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
-    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
+    /// When `mix_mode` is true, omits unused GGUF FP16/MMQ expert buffers and accounts for the reused MIX1 MoE scratch.
+    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                 bool mix_mode = false);
+    /// Estimate MIX1 prefill device bytes from geometry and `max_context` before `SessionState` is allocated.
+    static uint64_t bytes_needed_mix_est(const core::ModelGeometry& g, int64_t max_context, int64_t chunk);
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
-
-    /// The Looped adapter's choices for the runs that follow (upstream 0703867d1), on this stage and the later
-    /// stages of this process.  `bypass` (a request's loop_passes=1): the stock single pass, none of the adapter's
-    /// steps.  `omega_by_pos`: LoopCD-Hidden's weight of each prompt position (a request's loop_cd_omega, zero outside
-    /// <think> with loop_cd_thinking; a position past its end takes 0); null: the adapter's own weight everywhere.
-    void set_loop_request(bool bypass, const std::shared_ptr<const std::vector<float>>& omega_by_pos);
 
     /// Drain all writers before the expert tier writes over borrowed rows and GEMM scratch.
     bool finish_loan(std::string& err);
@@ -344,6 +346,11 @@ public:
         hand_pieces_ = pieces;
     }
 
+    /// Per-request Looped adapter configuration (propagates down `next_` to every stage).
+    void set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking);
+    /// Post-prefill `<think>` / sticky-`</think>` tracking state (to hand to `Verifier::set_loop_cd_in_thinking`).
+    bool loop_cd_in_thinking() const { return loop_cd_in_thinking_; }
+
     /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): true while `on_chunk` reports a sub-chunk before the end of
     /// its super-chunk.  The session state is already at the super-chunk's end then, so no checkpoint may be taken.
     /// On a layer split it is the last stage's (the one that reports the rows), asked through the first.
@@ -365,9 +372,12 @@ private:
     void lm_release();
     bool lm_drain(std::string& err);
     Prefill* lm_next() const { return next_ != nullptr ? next_->local_next() : nullptr; }
-    bool loop_bypass_ = false;                                 ///< set_loop_request
-    std::shared_ptr<const std::vector<float>> loop_omega_;     ///< set_loop_request (null: the adapter's weight)
     bool lm_mid_ = false;
+    bool loop_req_set_ = false;
+    bool loop_bypass_ = false;
+    float loop_cd_omega_ = 0.0f;
+    bool loop_cd_thinking_ = false;
+    bool loop_cd_in_thinking_ = false;
     std::future<bool> lm_next_run_;   ///< a layer split: the next stage's run of the last super-chunk handed on
     std::string lm_next_err_;
     int64_t stage_lb_ = 0, stage_le_ = -1;

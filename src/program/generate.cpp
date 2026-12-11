@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -32,14 +33,20 @@
 #include "strata/core/context_fit.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/vision.hpp"
+#include "strata/core/vision_loan.hpp"
+#include "strata/core/startup_staging_pool.hpp"
 #include "strata/core/expert_tier.hpp"
+#include "strata/kernels/cpu/pinned_copy.hpp"
 #include "strata/core/auto_pick.hpp"
 #include "strata/program/batch_prefill.hpp"
 #include "strata/program/done_line.hpp"
 #include "strata/program/gen_keys.hpp"
 #include "strata/program/id_list.hpp"
 #include "strata/program/info_line.hpp"
+#include "strata/program/media_cache.hpp"
 #include "strata/program/shared_options.hpp"
+#include "strata/program/vision_loan_cmd.hpp"
 #include "strata/core/conversation_arena.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/prompt_checkpoint_grid.hpp"
@@ -54,6 +61,7 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/grammar.hpp"
+#include "strata/core/no_repeat_ngram.hpp"
 #include "strata/core/script_guard.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -102,12 +110,14 @@
 #include "strata/core/dflash2.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dfly2.hpp"
 #include "strata/core/window_rows.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/kva.hpp"
 #include "strata/prefill/share_rules.hpp"
 #include "strata/core/native_dense.hpp"
+#include "strata/core/mix_loader.hpp"
 #include "strata/program/plain_generate.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/spec/ngram_chain.hpp"
@@ -547,6 +557,10 @@ struct Options {
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
+    /// --vision-mmproj FILE: host-staged mmproj for in-engine Dynamic Vision Loan (0 idle VRAM).
+    std::string vision_mmproj;
+    int64_t vision_max_tokens = 0;
+    int64_t vision_min_tokens = 0;
     int adapt_swaps = 96;
     /// --adapt-mib-per-token N (the other models' engine's bound): a round copies at most N MiB of experts for each
     /// token the windows read since the last round, counted as one a window (adapt_round_cap).  0: no bound, as before
@@ -575,6 +589,8 @@ struct Options {
     int64_t conversation_save_mib = 32768;
     int64_t conversation_save_hours = 48;
     bool conversation_save_compress = false;   // the floating-point parts through c-blosc2 (built only when found)
+    int64_t conversation_save_queue_mib = 4096;  // async disk write queue RAM cap (0 = synchronous)
+    int64_t conversation_save_min_tokens = 0;    // skip writing conversations shorter than this many tokens (0 = off)
     /// --serve: park only after the conversation has advanced this many tokens past the copy it would supersede.
     /// A conversation that moved a few hundred tokens writes a full snapshot again, and the turn after that drops it
     /// (drop_superseded) after writing the same bytes once more, so on a long single conversation every turn pays a
@@ -671,13 +687,19 @@ struct Options {
     int moe_ced_native_k = 0;              ///< --moe-ced-native-k N (CED-MoE native normalization top-N)
     std::string llkv_path;                 ///< --llkv-path PATH (ignored: no looped core)
     int llkv_min_tokens = 256;             ///< --llkv-min-tokens N (ignored: no looped core)
-    /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/flash_loop_adapter.hpp). Opt-in.
+    /// Looped Qwen3.8-Flash-Next / Qwen4-35B-A3B recurrent core adapter (strata/kernels/flash_loop_adapter.hpp). Opt-in.
     std::string loop_ckpt;                 ///< --loop-ckpt / --loop-adapter FILE (.safetensors + sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (1 = identity bypass; default 2 when a ckpt is given)
+    std::string loop_coda = "universal";   ///< --loop-coda universal|compact (dual-coda adapter coda LoRA set)
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (LoopCD-Hidden extrapolation weight, default 0)
-    bool loop_cd_thinking = false;         ///< --loop-cd-thinking (LoopCD-Hidden only inside <think> ... </think>)
-    int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, Qwen3.8-Flash-Next's)
-    int32_t loop_cd_think_end = 248069;    ///< ... (</think>)
+    bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
+    int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think> token ID)
+    int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think> token ID)
+    strata::program::PhaseSampling phase_sampling;
+    bool edt = false;
+    float edt_min = 0.30f;
+    float edt_max = 0.80f;
+    float edt_kref = 8.0f;
 };
 
 using strata::spec::df2_default_conf;   // --draft-conf 0 (strata/spec/window_rule.hpp)
@@ -774,6 +796,9 @@ void usage() {
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
                  "  --vision             --serve takes images too (GENI requests; embeddings from xestrata-vision)\n"
+                 "  --vision-mmproj FILE stage mmproj in host RAM for in-engine Dynamic Vision Loan (0 idle VRAM)\n"
+                 "  --vision-max-tokens N  max image tokens per picture for Dynamic Vision Loan (0: unlimited)\n"
+                 "  --vision-min-tokens N  min image tokens per picture for Dynamic Vision Loan\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: from the free RAM,\n"
@@ -801,6 +826,10 @@ void usage() {
                  "  --conversation-save-hours N  --serve: delete a file N hours after its last use (default 48)\n"
                  "  --conversation-save-compress  --serve: compress the files' floating-point parts (c-blosc2 ZSTD;\n"
                  "                       10-15%% smaller; only in a build that found libblosc2)\n"
+                 "  --conversation-save-queue-mib N  --serve: RAM budget in MiB for the background disk writer queue\n"
+                 "                       (default 4096; 0 = write synchronously on the serve thread)\n"
+                 "  --conversation-save-min-tokens N  --serve: only persist conversations at least N tokens long\n"
+                 "                       (default 0 = no floor)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
                  "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 16384, 0 = off)\n"
                  "  --reply-checkpoint-every N  --serve: a checkpoint every N tokens of a reply, the newest kept (default\n"
@@ -844,8 +873,9 @@ void usage() {
                  "                       or one per stream (llama.cpp's MTP graph; the default on an integrated GPU on\n"
                  "                       the HIP backend, pooled elsewhere)\n"
                  "                       (default) or one per stream (llama.cpp's MTP graph)\n"
-                 "  --draft mtp|dflash2|auto|off  which drafter proposes (default mtp).  dflash2: the DFlash2 block\n"
-                 "                       drafter (--draft-model); auto: --serve measures the MTP, DFlash2 and none at\n"
+                 "  --draft mtp|dflash2|dfly2|auto|off  which drafter proposes (default mtp).  dflash2: the DFlash2 block\n"
+                 "                       drafter (--draft-model); dfly2: the DFly2-KV Zero-KV drafter (DFY2 pack);\n"
+                 "                       auto: --serve measures the MTP, block drafter and none at\n"
                  "                       its start and keeps the fastest (XESTRATA_DRAFT_PROBE=0: both loaded, each\n"
                  "                       request picks); without --serve the MTP\n"
                  "  --draft-model PACK   the DFlash2 pack (tools/dflash2_pack.py, setup fetches it)\n"
@@ -872,13 +902,13 @@ void usage() {
                  "  --moe-ced-native-k N  CED-MoE native top-N normalization count (also XESTRATA_MOE_CED_NATIVE_K)\n"
                  "  --llkv-path PATH     looped model LLKV+QSA projector (ignored here; also XESTRATA_LLKV_PATH)\n"
                  "  --llkv-min-tokens N  minimum chunk tokens for LLKV (ignored here; also XESTRATA_LLKV_MIN_TOKENS)\n"
-                 "  --loop-ckpt FILE     Looped Qwen3.8-Flash-Next core adapter (.safetensors + sibling .json); also\n"
-                 "                       --loop-adapter.  Runs T passes over the core layers with per-pass LoRA/state\n"
+                 "  --loop-ckpt FILE     Looped Qwen3.8-Flash-Next / Qwen4-35B-A3B core adapter (.safetensors + optional\n"
+                 "                       sibling .json); also --loop-adapter.  Runs T passes over the core layers\n"
                  "  --loop-passes N      passes over the recurrent core (1 = identity bypass, 2 = default with a ckpt)\n"
+                 "  --loop-coda SET      dual-coda adapter only: universal (GGUF / Ultra / Balanced, default) or compact\n"
                  "  --loop-cd-omega F    LoopCD-Hidden extrapolation weight on the core's last pass (default 0.0)\n"
-                 "  --loop-cd-thinking   LoopCD-Hidden only inside <think> ... </think> (opt-in)\n"
-                 "  --loop-cd-think-ids START END  the ids of <think> and </think> (default 248068 248069; turns\n"
-                 "                       --loop-cd-thinking on)\n"
+                 "  --loop-cd-thinking   gate LoopCD-Hidden to active <think>...</think> spans only\n"
+                 "  --loop-cd-think-ids S E  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -1138,6 +1168,10 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
     }
     if (!direct.empty() && !cache.fill_slots_queued_batch(direct, err)) return false;
     if (!staged.empty()) {
+        if (!any_transient && staged.size() > 1) {
+            std::stable_sort(staged.begin(), staged.end(),
+                             [](const StageJob& a, const StageJob& b) { return a.blob < b.blob; });
+        }
         const int ring_n = fill_tmp.init_ring();
         fill_tmp.reset_ring_armed();
         if (ring_n <= 1) {
@@ -1146,7 +1180,7 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
                 if (j.transient) {
                     if (!srcp->copy_blob(j.item.layer, j.item.expert, dst)) { err = "copy_blob failed"; return false; }
                 } else {
-                    std::memcpy(dst, j.blob, (size_t) j.nb);
+                    strata::kernels::cpu::copy_to_pinned(dst, j.blob, (size_t) j.nb, fill_tmp.pageable.empty());
                 }
                 if (!cache.fill_slot_blocking(j.item.slot, dst, err, j.nb)) return false;
             }
@@ -1178,7 +1212,8 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
                                 return;
                             }
                         } else {
-                            std::memcpy(dst, j.blob, (size_t) j.nb);
+                            strata::kernels::cpu::copy_to_pinned(dst, j.blob, (size_t) j.nb,
+                                                                 fill_tmp.ring_base != nullptr);
                         }
                     }
                 };
@@ -1222,7 +1257,8 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
                 if (j.transient) {
                     if (!srcp->copy_blob(j.item.layer, j.item.expert, dst)) { err = "copy_blob failed"; return false; }
                 } else {
-                    std::memcpy(dst, j.blob, (size_t) j.nb);
+                    strata::kernels::cpu::copy_to_pinned(dst, j.blob, (size_t) j.nb,
+                                                         fill_tmp.ring_base != nullptr);
                 }
                 if (!cache.fill_slot_queued(j.item.slot, dst, err, j.nb)) return false;
                 if (!strata::gpu::event_record(fill_tmp.ring_ev[ring_idx], nullptr)) {
@@ -1666,11 +1702,17 @@ bool adapt_device_table_lags() { return adapt_nowait() || adapt_lag() > 1; }
 /// Q8_K), and cut every 4 tokens its windows never passed 4 though the draft policy chose 6 for its lookups (39 of 54
 /// on a 1K text), and the RTX 4070 lost decode to edge0-strata, which does not cut (32K: 40.3 against 53.5 tok/s,
 /// 2026-11-15).
-bool adapt_cuts_windows() {
+bool adapt_cuts_windows(int fetch_admit = 0, bool all_resident = false) {
+    static const auto env = strata::core::pick_from_env("ADAPT_CUT");
+    if (env == strata::core::Pick::Off) return false;
+    if (env == strata::core::Pick::On) return true;
+    // When every routed expert is resident in VRAM, no CPU/GPU rounding split or adaptive swap can occur.
+    if (all_resident) return false;
+    // XESTRATA_ADAPT_FETCH=2 admits hot misses live during each verify window and disables periodic tier copies on
+    // covered layers, so cutting speculative windows at p % adapt_period adds no residency invariance while capping
+    // block and MTP windows to adapt_period (4 tokens).
+    if (fetch_admit == 2) return false;
     static const bool v = [] {
-        const auto p = strata::core::pick_from_env("ADAPT_CUT");
-        if (p == strata::core::Pick::Off) return false;
-        if (p == strata::core::Pick::On) return true;
         for (const auto& pair : strata::core::latent_shared_table())
             if (pair.on()) return false;
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -1876,6 +1918,8 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
         b.i64("first", cv.first);
         b.i64("last", cv.last);
         b.i64("single", cv.single);
+        b.i64("rank", cv.rank);
+        b.i64("subblocks", cv.subblocks);
         b.bytes("dir", cv.dir.data(), cv.dir.size() * sizeof(float));
         b.bytes("scale", cv.scale.data(), cv.scale.size() * sizeof(float));
         digest = b.digest();
@@ -1884,9 +1928,9 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
     summary = cv.summary;
     const char* mode_name = o.cvec_mode == 0 ? "project" : o.cvec_mode == 2 ? "block-project" : "add";
     // the line llama.cpp's patched build prints, so a log shows the same thing
-    std::fprintf(stderr, "xestrata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
+    std::fprintf(stderr, "xestrata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered, rank = %d%s)\n",
                  mode_name, cv.single >= 0 ? "single" : "per-layer", cv.first, cv.last,
-                 cv.steered);
+                 cv.steered, cv.rank, cv.subblocks > 1 ? ", split attn/ffn" : "");
     return true;
 }
 
@@ -2184,7 +2228,11 @@ int check_model(const std::string& gguf) {
                     "\"blocks\":[1]}],\"ple\":\"\",\"problems\":[]}\n");
         return 0;
     }
-    if (strata::rad::RadReader::probe(gguf)) {
+    if (std::filesystem::is_directory(gguf) && strata::is_suzume_safetensors_dir(gguf)) {
+        std::printf("{\"ok\":true,\"arch\":\"suzume\",\"experts\":[],\"ple\":\"\",\"problems\":[]}\n");
+        return 0;
+    }
+    if (strata::rad::RadReader::probe(gguf) || strata::rad::RadReader::probe_mix(gguf)) {
         strata::rad::RadReader rd;
         std::string rerr;
         if (!rd.open(gguf, rerr)) {
@@ -2250,7 +2298,7 @@ int check_model(const std::string& gguf) {
                 if (!strata::core::expert_layout_from_gguf(gguf, blocks, s.n_expert, s.n_embd, s.n_ff_exp, err, q38)) {
                     problems.push_back(err);
                 } else {
-                    for (const std::string& p : strata::core::native_layer_problems(!q38)) problems.push_back(p);
+                    for (const std::string& p : strata::core::native_layer_problems(true, q38)) problems.push_back(p);
                     // the layers grouped by their types, in the order they first appear
                     const auto& lay = strata::kernels::cpu::expert_layout();
                     std::vector<std::pair<std::string, std::string>> groups;
@@ -3138,10 +3186,14 @@ int main(int argc, char** argv) {
     std::set_terminate(report_and_end);   // issue #10: an exception that leaves the engine is reported, not lost
     install_fatal_signals();               // issue #12: and a crash says what it was and where
     strata::core::route_stop_signals();
-    // the products' library trial (Gemm::prepare) done before main returns: the exit handlers take the GPU runtime
-    // down, and a trial still loading its library then crashed or hung the process (an error before the first prompt)
+    // the products' library trial (Gemm::prepare) and oneDNN engines/warm-up threads done before main returns:
+    // static teardown runs after Runtime::~Runtime() tears SYCL contexts down, so releasing oneDNN here avoids
+    // use-after-free during process exit (issue #101)
     struct TrialsDone {
-        ~TrialsDone() { strata::prefill::Gemm::finish(); }
+        ~TrialsDone() {
+            strata::prefill::Gemm::finish();
+            strata::kernels::onednn_release();
+        }
     } trials_done;
     strata::core::progress_at("starting: reading the options and opening the GPUs");
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is
@@ -3256,6 +3308,16 @@ int main(int argc, char** argv) {
     shared.top_p = &o.top_p;
     shared.seed = &o.seed;
     shared.greedy = &o.greedy;
+    shared.think_temperature = &o.phase_sampling.think_temperature;
+    shared.tool_temperature = &o.phase_sampling.tool_temperature;
+    shared.phase_think_ids = &o.phase_sampling.phase_think_ids;
+    shared.phase_ans_ids = &o.phase_sampling.phase_ans_ids;
+    shared.phase_tool_ids = &o.phase_sampling.phase_tool_ids;
+    shared.phase_end_ids = &o.phase_sampling.phase_end_ids;
+    shared.edt = &o.edt;
+    shared.edt_min = &o.edt_min;
+    shared.edt_max = &o.edt_max;
+    shared.edt_kref = &o.edt_kref;
     shared.spec = &o.spec;
     shared.spec_auto = &o.spec_auto;
     shared.spec_auto_default = 4;
@@ -3280,6 +3342,9 @@ int main(int argc, char** argv) {
     // the rest of the common options (the ranges are generate's own)
     shared.serve = &o.serve;
     shared.vision = &o.vision;
+    shared.vision_mmproj = &o.vision_mmproj;
+    shared.vision_max_tokens = &o.vision_max_tokens;
+    shared.vision_min_tokens = &o.vision_min_tokens;
     shared.stop_eos = &o.stop_eos;
     shared.session_save_reclaim = &o.session_save_reclaim;
     shared.prompt_cache_tail = &o.prompt_cache_tail;
@@ -3363,6 +3428,8 @@ int main(int argc, char** argv) {
     shared.conversation_save_checkpoints = &o.conversation_save_checkpoints;
     shared.conversation_save_mib = &o.conversation_save_mib;
     shared.conversation_save_hours = &o.conversation_save_hours;
+    shared.conversation_save_queue_mib = &o.conversation_save_queue_mib;
+    shared.conversation_save_min_tokens = &o.conversation_save_min_tokens;
     shared.session_min_free_mib = &o.session_min_free_mib;
     shared.memory_limit_mib = &o.memory_limit_mib;
     shared.ram_reserve_mib = &o.ram_reserve_mib;
@@ -3425,6 +3492,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--loop-ckpt" || a == "--loop-adapter") o.loop_ckpt = next(a.c_str());
         else if (a == "--loop-passes") o.loop_passes = (int) std::strtol(next("--loop-passes"), nullptr, 10);
+        else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--loop-cd-thinking") o.loop_cd_thinking = true;
         else if (a == "--loop-cd-think-ids") {
@@ -3772,6 +3840,7 @@ int main(int argc, char** argv) {
     // what binds after its cache is sized (stage_room).  A flat 1 GiB was withheld from every later stage before: B70 +
     // RTX 4070 at 10 GiB, Q2_0, the 4070 kept 1,393 MiB free after everything had loaded and its windows were captured
     const int64_t kWindowMib = 96;
+    const bool prefill_auto_req = o.prefill_auto;
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         o.prefill_chunk = 2048;
@@ -3910,6 +3979,7 @@ int main(int argc, char** argv) {
     // Reserve the wide DFlash2 probe's window before the verifier and tap buffers are allocated. Keep an explicitly
     // numbered --spec as given unless --wide-window on asks for the wider form. A missing pack cannot be measured.
     if ((o.draft == "auto" || o.draft == "dflash2") && !o.draft_model.empty() &&
+        !strata::core::Dfly2Drafter::is_dfly2_pack(o.draft_model) &&
         o.batch == 0 && o.pipeline_windows < 2 && strata::core::window_rows_cap() == strata::kernels::kWindowMaxT) {
         bool wide = strata::core::wide_window() == strata::core::WideWindow::On;
         if (!wide && o.serve && o.spec_auto && strata::spec::probe_enabled()) {
@@ -3934,13 +4004,41 @@ int main(int argc, char** argv) {
         const long long wr = w ? std::atoll(w) : 0;
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
+    // Measured across Intel Arc Pro B70, AMD RX 9060 XT, and NVIDIA RTX 4070: DFly2-KV's sequential per-slot
+    // correction + >4-row verify step peaks at 4 on B70 (157.7 vs 142.8 tok/s at 8) and RX 9060 XT (96.3 vs 92.6
+    // at 8), and at 6 on RTX 4070 (104.5 vs 101.1 at 4, 103.7 at 8). Under --serve --spec auto with probe enabled,
+    // reserve 6 so DraftProbe measures 4 vs 6; otherwise default to 4 (explicit --spec N always stays N).
+    if ((o.draft == "auto" || o.draft == "dfly2") && !o.draft_model.empty() &&
+        strata::core::Dfly2Drafter::is_dfly2_pack(o.draft_model) && o.spec_auto &&
+        o.batch == 0 && o.pipeline_windows < 2) {
+        strata::core::Dfly2Drafter::PackShape shape;
+        std::string why;
+        if (strata::core::Dfly2Drafter::read_shape(o.draft_model, shape, why)) {
+            const int target = (o.serve && strata::spec::probe_enabled())
+                                   ? std::min({shape.block_size, 6, spec_row_cap})
+                                   : std::min({shape.block_size, 4, spec_row_cap});
+            if (target > o.spec) {
+                if (o.mtp_max_t == 0 && o.spec > 0) o.mtp_max_t = o.spec;
+                o.spec = target;
+            }
+        }
+    }
     // the MTP's own windows stay at 8 rows (its draft layer's kernels are the narrow window's); a lookup or DFlash2
     // window goes on to --spec
     if (!o.mtp.empty() && o.spec > (int) strata::kernels::kVerifyNarrowT &&
         (o.mtp_max_t == 0 || o.mtp_max_t > (int) strata::kernels::kVerifyNarrowT))
         o.mtp_max_t = strata::kernels::kVerifyNarrowT;
     strata::core::layer_set_shared_early(!o.shared_late);
-    if (!o.native_preset.empty()) {
+    const bool is_mix = !o.native_preset.empty() && strata::rad::RadReader::probe_mix(o.native_preset);
+    if (is_mix) {
+        if (!o.no_ple && o.ple_gguf.empty()) {
+            std::fprintf(stderr, "xestrata generate: --native MIX1 requires --ple-gguf (or --no-ple for ablation)\n");
+            return 2;
+        }
+        o.stream_token = true;
+        o.expert_cache = 0;
+        o.no_pool = true;
+    } else if (!o.native_preset.empty()) {
         // every shard of --native's model, once: a missing shard is an error that names it (upstream 02cfe36; the
         // shards used to be skipped silently when one could not be opened)
         std::vector<std::string> native_shards;
@@ -3971,11 +4069,16 @@ int main(int argc, char** argv) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
             o.native_dense_gguf = native_shards;
-            // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple) holds no projections
+            // A PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple, or mix_quant ple_export.py:
+            // single per_layer_token_embd.weight tensor) holds no projections.
             bool ple_only = false;
             try {
                 strata::GgufFile pg(o.ple_gguf);
-                if (const strata::MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
+                const strata::MetaValue* v = pg.get("general.architecture");
+                const bool is_ple_arch = (v != nullptr && v->s == "strata-ple");
+                const bool is_ple_only_tensor =
+                    (pg.tensors().size() == 1 && pg.tensors()[0].name == "per_layer_token_embd.weight");
+                if (is_ple_arch || is_ple_only_tensor) ple_only = true;
             } catch (const std::exception&) {
                 ple_only = false;   // an unreadable table fails with its own message when it loads
             }
@@ -4011,12 +4114,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
+    const bool auto_max_context = (o.max_context == 0);
     if (o.max_context > 2147483647LL - 8) {
         std::fprintf(stderr, "xestrata generate: --max-context must be below 2^31\n");
         return 2;
     }
-    if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
-        o.tokens.size() > (size_t) (o.max_context - o.max_new)) {
+    if (o.max_new <= 0 || o.max_context < 0 ||
+        (!auto_max_context && (o.max_new > o.max_context ||
+                               o.tokens.size() > (size_t) (o.max_context - o.max_new)))) {
         std::fprintf(stderr, "xestrata generate: positive --max-new and --max-context must fit the prompt and generation\n");
         return 2;
     }
@@ -4068,7 +4173,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    if (o.native_flash_attn_short && o.max_context > 256) {
+    if (o.native_flash_attn_short && (auto_max_context || o.max_context > 256)) {
         std::fprintf(stderr, "xestrata generate: --native-flash-attn-short requires --max-context <=256\n");
         return 2;
     }
@@ -4095,7 +4200,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--native-head-gguf requires --stream-token\n");
         return 2;
     }
-    if (!strata::core::dense_nq_init(o.pack, err)) {
+    if (!is_mix && !strata::core::dense_nq_init(o.pack, err)) {
         std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
         return 1;
     }
@@ -4103,22 +4208,117 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: dense_nq requires native head and dense projections (--native)\n");
         return 2;
     }
+    // Read the model's geometry, rope keys and PLE hash constants before loading the expert layout or native embedding.
+    strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
+    int64_t K = g.n_expert_used;
+    std::string gguf_rope_type;
+    double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
+    double gguf_context_length = 0;   // the file's <arch>.context_length: the trained context where no rope key names one
+    // the PLE n-gram hash constants: the model file's when it carries them (Qwen4-35B-A3B's heads hash into 10M rows each,
+    // Flash-Next's into 20M), else the Flash-Next artifact's
+    bool has_gguf_ple_consts = false;
+    strata::kernels::PleConsts gguf_ple_consts = strata::kernels::ple_artifact_consts();
+    if (is_mix) {
+        if (!o.ple_gguf.empty()) {
+            try {
+                strata::GgufFile ext_ple(o.ple_gguf);
+                std::string ext_err;
+                if (strata::kernels::ple_consts_from_gguf(ext_ple, gguf_ple_consts, ext_err))
+                    has_gguf_ple_consts = true;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "xestrata generate: reading PLE metadata from %s: %s\n",
+                             o.ple_gguf.c_str(), e.what());
+                return 1;
+            }
+        }
+        int64_t mix_vocab = 0;
+        std::string mix_err;
+        if (!strata::core::MixLoader::read_geometry(o.native_preset, g, mix_vocab, gguf_ple_consts,
+                                                    has_gguf_ple_consts, mix_err)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", mix_err.c_str());
+            return 1;
+        }
+        K = g.n_expert_used;
+        gguf_rope_base = 10000000.0;
+    } else if (!o.native_preset.empty()) {
+        try {
+            strata::GgufFile model_gguf(o.native_preset);
+            strata::ModelSpec spec;
+            std::string spec_err;
+            if (!strata::read_model_spec(model_gguf, spec, spec_err) ||
+                !strata::core::geometry_from_spec(spec, g, spec_err)) {
+                std::fprintf(stderr, "xestrata generate: %s: %s\n", o.native_preset.c_str(), spec_err.c_str());
+                return 1;
+            }
+            K = spec.n_expert_used;
+            gguf_rope_base = spec.rope_base;
+            gguf_rope_type = spec.rope_scaling_type;
+            gguf_rope_factor = spec.rope_scaling_factor;
+            gguf_rope_orig_ctx = spec.rope_scaling_orig_ctx;
+            gguf_context_length = (double) spec.context_length;
+            std::string ple_err;
+            if (strata::kernels::ple_consts_from_gguf(model_gguf, gguf_ple_consts, ple_err)) {
+                has_gguf_ple_consts = true;
+            } else {
+                // the three arrays under the file's own architecture name; arrays that are there and do not fit are an
+                // error (the artifact's constants would hash such a model's tokens into the wrong rows)
+                const std::string p = spec.arch_name + ".";
+                auto arr = [&](const char* k, std::vector<uint64_t>& out) {
+                    const strata::MetaValue* v = model_gguf.get(p + k);
+                    if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
+                    for (const strata::MetaValue& e : v->items) out.push_back(e.u);
+                    return true;
+                };
+                std::vector<uint64_t> pm, pv, po;
+                const bool a1 = arr("ple.layer_multipliers", pm), a2 = arr("ple.head_vocab_sizes", pv),
+                           a3 = arr("ple.head_offsets", po);
+                if (a1 || a2 || a3) {
+                    std::string perr;
+                    if (!(a1 && a2 && a3) ||
+                        !strata::kernels::ple_consts_from_arrays(pm, pv, po, 0, gguf_ple_consts, perr)) {
+                        std::fprintf(stderr, "xestrata generate: %s: the PLE hash constants in the model file are not usable: %s\n",
+                                     o.native_preset.c_str(), (a1 && a2 && a3) ? perr.c_str() : "one of the three arrays is missing");
+                        return 1;
+                    }
+                    has_gguf_ple_consts = true;
+                }
+            }
+            if (!has_gguf_ple_consts && !o.ple_gguf.empty() && o.ple_gguf != o.native_preset) {
+                std::string ext_err;
+                try {
+                    strata::GgufFile ext_ple(o.ple_gguf);
+                    if (strata::kernels::ple_consts_from_gguf(ext_ple, gguf_ple_consts, ext_err))
+                        has_gguf_ple_consts = true;
+                } catch (const std::exception&) {
+                    has_gguf_ple_consts = false;
+                }
+            }
+            if (!has_gguf_ple_consts && !o.ple_gguf.empty() && g.n_embd != strata::core::kCompiledGeometry.n_embd) {
+                std::fprintf(stderr, "xestrata generate: %s: %s\n", o.native_preset.c_str(),
+                             ple_err.empty() ? "missing qwen4exp.ple.* metadata" : ple_err.c_str());
+                return 1;
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "xestrata generate: reading the model's geometry from %s: %s\n",
+                         o.native_preset.c_str(), e.what());
+            return 1;
+        }
+    }
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
-    {
-        const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;   // the shape the kernels are built for
-        if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+    if (!is_mix) {
+        if (!strata::kernels::cpu::expert_layout_load(o.pack, g.n_layers, g.n_expert, err, g.n_embd, g.n_ff)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
-        const std::vector<std::string> bad = strata::core::native_layer_problems(false);
+        const std::vector<std::string> bad = strata::core::native_layer_problems(true, true);
         if (!bad.empty()) {
             std::fprintf(stderr, "xestrata generate: %s\n", bad.front().c_str());
             return 1;
         }
     }
-    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    const bool native_pack = !is_mix && strata::kernels::cpu::expert_layout().native;
     if (o.expert_cache_remote[0] > 0) {
         // Keep CUDA1's proven startup order: initialise its context before
         // allocating GPU0 weights or mapping the large host expert arena.
@@ -4147,8 +4347,8 @@ int main(int argc, char** argv) {
                                                    (uint64_t) Options::kVramReserveFloorMib << 20) >> 20);
             // Tight VRAM profile (#18): when VRAM is tight (<= 13 GiB class) and --kv was not explicitly chosen at
             // long context (>= 32K, no KV streaming), switch to rotated 4-bit K/V so the expert cache keeps headroom.
-            if (!o.kv_given && vram_profile.prefer_compressed_kv && o.max_context >= 32768 && o.kv_resident <= 0 &&
-                o.kv == "i6r") {
+            if (!o.kv_given && vram_profile.prefer_compressed_kv && (auto_max_context || o.max_context >= 32768) &&
+                o.kv_resident <= 0 && o.kv == "i6r") {
                 o.kv = "i4r";
                 strata::core::qsa_set_kv_int8(false);
                 strata::core::qsa_set_kv_q4(false);
@@ -4156,8 +4356,9 @@ int main(int argc, char** argv) {
                 strata::core::qsa_set_kv_i4r(4);
                 std::fprintf(stderr,
                              "xestrata generate: tight VRAM profile (%.1f GiB): selecting --kv i4r at --max-context "
-                             "%lld to preserve expert cache headroom (--kv i6r or XESTRATA_TIGHT_VRAM=0 overrides)\n",
-                             static_cast<double>(total_b) / 1073741824.0, static_cast<long long>(o.max_context));
+                             "%s to preserve expert cache headroom (--kv i6r or XESTRATA_TIGHT_VRAM=0 overrides)\n",
+                             static_cast<double>(total_b) / 1073741824.0,
+                             auto_max_context ? "auto" : std::to_string(o.max_context).c_str());
             }
             std::fprintf(stderr, "xestrata generate: %llu MiB of VRAM free at the start%s\n",
                          (unsigned long long) (start_free_b >> 20),
@@ -4189,21 +4390,6 @@ int main(int argc, char** argv) {
             if (budget >= 0 && summary.over_budget > 0) return 1;
         }
     }
-    strata::core::Runtime::get().preload_kernels();   // beside the model's loading
-    // and on every other GPU of a layer split, with its matrix products' library (each GPU builds its own kernels)
-    std::vector<int> preloaded;
-    if (multi_gpu) preloaded = split_devs;
-    for (int r = 0; r < 3; ++r)   // and on the helper GPUs
-        if (o.expert_cache_remote[(size_t) r] > 0) preloaded.push_back(remote_dev[r]);
-    for (const int d : preloaded) strata::core::Runtime::at(d).preload_kernels();
-    // stopped when main returns, whichever way (stop_preload)
-    struct PreloadStop {
-        const std::vector<int>& others;
-        ~PreloadStop() {
-            strata::core::Runtime::get().stop_preload();
-            for (const int d : others) strata::core::Runtime::at(d).stop_preload();
-        }
-    } preload_stop{preloaded};
     // The matrix products' library (oneMath's backend) loaded and its first products run before the first prompt, and
     // what it holds on this GPU counted into the reserve when the cache is sized (blas_bytes), as for a library loaded
     // at its first use: hipBLASLt holds 0.2-0.3 GiB (172 MiB for its handle, ~78 for each kernel type's code), which
@@ -4273,6 +4459,22 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata trace: kfd quiet: load order active (settle after the expert cache, the CPU share's "
                                  "buffers at init, a staged copy before READY)\n");
     }
+    // Start kernel preloading after the startup GEMM/MMQ/stream-memop probes finish so background IGC/Level Zero
+    // module builds do not contend with those probes while still overlapping weight I/O (issues #61, #95).
+    strata::core::Runtime::get().preload_kernels();   // beside the model's loading
+    std::vector<int> preloaded;
+    if (multi_gpu) preloaded = split_devs;
+    for (int r = 0; r < 3; ++r)   // and on the helper GPUs
+        if (o.expert_cache_remote[(size_t) r] > 0) preloaded.push_back(remote_dev[r]);
+    for (const int d : preloaded) strata::core::Runtime::at(d).preload_kernels();
+    // stopped when main returns, whichever way (stop_preload)
+    struct PreloadStop {
+        const std::vector<int>& others;
+        ~PreloadStop() {
+            strata::core::Runtime::get().stop_preload();
+            for (const int d : others) strata::core::Runtime::at(d).stop_preload();
+        }
+    } preload_stop{preloaded};
     // plan v0.3 P6: the PCIe share of the missed experts, measured per kind of pack (the paper, finding on PCIe).
     // PR #44: a x8 link carries half of what the native default assumes - the GPU's SMs read that share over the
     // link (the copy kernel, since 0.1.14), so on a slower link it must shrink or the window waits for it.  The
@@ -4329,8 +4531,8 @@ int main(int argc, char** argv) {
                                      "to keep the copies in line)\n", link_gbps);
         }
     }
-    // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well
-    if (!native_pack) {
+    // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack or MIX1 runs on AVX2 CPUs as well
+    if (!is_mix && !native_pack) {
         // #2347 (upstream ed7c7f33): an i-quant or Unsloth pack IS a native pack and runs on an AVX2 CPU.  This
         // refusal is the canonical Q2_0 pack's, reached when the --pack folder has no native_experts.txt - a
         // hand-written config pointing --pack at the wrong folder reads as "this CPU is too old".  Say so before the
@@ -4363,16 +4565,15 @@ int main(int argc, char** argv) {
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
-        const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         // the vocabulary is the model file's (its tokenizer.ggml.tokens; Flash-Next's 248,320 when it carries none)
-        int64_t n_vocab = g0.n_vocab;
+        int64_t n_vocab = g.n_vocab;
         try {
             strata::GgufFile vg(o.native_preset);
             if (const strata::MetaValue* v = vg.get("tokenizer.ggml.tokens"); v != nullptr && v->count > 0) n_vocab = (int64_t) v->count;
         } catch (const std::exception&) {
         }
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.embd_gguf.empty() ? o.native_preset : o.embd_gguf, g0.n_embd, n_vocab, err)) {
+        if (!native_embed.load(o.embd_gguf.empty() ? o.native_preset : o.embd_gguf, g.n_embd, n_vocab, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
@@ -4415,19 +4616,8 @@ int main(int argc, char** argv) {
     //   would take, which is not counted here).  A window routes about k x rows experts a layer (rows:
     //   STRATA_SPLIT_ROWS, default 3, the average verify window with MTP drafts).
     if (multi_gpu && split_auto) {
-        // the geometry, as set up below (the canonical one, the model file's MoE shape)
-        strata::core::ModelGeometry ga = strata::core::kCompiledGeometry;
-        int64_t Ka = strata::core::kCompiledGeometry.n_expert_used;
-        if (!o.native_preset.empty()) {
-            try {
-                strata::GgufFile model_gguf(o.native_preset);
-                if (const strata::MetaValue* v = model_gguf.get("qwen4exp.embedding_length")) ga.n_embd = (int64_t) v->u;
-                if (const strata::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) ga.n_expert = (int64_t) v->u;
-                if (const strata::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) Ka = (int64_t) v->u;
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "xestrata generate: layer split auto: %s (sizes from the default geometry)\n", e.what());
-            }
-        }
+        const strata::core::ModelGeometry& ga = g;
+        int64_t Ka = K;
         if (o.moe_top_k > 0 && o.moe_top_k <= Ka) Ka = o.moe_top_k;
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int ns = (int) split_devs.size() + 1;
@@ -4519,8 +4709,9 @@ int main(int argc, char** argv) {
         // nothing when it borrows them from the expert cache, as it does with a profile)
         const bool own_prompt = o.no_prefill_borrow || o.expert_profile.empty();
         std::vector<int64_t> free0((size_t) ns), prompt((size_t) ns);
+        const int64_t split_plan_ctx = auto_max_context ? 65536 : o.max_context;
         strata::core::QsaState q_ctx{};
-        q_ctx.max_cells = o.max_context;
+        q_ctx.max_cells = split_plan_ctx;
         strata::core::SessionState s_ctx;
         s_ctx.qsa_states = &q_ctx;
         s_ctx.k = Ka;
@@ -4538,7 +4729,7 @@ int main(int argc, char** argv) {
             const int64_t base_reserve =   // --vram-reserve-later-mib: the later cards' own reserve (upstream 5c4105c0)
                 i > 0 && o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
             const int64_t reserve = (base_reserve + (i > 0 ? kWindowMib : kPipeSnapMib) + kPipeWindowMib) << 20;
-            const int64_t sess = (int64_t) strata::core::session_bytes(ga, o.max_context, Ka, lo, hi) *
+            const int64_t sess = (int64_t) strata::core::session_bytes(ga, split_plan_ctx, Ka, lo, hi) *
                                  (1 + std::max(o.batch, 0));
             return free0[(size_t) ord[(size_t) i]] - reserve - (int64_t) weights_of(lo, hi) - sess -
                    prompt[(size_t) ord[(size_t) i]] -
@@ -5145,29 +5336,31 @@ int main(int argc, char** argv) {
     // expert cache nothing there, and the reads from the dequantized view cost the 890M its 3,481-token prefill's
     // hc read 1,313 -> 1,494 ms and the decode 31.5 -> 30.9 tok/s (with other bits in the answers)
     std::set<std::string> hc_side, hc_others;
-    const bool hc_side_on = split_devs.empty() && !o.keep_canonical && !o.native_dense_gguf.empty() &&
+    const bool hc_side_on = !is_mix && split_devs.empty() && !o.keep_canonical && !o.native_dense_gguf.empty() &&
                             !strata::core::device_info(strata::core::current_device()).integrated &&
                             strata::core::NativeDense::hc_q8_wanted() &&
                             strata::core::NativeDense::hc_side_names(o.pack, hc_side, hc_others, err) &&
                             !hc_side.empty();
     if (hc_side_on) skip.insert(hc_side.begin(), hc_side.end());
     uint64_t pool_bytes = 0;
-    if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-        std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-        return 1;
-    }
     void* arena = nullptr;
-    if (!strata::gpu::alloc_device(&arena, pool_bytes)) {
-        // #486 (upstream bd649ac): the arena is the first large allocation and its size does not depend on the
-        // context, so what is missing is held by something else: say how much was free
-        size_t free_b = 0, total_b = 0;
-        strata::gpu::mem_info(&free_b, &total_b);
-        std::fprintf(stderr, "xestrata generate: device allocation of %llu bytes for the weight arena failed (%s): %llu "
-                             "MiB of %llu MiB VRAM free on this GPU. The arena is allocated first, before the KV and "
-                             "expert caches: another program (or an engine that is still exiting) holds the rest\n",
-                     (unsigned long long) pool_bytes, strata::gpu::last_error(), (unsigned long long) (free_b >> 20),
-                     (unsigned long long) (total_b >> 20));
-        return 1;
+    if (!is_mix) {
+        if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (!strata::gpu::alloc_device(&arena, pool_bytes)) {
+            // #486 (upstream bd649ac): the arena is the first large allocation and its size does not depend on the
+            // context, so what is missing is held by something else: say how much was free
+            size_t free_b = 0, total_b = 0;
+            strata::gpu::mem_info(&free_b, &total_b);
+            std::fprintf(stderr, "xestrata generate: device allocation of %llu bytes for the weight arena failed (%s): %llu "
+                                 "MiB of %llu MiB VRAM free on this GPU. The arena is allocated first, before the KV and "
+                                 "expert caches: another program (or an engine that is still exiting) holds the rest\n",
+                         (unsigned long long) pool_bytes, strata::gpu::last_error(), (unsigned long long) (free_b >> 20),
+                         (unsigned long long) (total_b >> 20));
+            return 1;
+        }
     }
     mem_mark("the GPU context and the weight arena");
     auto load_t0 = std::chrono::steady_clock::now();
@@ -5177,205 +5370,7 @@ int main(int argc, char** argv) {
         load_t0 = t;
         return s;
     };
-    strata::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-        std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-        return 1;
-    }
-    std::fprintf(stderr, "xestrata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
-                         "skipped: served natively)\n",
-                 (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
-    mem_mark("the pack weights");
-    strata::core::WeightTable hc_wt;
-    void* hc_arena = nullptr;
-    if (hc_side_on) {
-        uint64_t hc_bytes = 0;
-        if (!strata::core::WeightTable::pool_bytes(o.pack, hc_bytes, err, &hc_others) ||
-            !strata::gpu::alloc_device(&hc_arena, hc_bytes) ||
-            !hc_wt.load(o.pack, hc_arena, hc_bytes, err, &hc_others)) {
-            std::fprintf(stderr, "xestrata generate: the hyper-connection projections: %s\n",
-                         err.empty() ? strata::gpu::last_error() : err.c_str());
-            return 1;
-        }
-        strata::core::NativeDense::adopt(wt, hc_wt);
-    }
-
-    strata::core::NativeDense native_dense;
-    if (!o.native_dense_gguf.empty()) {
-        native_dense.set_hc_side(hc_side_on);
-        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
-            std::fprintf(stderr, "xestrata generate: native dense projections: %s\n", err.c_str());
-            return 1;
-        }
-        if (hc_side_on && native_dense.hc_q8_chosen()) {
-            if (!native_dense.drop_hc_bf16(wt, err)) {
-                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-                return 1;
-            }
-            strata::gpu::free(hc_arena);
-            hc_arena = nullptr;
-            std::fprintf(stderr, "xestrata generate: XESTRATA_HC_Q8: the BF16 hyper-connection projections freed (%.2f "
-                                 "GiB back to the expert cache)\n", (double) hc_wt.report().arena_bytes / 1073741824.0);
-        }
-        std::fprintf(stderr, "xestrata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
-                     native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
-    }
-
-    // Plan v0.3 P3: the fused hyper-connection read; the per-stage and dump measurements need the unfused layout of R,
-    // so they keep the separate kernels.
-    strata::core::layer_set_fast_attn(!o.no_fast_attn);
-    strata::core::layer_set_publish_kernel(!o.no_publish_kernel);
-    strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
-    strata::core::layer_set_fused_gr(!o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
-                                     o.dump_halves.empty() && !o.stage_timing);
-    strata::core::layer_set_native_flash_attn_short(o.native_flash_attn_short);
-    // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
-    // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
-    int32_t* d_mrope = nullptr;
-    std::vector<int32_t> mrope_host;
-    if (o.vision) {
-        const int64_t cells = o.max_context + 64;
-        mrope_host.resize((size_t) cells * 3);
-        for (int64_t c = 0; c < cells; ++c)
-            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        if (!strata::gpu::alloc_device(&d_mrope, mrope_host.size() * sizeof(int32_t)) ||
-            !strata::gpu::copy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t))) {
-            std::fprintf(stderr, "xestrata generate: cannot allocate the image position table\n");
-            return 1;
-        }
-        strata::kernels::mrope_table_set(d_mrope);
-    }
-    strata::core::ModelGeometry g = strata::core::kCompiledGeometry;   // the compiled shape; the model file may lower the expert count below
-    int64_t K = strata::core::kCompiledGeometry.n_expert_used;
-    // the PLE n-gram hash constants: the model file's when it carries them (Qwen4-35B-A3B's heads hash into 10M rows each,
-    // Flash-Next's into 20M), else the Flash-Next artifact's (upstream Strata's ple_consts_run)
-    strata::kernels::PleConsts ple_consts_run = strata::kernels::ple_artifact_consts();
-    bool ple_consts_from_file = false;
-    // the model file's rope keys (llama.cpp's names; the artifact ships none today)
-    std::string gguf_rope_type;
-    double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
-    double gguf_context_length = 0;   // the file's <arch>.context_length: the trained context where no rope key names one
-    if (!o.native_preset.empty()) {
-        // a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10; the model file
-        // is the authority on its own MoE shape, and every other value it writes must be the geometry's
-        try {
-            strata::GgufFile model_gguf(o.native_preset);
-            strata::ModelSpec spec;
-            std::string err;
-            if (!strata::read_model_spec(model_gguf, spec, err) || !strata::core::geometry_from_spec(spec, g, err)) {
-                std::fprintf(stderr, "xestrata generate: %s: %s\n", o.native_preset.c_str(), err.c_str());
-                return 1;
-            }
-            K = spec.n_expert_used;
-            {
-                const std::string p = spec.arch_name + ".";
-                auto arr = [&](const char* k, std::vector<uint64_t>& out) {
-                    const strata::MetaValue* v = model_gguf.get(p + k);
-                    if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
-                    for (const strata::MetaValue& e : v->items) out.push_back(e.u);
-                    return true;
-                };
-                std::vector<uint64_t> pm, pv, po;
-                const bool a1 = arr("ple.layer_multipliers", pm), a2 = arr("ple.head_vocab_sizes", pv),
-                           a3 = arr("ple.head_offsets", po);
-                if (a1 || a2 || a3) {
-                    std::string perr;
-                    if (!(a1 && a2 && a3) ||
-                        !strata::kernels::ple_consts_from_arrays(pm, pv, po, 0, ple_consts_run, perr)) {
-                        std::fprintf(stderr, "xestrata generate: %s: the PLE hash constants in the model file are not usable: %s\n",
-                                     o.native_preset.c_str(), (a1 && a2 && a3) ? perr.c_str() : "one of the three arrays is missing");
-                        return 1;
-                    }
-                    ple_consts_from_file = true;
-                }
-            }
-            gguf_rope_base = spec.rope_base;
-            gguf_rope_type = spec.rope_scaling_type;
-            gguf_rope_factor = spec.rope_scaling_factor;
-            gguf_rope_orig_ctx = spec.rope_scaling_orig_ctx;
-            gguf_context_length = (double) spec.context_length;
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "xestrata generate: reading the model's expert shape from %s: %s\n",
-                         o.native_preset.c_str(), e.what());
-            return 1;
-        }
-    }
-    const int64_t K_model = K;
-    {
-        // Pre-warm oneDNN's jit:gemm:any kernel cache on background CPU threads during model / expert-arena loading
-        // (no VRAM allocation or GPU execution), eliminating ~180 ms of synchronous first-prompt compilation.
-        const int64_t N = g.n_embd, D = g.hc_dim(), LR = g.hc_lr;
-        const int64_t QKV = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads;
-        const int64_t QW = g.n_head * 2 * g.head_dim, KVW = g.n_head_kv * g.head_dim;
-        const int64_t IDX_Q = g.idx_q_heads * g.idx_key_dim, IDX_K = g.idx_key_dim;
-        std::vector<strata::kernels::DenseWarmShape> shapes = {
-            {true,  LR, D},    {true,  D, LR},    {true,  g.hc, D},
-            {true,  g.n_expert, N}, {true, IDX_Q, N}, {true, IDX_K, N}, {true, HV, N},
-            {true,  D, N},     {true,  N, N},
-            {false, QKV, N},   {false, ZV, N},    {false, N, ZV},
-            {false, QW, N},    {false, KVW, N},   {false, g.n_ff, N}, {false, N, g.n_ff},
-            {false, N, N},
-        };
-        strata::kernels::onednn_dense_warm_async(shapes, {64, 512, 640, 960, 1024, 2048, 3072, 4096, 16384});
-    }
-    if (o.moe_top_k_core > 0) {
-        std::fprintf(stderr, "xestrata generate: --moe-top-k-core %d: this model has no looped core (ignored)\n",
-                     o.moe_top_k_core);
-        o.moe_top_k_core = 0;
-    }
-    if (!o.llkv_path.empty()) {
-        std::fprintf(stderr, "xestrata generate: --llkv-path: this model has no looped core (ignored)\n");
-        o.llkv_path.clear();
-    }
-    // Looped Flash-Next adapter: loaded before any session sizing (session_bytes counts the extra per-pass slots).
-    if (!o.loop_ckpt.empty()) {
-        if (o.batch > 0) {
-            std::fprintf(stderr, "xestrata generate: --loop-ckpt does not support --batch > 0 yet\n");
-            return 2;
-        }
-        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
-        if (passes == 1) {
-            std::fprintf(stderr, "xestrata generate: loop adapter: --loop-passes 1 = identity bypass (the base model, "
-                                 "byte-identical; the checkpoint is not loaded)\n");
-        } else {
-            std::string loop_sum, loop_err;
-            if (!strata::kernels::flash_loop::load(o.loop_ckpt, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
-                                                   loop_sum, loop_err, o.loop_cd_thinking, o.loop_cd_think_start,
-                                                   o.loop_cd_think_end)) {
-                std::fprintf(stderr, "xestrata generate: %s\n", loop_err.c_str());
-                return 2;
-            }
-            std::fprintf(stderr, "xestrata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
-                         o.loop_ckpt.c_str());
-            // the conversation checkpoint machinery walks the base layer carve, not the per-pass state slots
-            if (o.prompt_cache > 0 || !o.conversation_save.empty() || !o.prefix_cache.empty()) {
-                std::fprintf(stderr, "xestrata generate: loop adapter: the conversation cache/save is off (per-pass "
-                                     "state is not checkpointed yet)\n");
-                o.prompt_cache = 0;
-                o.conversation_save.clear();
-                o.prefix_cache.clear();
-            }
-        }
-    }
-    if (o.moe_ced_theta > 0.0f || o.moe_ced_native_k > 0) {
-        std::fprintf(stderr, "xestrata generate: --moe-ced-* is handled by the plain MoE engine (ignored here)\n");
-    }
-    for (const auto& [name, v] : {std::pair<const char*, int>{"--moe-top-k", o.moe_top_k},
-                                  std::pair<const char*, int>{"--moe-top-k-prefill", o.moe_top_k_prefill}}) {
-        if (v > K_model) {
-            std::fprintf(stderr, "xestrata generate: %s %d is past the model's %lld routed experts a token\n",
-                         name, v, (long long) K_model);
-            return 2;
-        }
-    }
-    K = o.moe_top_k > 0 ? (int64_t) o.moe_top_k : K_model;
-    const int64_t K_pre = o.moe_top_k_prefill > 0 ? (int64_t) o.moe_top_k_prefill : K;
-    strata::prefill::Prefill::set_moe_top_k(K_pre);
-    if (o.moe_top_k > 0 || o.moe_top_k_prefill > 0) {
-        std::fprintf(stderr, "xestrata generate: routed experts a token: %lld in decode/verify, %lld in prefill (the "
-                             "model's %lld)\n", (long long) K, (long long) K_pre, (long long) K_model);
-    }
-    // THE ROPE CONFIGURATION, before session_init builds the table and the graphs capture the kernels
+    // THE ROPE CONFIGURATION, resolved before MIX1 / Twindex / session_init so Twindex calibration sees the exact RoPE.
     {
         using RST = strata::kernels::RopeScalingType;
         if (!o.rope_scaling.empty()) {
@@ -5436,15 +5431,319 @@ int main(int argc, char** argv) {
         if (rope_cfg.type != RST::None) {
             std::fprintf(stderr,
                          "xestrata generate: rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
-                         "--max-context %lld against a trained context of %.0f\n",
+                         "--max-context %s against a trained context of %.0f\n",
                          rope_cfg.type == RST::YaRN ? "yarn" : "linear", rope_cfg.factor, rope_cfg.freq_scale(),
-                         rope_cfg.freq_base, rope_cfg.mscale(), (long long) o.max_context, rope_cfg.orig_ctx);
-            if ((double) o.max_context <= rope_cfg.orig_ctx)
+                         rope_cfg.freq_base, rope_cfg.mscale(),
+                         auto_max_context ? "auto" : std::to_string(o.max_context).c_str(), rope_cfg.orig_ctx);
+            if (!auto_max_context && (double) o.max_context <= rope_cfg.orig_ctx)
                 std::fprintf(stderr, "xestrata generate: note: the context is within the trained %.0f - no position "
                                      "needs the extension, and the scaling still applies to every angle\n",
                              rope_cfg.orig_ctx);
         }
     }
+    const double trained_base_ctx = rope_cfg.orig_ctx >= 1.0 ? rope_cfg.orig_ctx : 262144.0;
+    const double rope_ext_mult =
+        (rope_cfg.type != strata::kernels::RopeScalingType::None && rope_cfg.factor > 1.0) ? rope_cfg.factor : 1.0;
+    const int64_t auto_cap_cells = std::clamp<int64_t>(
+        ((int64_t) std::llround(trained_base_ctx * rope_ext_mult) / 1024) * 1024, 4096, 2147483647LL - 1024);
+    const int64_t tw_max_nq = std::max<int64_t>(16, (int64_t) strata::kernels::kVerifyMaxT);
+    const bool carve = multi_gpu && !split_auto && !split_at.empty();
+    const int64_t hi0 = carve ? split_at[0] : -1;
+    strata::core::TwindexFit tw_fit;
+    strata::core::TwindexStartupDecision tw_dec;
+    bool tw_active = false;
+    bool tw_decided = false;
+    bool kv_res_decided = false;
+    strata::core::WeightTable wt;
+    strata::core::MixLoader mix_loader;
+    {
+        // Pre-warm oneDNN's jit:gemm:any kernel cache on background CPU threads during model / MIX1 / expert-arena
+        // loading (no VRAM allocation or GPU execution), eliminating synchronous first-prompt compilation and
+        // preventing background JIT threads from contending with Layer 0 prefill on Intel GPUs.
+        const int64_t N = g.n_embd, D = g.hc_dim(), LR = g.hc_lr;
+        const int64_t QKV = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads;
+        const int64_t QW = g.n_head * 2 * g.head_dim, KVW = g.n_head_kv * g.head_dim;
+        const int64_t IDX_Q = g.idx_q_heads * g.idx_key_dim, IDX_K = g.idx_key_dim;
+        std::vector<strata::kernels::DenseWarmShape> shapes = {
+            {true,  LR, D},    {true,  D, LR},    {true,  g.hc, D},
+            {true,  g.n_expert, N}, {true, IDX_Q, N}, {true, IDX_K, N}, {true, IDX_Q + IDX_K, N},
+            {true,  HV, N},    {true,  2 * HV, N}, {true,  1, N},
+            {true,  D, N},     {true,  N, N},
+            {false, QKV, N},   {false, ZV, N},    {false, N, ZV},
+            {false, QW, N},    {false, KVW, N},   {false, g.n_ff, N}, {false, N, g.n_ff},
+            {false, N, N},
+        };
+        strata::kernels::onednn_dense_warm_async(shapes, {64, 512, 640, 960, 1024, 2048, 3072, 4096, 8192, 16384});
+    }
+    if (is_mix) {
+        size_t free_b = 0, total_b = 0;
+        strata::gpu::mem_info(&free_b, &total_b);
+        // MIX1 runs in-register trellis MoE (no FP16 expert dequant ring) and sub-batches prefill MoE scratch when
+        // VRAM is tight, so 12 GB GPUs can keep all experts resident and shrink prefill chunk only if needed.
+        const uint64_t draft_est = !o.draft_model.empty() ? (384ull << 20)
+                                   : !o.mtp.empty()       ? (352ull << 20)
+                                                          : 0ull;
+        const int64_t pf_plan_chunk = o.prefill_chunk > 0 ? std::min<int64_t>(o.prefill_chunk, 2048) : 0;
+        const int64_t mix_pf_ctx = auto_max_context ? auto_cap_cells : o.max_context;
+        const uint64_t pf_est = pf_plan_chunk > 0
+                                    ? strata::prefill::Prefill::bytes_needed_mix_est(g, mix_pf_ctx, pf_plan_chunk)
+                                    : (64ull << 20);
+        // Keep headroom for runtime/AuxIqrScratch (2-stage dense INT8/oneDNN dequant scratch ~32 MiB) and Verifier
+        // window buffers (~32 MiB) so neither prefill chunk nor AuxIqrScratch starves on 4-16 GB GPUs.
+        const uint64_t base_res =
+            o.vram_reserve_given
+                ? ((uint64_t) std::max(0, o.vram_reserve_mib) << 20)
+                : ((uint64_t) std::min(std::max(192, o.vram_reserve_mib), 192) << 20);
+        auto mix_budget_fn = [&](const strata::core::WeightTable& cur_wt, uint64_t fixed_used,
+                                 uint64_t all_experts_bytes) -> uint64_t {
+            // Resolve --kv-resident auto before computing session_bytes / MoE VRAM budget so 64K-262K contexts
+            // credit host-streamed K/V savings directly toward GPU-resident MoE experts.
+            if (!kv_res_decided) {
+                const char* ev_grow = strata::env_get("KV_GROW");
+                const bool grow_forced = o.kv_grow > 0 || (ev_grow != nullptr && ev_grow[0] != '\0' && ev_grow[0] != '0');
+                if (o.kv_resident < 0) {
+                    if (auto_max_context || grow_forced || o.kv_vram > 0 || o.batch > 0 || o.max_context < 65536 ||
+                        g.n_qsa_layers() <= 0) {
+                        o.kv_resident = 0;
+                    } else {
+                        const int64_t layers = g.n_qsa_layers() + (!o.mtp.empty() ? 1 : 0);
+                        const uint64_t hd = (uint64_t) g.head_dim;
+                        const uint64_t cell_per_head =
+                            (o.kv == "i4r" || o.kv == "i6r")
+                                ? 2 * (uint64_t) strata::kernels::kv_i4r_bytes_per_head((int) g.head_dim,
+                                                                                        o.kv == "i4r" ? 4 : 6)
+                            : o.kv == "q4_0" ? 2 * (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                            : o.kv == "k8v4" ? hd + (hd / strata::kernels::KV_Q8_GROUP) * 2 +
+                                                   (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                            : o.kv == "int8" ? 2 * (hd + (hd / strata::kernels::KV_Q8_GROUP) * 2)
+                                             : 4 * hd;
+                        const uint64_t kv_host =
+                            (uint64_t) layers * (uint64_t) o.max_context * (uint64_t) g.n_head_kv * cell_per_head;
+                        const uint64_t need = all_experts_bytes + (8ull << 30) + kv_host + (1ull << 30);
+                        const auto avail = strata::core::available_host_bytes();
+                        if (avail && *avail >= need) {
+                            o.kv_resident = 32768;
+                            std::fprintf(stderr,
+                                         "xestrata generate: --kv-resident auto: 32768 resident cells/layer at "
+                                         "--max-context %lld (%.2f GiB host K/V copy, %.1f GiB RAM available; "
+                                         "--kv-resident off keeps all K/V in VRAM)\n",
+                                         (long long) o.max_context, (double) kv_host / 1073741824.0,
+                                         (double) *avail / 1073741824.0);
+                        } else {
+                            o.kv_resident = 0;
+                            std::fprintf(stderr,
+                                         "xestrata generate: --kv-resident auto: off (experts + K/V host copy need "
+                                         "%.1f GiB of RAM, %.1f GiB available)\n",
+                                         (double) need / 1073741824.0, avail ? (double) *avail / 1073741824.0 : 0.0);
+                        }
+                    }
+                }
+                strata::core::qsa_set_kv_resident(o.kv_resident);
+                kv_res_decided = true;
+            }
+            // Decide Twindex against the loaded MIX1 indexer weights before placing MoE experts so host-offloaded
+            // idx_pooled VRAM savings directly expand GPU-resident MoE capacity on long contexts / tight GPUs.
+            if (!tw_decided && strata::core::twindex_requested() && g.n_qsa_layers() > 0) {
+                const auto& tw_cfg = strata::core::twindex_config();
+                const std::string tw_sha = strata::core::twindex_indexer_sha256_weights(cur_wt, g);
+                std::vector<std::string> tw_hints;
+                if (!o.native_preset.empty()) tw_hints.push_back(o.native_preset);
+                if (!o.pack.empty()) tw_hints.push_back(o.pack);
+                if (!o.native_head_gguf.empty()) tw_hints.push_back(o.native_head_gguf);
+                if (!o.native_dense_gguf.empty()) tw_hints.push_back(o.native_dense_gguf.front());
+                std::string tw_err;
+                bool tw_not_found = false;
+                if (strata::core::twindex_load_fit(tw_sha, g.n_qsa_layers(), tw_fit, tw_err, tw_hints, &tw_not_found)) {
+                    const int64_t qsa_I = std::max<int64_t>(g.qsa_interval, 1);
+                    const int64_t qsa_hi0 = (hi0 < 0 || hi0 > g.n_layers) ? g.n_layers : hi0;
+                    const int64_t active_qsa0 = std::max<int64_t>(qsa_hi0 / qsa_I, 1);
+                    const int64_t tw_ctx = auto_max_context ? auto_cap_cells : o.max_context;
+                    const int64_t tw_max_blocks = tw_ctx / 4 + 2;
+                    strata::core::qsa_set_idx_host(true);
+                    const uint64_t sess_no_idx = strata::core::session_bytes(g, tw_ctx, K, 0, hi0);
+                    strata::core::qsa_set_idx_host(false);
+                    const uint64_t full_model_need = fixed_used + all_experts_bytes + sess_no_idx + pf_est + draft_est + base_res;
+                    const uint64_t avail_vram = (free_b > full_model_need) ? (free_b - full_model_need) : 0u;
+                    tw_dec = strata::core::twindex_decide_startup(active_qsa0, tw_max_blocks, tw_max_nq, avail_vram,
+                                                                  free_b > 0, /*with_current=*/false,
+                                                                  /*native_use_rows=*/true, rope_cfg,
+                                                                  /*rope_bf16_table=*/false, tw_fit,
+                                                                  "xestrata generate");
+                    if (tw_dec.enable) {
+                        strata::core::qsa_set_idx_host(true);
+                        tw_active = true;
+                    }
+                } else if (!tw_not_found || tw_cfg.force_on()) {
+                    std::fprintf(stderr, "xestrata generate: twindex disabled: %s (falling back to native QSA)\n",
+                                 tw_err.c_str());
+                }
+                tw_decided = true;
+            }
+            const uint64_t tw_vram = tw_active ? tw_dec.twindex_bytes : 0ull;
+            // Query live free VRAM AFTER plain/dense/HC_Q8/Twindex-calib so backend USM pool retention (e.g. Level Zero
+            // / HIP) is accounted for directly rather than guessed from startup free_b.
+            size_t cur_free_b = 0, cur_total_b = 0;
+            const bool have_cur = strata::gpu::mem_info(&cur_free_b, &cur_total_b);
+            uint64_t sess_est = 0;
+            if (auto_max_context) {
+                const uint64_t sess_16k =
+                    strata::core::session_bytes(g, std::min<int64_t>(auto_cap_cells, 16384), K, 0, hi0);
+                const uint64_t res_16k = base_res + sess_16k + tw_vram + pf_est + draft_est;
+                const bool all_fit_16k = have_cur
+                    ? ((cur_free_b > res_16k) && (all_experts_bytes <= cur_free_b - res_16k))
+                    : ((free_b > res_16k) && (fixed_used + all_experts_bytes <= free_b - res_16k));
+                if (all_fit_16k) {
+                    sess_est = sess_16k;
+                } else {
+                    const int64_t hyb_ctx = (have_cur && cur_free_b < (4ull << 30)) ? 16384 : 32768;
+                    sess_est = strata::core::session_bytes(g, std::min<int64_t>(auto_cap_cells, hyb_ctx), K, 0, hi0);
+                }
+            } else {
+                sess_est = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+            }
+            const uint64_t tight_res = base_res + sess_est + tw_vram + pf_est + draft_est;
+            if (have_cur) {
+                const bool fits_all_gpu = (cur_free_b > tight_res) && (all_experts_bytes <= cur_free_b - tight_res);
+                // When overflowing to hybrid, keep an extra 224 MiB for Verifier/oneDNN/runtime allocations so Prefill
+                // retains its full 2048-token chunk without falling back to 256-token chunks.
+                const uint64_t hybrid_pad = (!fits_all_gpu && !o.vram_reserve_given) ? (224ull << 20) : 0ull;
+                const uint64_t post_need = tight_res + hybrid_pad;
+                const uint64_t moe_avail = (cur_free_b > post_need) ? (cur_free_b - post_need) : 0ull;
+                return fixed_used + moe_avail;
+            }
+            const bool fits_all_gpu = (free_b > tight_res) && (fixed_used + all_experts_bytes <= free_b - tight_res);
+            const uint64_t hybrid_pad = (!fits_all_gpu && !o.vram_reserve_given) ? (384ull << 20) : 0ull;
+            const uint64_t reserve_b = tight_res + hybrid_pad;
+            return free_b > reserve_b ? (free_b - reserve_b) : 0u;
+        };
+        const uint64_t init_budget = free_b > (base_res + pf_est + draft_est) ? (free_b - base_res - pf_est - draft_est) : 0u;
+        if (!mix_loader.open_and_load(o.native_preset, wt, nullptr, g, gguf_ple_consts, has_gguf_ple_consts,
+                                      init_budget, err, mix_budget_fn)) {
+            std::fprintf(stderr, "xestrata generate: MIX1 load failed: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr,
+                     "xestrata generate: MIX1 loaded from %s in %.1f s (VRAM %.2f GiB: plain %.0f MiB, "
+                     "dense/head %.0f MiB, host embed %.0f MiB, MoE %.2f GiB + slab %.0f MiB [%zu/%zu experts GPU, "
+                     "%zu CPU %.2f GiB])\n",
+                     o.native_preset.c_str(), load_s(), (double) mix_loader.total_vram_bytes() / 1073741824.0,
+                     (double) mix_loader.plain_vram_bytes() / 1048576.0,
+                     (double) mix_loader.dense_vram_bytes() / 1048576.0,
+                     (double) mix_loader.embed_host_bytes() / 1048576.0,
+                     (double) mix_loader.moe_vram_bytes() / 1073741824.0,
+                     (double) mix_loader.stream_slab_vram_bytes() / 1048576.0, mix_loader.gpu_expert_count(),
+                     mix_loader.total_expert_count(), mix_loader.cpu_expert_count(),
+                     (double) mix_loader.moe_cpu_bytes() / 1073741824.0);
+    } else {
+        if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "xestrata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
+                             "skipped: served natively)\n",
+                     (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
+    }
+    mem_mark("the pack weights");
+    strata::core::WeightTable hc_wt;
+    void* hc_arena = nullptr;
+    if (hc_side_on) {
+        uint64_t hc_bytes = 0;
+        if (!strata::core::WeightTable::pool_bytes(o.pack, hc_bytes, err, &hc_others) ||
+            !strata::gpu::alloc_device(&hc_arena, hc_bytes) ||
+            !hc_wt.load(o.pack, hc_arena, hc_bytes, err, &hc_others)) {
+            std::fprintf(stderr, "xestrata generate: the hyper-connection projections: %s\n",
+                         err.empty() ? strata::gpu::last_error() : err.c_str());
+            return 1;
+        }
+        strata::core::NativeDense::adopt(wt, hc_wt);
+    }
+
+    // Shared pinned staging slab and event pool for startup uploads (NativeDense + ExpertCache profile fill),
+    // released explicitly once startup loading finishes before serving begins.
+    strata::core::StartupStagingScope startup_stage;
+    strata::core::NativeDense native_dense;
+    if (!o.native_dense_gguf.empty()) {
+        native_dense.set_hc_side(hc_side_on);
+        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
+            std::fprintf(stderr, "xestrata generate: native dense projections: %s\n", err.c_str());
+            return 1;
+        }
+        if (hc_side_on && native_dense.hc_q8_chosen()) {
+            if (!native_dense.drop_hc_bf16(wt, err)) {
+                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                return 1;
+            }
+            strata::gpu::free(hc_arena);
+            hc_arena = nullptr;
+            std::fprintf(stderr, "xestrata generate: XESTRATA_HC_Q8: the BF16 hyper-connection projections freed (%.2f "
+                                 "GiB back to the expert cache)\n", (double) hc_wt.report().arena_bytes / 1073741824.0);
+        }
+        std::fprintf(stderr, "xestrata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
+                     native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+    }
+
+    // Plan v0.3 P3: the fused hyper-connection read; the per-stage and dump measurements need the unfused layout of R,
+    // so they keep the separate kernels.
+    strata::core::layer_set_fast_attn(!o.no_fast_attn);
+    strata::core::layer_set_publish_kernel(!o.no_publish_kernel);
+    strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
+    strata::core::layer_set_fused_gr(!o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
+                                     o.dump_halves.empty() && !o.stage_timing);
+    strata::core::layer_set_native_flash_attn_short(o.native_flash_attn_short);
+    int32_t* d_mrope = nullptr;
+    std::vector<int32_t> mrope_host;
+    const int64_t K_model = K;
+    if (o.moe_top_k_core > 0) {
+        std::fprintf(stderr, "xestrata generate: --moe-top-k-core %d: this model has no looped core (ignored)\n",
+                     o.moe_top_k_core);
+        o.moe_top_k_core = 0;
+    }
+    if (!o.llkv_path.empty()) {
+        std::fprintf(stderr, "xestrata generate: --llkv-path: this model has no looped core (ignored)\n");
+        o.llkv_path.clear();
+    }
+    // Looped Flash-Next adapter: loaded before any session sizing (session_bytes counts the extra per-pass slots).
+    if (!o.loop_ckpt.empty()) {
+        if (o.batch > 0) {
+            std::fprintf(stderr, "xestrata generate: --loop-ckpt does not support --batch > 0 yet\n");
+            return 2;
+        }
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        if (passes == 1) {
+            std::fprintf(stderr, "xestrata generate: loop adapter: --loop-passes 1 = identity bypass (the base model, "
+                                 "byte-identical; the checkpoint is not loaded)\n");
+        } else {
+            std::string loop_sum, loop_err;
+            strata::kernels::flash_loop::set_coda(o.loop_coda);
+            if (!strata::kernels::flash_loop::load(o.loop_ckpt, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+                                                   loop_sum, loop_err, o.loop_cd_thinking, o.loop_cd_think_start,
+                                                   o.loop_cd_think_end)) {
+                std::fprintf(stderr, "xestrata generate: %s\n", loop_err.c_str());
+                return 2;
+            }
+            std::fprintf(stderr, "xestrata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
+                         o.loop_ckpt.c_str());
+        }
+    }
+    if (o.moe_ced_theta > 0.0f || o.moe_ced_native_k > 0) {
+        std::fprintf(stderr, "xestrata generate: --moe-ced-* is handled by the plain MoE engine (ignored here)\n");
+    }
+    for (const auto& [name, v] : {std::pair<const char*, int>{"--moe-top-k", o.moe_top_k},
+                                  std::pair<const char*, int>{"--moe-top-k-prefill", o.moe_top_k_prefill}}) {
+        if (v > K_model) {
+            std::fprintf(stderr, "xestrata generate: %s %d is past the model's %lld routed experts a token\n",
+                         name, v, (long long) K_model);
+            return 2;
+        }
+    }
+    K = o.moe_top_k > 0 ? (int64_t) o.moe_top_k : K_model;
+    const int64_t K_pre = o.moe_top_k_prefill > 0 ? (int64_t) o.moe_top_k_prefill : K;
+    strata::prefill::Prefill::set_moe_top_k(K_pre);
+    if (o.moe_top_k > 0 || o.moe_top_k_prefill > 0) {
+        std::fprintf(stderr, "xestrata generate: routed experts a token: %lld in decode/verify, %lld in prefill (the "
+                             "model's %lld)\n", (long long) K, (long long) K_pre, (long long) K_model);
+    }
+    // RoPE configuration was resolved before MIX1 / Twindex loading above.
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
@@ -5477,6 +5776,120 @@ int main(int argc, char** argv) {
             }
         }
     }
+    auto stage_lo = [&](size_t i) { return split_at[i]; };
+    auto stage_hi = [&](size_t i) { return i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers; };
+    auto estimate_later_vram = [&](bool* head_ok) -> uint64_t {
+        if (head_ok != nullptr) *head_ok = true;
+        uint64_t later = (uint64_t) std::max(0, o.vram_reserve_mib) << 20;
+        if (o.prefill_chunk > 0 && (is_mix || o.no_prefill_borrow || o.expert_profile.empty() || o.expert_cache == 0))
+            later += (uint64_t) (160 + std::min<int64_t>(o.prefill_chunk, 2048) * 680 / 1024) << 20;
+        if (!o.native_head_gguf.empty() && !multi_gpu) {
+            try {
+                const auto hm = strata::GgufModel::open(o.native_head_gguf);
+                size_t at = 0;
+                if (const auto* t = hm.find("output.weight", &at)) {
+                    const auto* nq = strata::core::dense_nq_find("output.weight");
+                    later += nq ? nq->bytes : strata::tensor_payload_bytes(*t);
+                }
+            } catch (const std::exception&) {
+                if (head_ok != nullptr) *head_ok = false;
+            }
+        }
+        if (!o.mtp.empty()) {
+            for (const char* f : {"dense.bin", "experts.bin"}) {
+                std::error_code ec;
+                const auto b = std::filesystem::file_size(std::filesystem::path(o.mtp) / f, ec);
+                if (!ec) later += b;
+            }
+        }
+        if (!o.draft_model.empty() && !is_mix) {
+            std::error_code ec;
+            const auto b = std::filesystem::file_size(std::filesystem::path(o.draft_model), ec);
+            if (!ec) later += b;
+        }
+        return later;
+    };
+    if (auto_max_context) {
+        if (!kv_res_decided && o.kv_resident < 0) {
+            o.kv_resident = 0;
+            strata::core::qsa_set_kv_resident(0);
+            kv_res_decided = true;
+        }
+        size_t auto_fb = 0, auto_tb = 0;
+        if (!strata::gpu::mem_info(&auto_fb, &auto_tb) || auto_fb == 0) {
+            std::fprintf(stderr, "xestrata generate: --max-context auto: cannot query free VRAM\n");
+            return 1;
+        }
+        uint64_t eff_free = (uint64_t) strata::core::counted_free(auto_fb, start_free_b, o.vram_free_mib);
+        const uint64_t vmm_pad = (96ull << 20) + (o.vision ? (uint64_t) (auto_cap_cells + 64) * 12ull : 0ull);
+        const uint64_t later_b = estimate_later_vram(nullptr) + vmm_pad;
+        const uint64_t avail_b = eff_free > later_b ? (eff_free - later_b) : 0ull;
+        const uint64_t slot_mult = (uint64_t) (1 + std::max(0, o.batch));
+        auto full_sess_bytes = [&](int64_t cells) -> uint64_t {
+            uint64_t sb = strata::core::session_bytes(g, cells, K, 0, hi0);
+            if (!o.mtp.empty() && o.kv_resident <= 0 && o.kv_vram <= 0) {
+                sb += strata::core::qsa_state_bytes(g, cells, false, -1);
+            }
+            return sb * slot_mult;
+        };
+        uint64_t kv_room = avail_b;
+        if (!is_mix && g.n_expert > 0 && o.expert_cache != 0) {
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const uint64_t blob = std::max<uint64_t>(lay.max_blob, 1);
+            const bool borrows_pf = o.prefill_chunk > 0 && !o.no_prefill_borrow && !o.expert_profile.empty();
+            const uint64_t abs_min_cache =
+                std::min<uint64_t>(lay.total, (borrows_pf ? (256ull << 20) : 0ull) + 128ull * blob);
+            const uint64_t healthy_cache = o.expert_cache > 0
+                ? std::min<uint64_t>(lay.total, (uint64_t) o.expert_cache * blob)
+                : std::min<uint64_t>(lay.total, std::max<uint64_t>({abs_min_cache, 1536ull << 20, avail_b / 4}));
+            kv_room = avail_b > healthy_cache ? (avail_b - healthy_cache) : 0ull;
+            auto fit = strata::core::context_that_fits(auto_cap_cells, kv_room, full_sess_bytes);
+            if (fit.cells < 4096 && avail_b > abs_min_cache) {
+                kv_room = avail_b - abs_min_cache;
+                fit = strata::core::context_that_fits(std::min<int64_t>(auto_cap_cells, 16384), kv_room, full_sess_bytes);
+            }
+            if (fit.cells <= 0) {
+                std::fprintf(stderr,
+                             "xestrata generate: --max-context auto: not enough free VRAM for even 1024 tokens "
+                             "(%.2f GiB free, %.2f GiB reserved for runtime/head/expert floor)\n",
+                             (double) eff_free / 1073741824.0, (double) (later_b + abs_min_cache) / 1073741824.0);
+                return 1;
+            }
+            o.max_context = fit.cells;
+            std::fprintf(stderr,
+                         "xestrata generate: --max-context auto: ceiling %lld tokens (trained cap %lld; "
+                         "full K/V+session %.2f GiB within %.2f GiB K/V budget)\n",
+                         (long long) o.max_context, (long long) auto_cap_cells,
+                         (double) fit.need / 1073741824.0, (double) kv_room / 1073741824.0);
+        } else {
+            const auto fit = strata::core::context_that_fits(auto_cap_cells, kv_room, full_sess_bytes);
+            if (fit.cells <= 0) {
+                std::fprintf(stderr,
+                             "xestrata generate: --max-context auto: not enough free VRAM for even 1024 tokens "
+                             "(%.2f GiB free, %.2f GiB reserved for runtime/head)\n",
+                             (double) eff_free / 1073741824.0, (double) later_b / 1073741824.0);
+                return 1;
+            }
+            o.max_context = fit.cells;
+            std::fprintf(stderr,
+                         "xestrata generate: --max-context auto: ceiling %lld tokens (trained cap %lld; "
+                         "full K/V+session %.2f GiB within %.2f GiB K/V budget)\n",
+                         (long long) o.max_context, (long long) auto_cap_cells,
+                         (double) fit.need / 1073741824.0, (double) kv_room / 1073741824.0);
+        }
+    }
+    if (o.vision) {
+        const int64_t cells = o.max_context + 64;
+        mrope_host.resize((size_t) cells * 3);
+        for (int64_t c = 0; c < cells; ++c)
+            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+        if (!strata::gpu::alloc_device(&d_mrope, mrope_host.size() * sizeof(int32_t)) ||
+            !strata::gpu::copy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t))) {
+            std::fprintf(stderr, "xestrata generate: cannot allocate the image position table\n");
+            return 1;
+        }
+        strata::kernels::mrope_table_set(d_mrope);
+    }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "xestrata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
@@ -5486,11 +5899,12 @@ int main(int argc, char** argv) {
     // --kv-resident auto: from 64K up, stream QSA K/V from pinned RAM (32768 cells in VRAM) when RAM holds the host
     // copy beside the experts (setup.py:kv_streaming_wanted / PlainModel::resolve_kv_resident). Explicit --kv-grow,
     // --kv-vram or --batch keep K/V in VRAM.
-    {
+    if (!kv_res_decided) {
         const char* ev_grow = strata::env_get("KV_GROW");
         const bool grow_forced = o.kv_grow > 0 || (ev_grow != nullptr && ev_grow[0] != '\0' && ev_grow[0] != '0');
         if (o.kv_resident < 0) {
-            if (grow_forced || o.kv_vram > 0 || o.batch > 0 || o.max_context < 65536 || g.n_qsa_layers() <= 0) {
+            if (auto_max_context || grow_forced || o.kv_vram > 0 || o.batch > 0 || o.max_context < 65536 ||
+                g.n_qsa_layers() <= 0) {
                 o.kv_resident = 0;
             } else {
                 const int64_t layers = g.n_qsa_layers() + (!o.mtp.empty() ? 1 : 0);
@@ -5529,68 +5943,61 @@ int main(int argc, char** argv) {
         strata::core::qsa_set_kv_resident(o.kv_resident);
     }
 
-    // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
-    // that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up; set before the
-    // session and the cache are sized
+    // 3-tier elastic K/V (--max-context auto / --kv-grow):
+    //   Tier 1: large-page VMM (2 MiB) for both K/V and ExpertCache (or K/V VMM fresh_only when no shrinkable cache)
+    //   Tier 2: 64 KiB VMM (e.g. Arc Pro B70 Level Zero) -> K/V VMM + 256 MiB USM-piece ExpertCache (zero prefill loss)
+    //   Tier 3: non-VMM fallback (or XESTRATA_KV_GROW=3) -> per-QSA-layer 1.0x USM host-bounce K/V + USM-piece ExpertCache
+    int kv_elastic_tier = 0;
+    bool kvg_can_shrink_xcache = false;
     {
         const char* ev = strata::env_get("KV_GROW");
         bool remote = false;
         for (const int r : o.expert_cache_remote) remote = remote || r > 0;
-        const int want = ev != nullptr && ev[0] != '\0' ? (ev[0] != '0' ? 1 : 0) : o.kv_grow;
-        // Default (-1): the device's own virtual-memory page size decides.  The B70 (Level Zero) reports 64 KiB and the
-        // expert cache in 2 MiB physical segments ran its prompts 45% slower there (the K/V alone was as fast as
-        // before); the RTX 4070 reports 2 MiB and was faster in every measure (DETAILS).
-        const bool asked = want > 0 || (want < 0 && strata::core::vmm_large_pages());
-        const bool on = asked && !multi_gpu && o.kv_resident <= 0 && !o.expert_profile.empty() &&
-                        !o.resident_cpu_experts && o.expert_cache != 0 && !remote && strata::core::vmm_available() &&
-                        // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
-                        o.batch == 0 && !o.vram_elastic;
-        if (want > 0 && !on)
-            std::fprintf(stderr, "xestrata generate: --kv-grow is off (one GPU with virtual memory, a profile, the whole "
-                                 "K/V in VRAM, every expert in RAM, no --batch or --vram-elastic)\n");
+        int want = o.kv_grow;
+        if (ev != nullptr && ev[0] != '\0') {
+            if (ev[0] == '0') want = 0;
+            else if (ev[0] == '2') want = 2;
+            else if (ev[0] == '3') want = 3;
+            else want = 1;
+        }
         const char* iv = strata::env_get("KV_GROW_INIT");
-        const long long init = iv != nullptr ? std::strtoll(iv, nullptr, 10) : 0;
-        strata::core::qsa_set_kv_elastic(on, init > 0 ? init : 16384);
-        strata::core::ExpertCache::set_vmm(on);
+        const long long raw_init = iv != nullptr ? std::strtoll(iv, nullptr, 10) : 0;
+        const int64_t init_cells = raw_init > 0 ? (int64_t) raw_init : 16384;
+        const bool asked =
+            want > 0 || (want < 0 && (auto_max_context || strata::core::vmm_large_pages() ||
+                                      (o.serve && strata::core::vmm_available())));
+        const bool base_ok = asked && !multi_gpu && o.kv_resident <= 0 && o.kv_vram <= 0 && !remote &&
+                             o.batch == 0 && !o.vram_elastic && g.n_qsa_layers() > 0 && o.max_context > init_cells;
+        kvg_can_shrink_xcache =
+            base_ok && !is_mix && g.n_expert > 0 && o.expert_cache != 0 && !o.expert_profile.empty() &&
+            !o.resident_cpu_experts;
+        if (base_ok) {
+            if (want == 3 || !strata::core::vmm_available()) {
+                kv_elastic_tier = 3;
+            } else if (want != 2 && strata::core::vmm_large_pages() && kvg_can_shrink_xcache) {
+                kv_elastic_tier = 1;
+            } else {
+                kv_elastic_tier = 2;
+            }
+        } else if (want > 0 && o.max_context > init_cells) {
+            std::fprintf(stderr, "xestrata generate: --kv-grow is off (requires single GPU, VRAM-resident K/V, "
+                                 "no --batch and no --vram-elastic)\n");
+        }
+        strata::core::qsa_set_kv_elastic(kv_elastic_tier > 0, init_cells, /*force_usm=*/kv_elastic_tier == 3);
+        strata::core::ExpertCache::set_vmm(kv_elastic_tier == 1);
+        if (kv_elastic_tier > 0) {
+            std::fprintf(stderr,
+                         "xestrata generate: elastic K/V tier %d active (initial %lld -> ceiling %lld tokens; %s)\n",
+                         kv_elastic_tier, (long long) init_cells, (long long) o.max_context,
+                         kv_elastic_tier == 1 ? "2 MiB VMM K/V + VMM expert cache"
+                         : kv_elastic_tier == 2 ? (kvg_can_shrink_xcache
+                                                       ? "VMM K/V + 256 MiB USM-piece expert cache"
+                                                       : "VMM K/V in free VRAM")
+                                                : "Tier 3 USM host-bounce K/V + USM-piece expert cache");
+        }
     }
-    const int64_t tw_max_nq = std::max<int64_t>(16, (int64_t) strata::kernels::kVerifyMaxT);
-    // a layer split with explicit split points (upstream #216, the carve): every GPU's sessions hold the state of its
-    // own layers only ([0, K) here, [lb, le) on a later stage); --layer-split auto and one GPU hold every layer
-    const bool carve = multi_gpu && !split_auto && !split_at.empty();
-    const int64_t hi0 = carve ? split_at[0] : -1;
-    auto stage_lo = [&](size_t i) { return split_at[i]; };
-    auto stage_hi = [&](size_t i) { return i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers; };
-    auto estimate_later_vram = [&](bool* head_ok) -> uint64_t {
-        if (head_ok != nullptr) *head_ok = true;
-        uint64_t later = (uint64_t) std::max(0, o.vram_reserve_mib) << 20;
-        if (o.prefill_chunk > 0)
-            later += (uint64_t) (160 + o.prefill_chunk * 680 / 1024) << 20;
-        if (!o.native_head_gguf.empty() && !multi_gpu) {
-            try {
-                const auto hm = strata::GgufModel::open(o.native_head_gguf);
-                size_t at = 0;
-                if (const auto* t = hm.find("output.weight", &at)) {
-                    const auto* nq = strata::core::dense_nq_find("output.weight");
-                    later += nq ? nq->bytes : strata::tensor_payload_bytes(*t);
-                }
-            } catch (const std::exception&) {
-                if (head_ok != nullptr) *head_ok = false;
-            }
-        }
-        if (!o.mtp.empty()) {
-            for (const char* f : {"dense.bin", "experts.bin"}) {
-                std::error_code ec;
-                const auto b = std::filesystem::file_size(std::filesystem::path(o.mtp) / f, ec);
-                if (!ec) later += b;
-            }
-        }
-        return later;
-    };
 
-    strata::core::TwindexFit tw_fit;
-    strata::core::TwindexStartupDecision tw_dec;
-    bool tw_active = false;
-    if (strata::core::twindex_requested() && g.n_qsa_layers() > 0) {
+    if (!tw_decided && strata::core::twindex_requested() && g.n_qsa_layers() > 0) {
         const auto& tw_cfg = strata::core::twindex_config();
         const std::string tw_sha = strata::core::twindex_indexer_sha256_weights(wt, g);
         std::vector<std::string> tw_hints;
@@ -5739,7 +6146,7 @@ int main(int argc, char** argv) {
     // three buffers are the only allocation.
     strata::kernels::PleTable ple_table;
     bool ple_lock_by_policy = false;   // locked in RAM by the residency policy, not by --ple-io ram: #4518 may give it back
-    std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host((size_t) g.n_embd);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
@@ -5978,26 +6385,31 @@ int main(int argc, char** argv) {
             ss.ple.w.key_native_type = wk->native_type;
             ss.ple.w.key_native_q8_1 = wk->native_q8_1;
         }
+        if (ple_table.head_dim() != (int) g.ple_head_dim()) {
+            std::fprintf(stderr, "xestrata generate: PLE table head_dim %d does not match model geometry %lld\n",
+                         ple_table.head_dim(), (long long) g.ple_head_dim());
+            return 1;
+        }
         ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
         ss.ple.w.norm_key = (const float*) wnk->data;
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = ple_consts_run;
-        if (ple_consts_from_file)
+        ss.ple.consts = has_gguf_ple_consts ? gguf_ple_consts : strata::kernels::ple_artifact_consts();
+        if (has_gguf_ple_consts)
             std::fprintf(stderr, "xestrata generate: PLE hash constants from the model file (head 0: %llu rows at %llu, "
-                                 "head 15: %llu rows at %llu)\n", (unsigned long long) ple_consts_run.vocab[0],
-                         (unsigned long long) ple_consts_run.offset[0],
-                         (unsigned long long) ple_consts_run.vocab[strata::kernels::PLE_N_HEADS - 1],
-                         (unsigned long long) ple_consts_run.offset[strata::kernels::PLE_N_HEADS - 1]);
+                                 "head 15: %llu rows at %llu)\n", (unsigned long long) ss.ple.consts.vocab[0],
+                         (unsigned long long) ss.ple.consts.offset[0],
+                         (unsigned long long) ss.ple.consts.vocab[strata::kernels::PLE_N_HEADS - 1],
+                         (unsigned long long) ss.ple.consts.offset[strata::kernels::PLE_N_HEADS - 1]);
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
         ss.ple.prev = ss.ple_prev;
         ss.ple.hist = ss.ple_hist;
         ss.ple.emb_host = ple_emb_host.data();
-        if (!strata::gpu::alloc_device((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) ||
-            !strata::gpu::alloc_device((void**) &ple_scratch, strata::core::ple_run_scratch_bytes())) {
+        if (!strata::gpu::alloc_device((void**) &ple_emb_dev, (size_t) g.n_embd * 4) ||
+            !strata::gpu::alloc_device((void**) &ple_scratch, strata::core::ple_run_scratch_bytes((int) g.n_embd))) {
             std::fprintf(stderr, "xestrata generate: the PLE buffers failed\n");
             return 1;
         }
@@ -6205,20 +6617,44 @@ int main(int argc, char** argv) {
     }
     bool piped_mtp = false;   // STRATA_PIPED_MTP runs (decided with the groups, below)
     int pm_drafts = 0;        // ... with up to this many proposals per slot and window
+    // The draft layer matches the target model's geometry, except its routed expert count may differ when the target
+    // is expert-pruned (e.g. Flash-Next Coder has 256 trunk experts with the 512-expert MTP head); read the router's
+    // row count from dense.txt when available so every model's own MTP head works automatically.  Declared before
+    // `mtp` and `slot_mtp` so it outlives every MtpDrafter reference.
+    // XeStrata-890M: it starts from the compiled shape, not from the target's: the canonical Flash-Next head (512
+    // experts) even when the target is pruned, or the in-file block of a model of another shape
+    // (tools/qwen4_mtp_rt.py; MtpDrafter::load refuses a drafter made for other widths).  The target's other values
+    // are the compiled ones here (geometry_from_spec).
+    strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
+    if (!o.mtp.empty()) {
+        std::ifstream mtp_idx(o.mtp + "/dense.txt");
+        std::string line;
+        while (std::getline(mtp_idx, line)) {
+            std::string tname, tkind;
+            int64_t trows = 0, tcols = 0;
+            if (std::istringstream(line) >> tname >> tkind >> trows >> tcols && tname == "mlp.gate.weight" &&
+                trows > 0) {
+                draft_geometry.n_expert = trows;
+                break;
+            }
+        }
+    }
     // Allocate the MTP weights before registering the large host arena with both CUDA contexts.
     strata::core::MtpDrafter mtp;
     strata::core::Dflash2Drafter df2;   // --draft dflash2|auto: the DFlash2 block drafter
+    strata::core::Dfly2Drafter dfly2;   // --draft dfly2|auto (DFY2 pack): the DFly2-KV Zero-KV block drafter
     bool df2_loaded = false;
+    bool dfly2_mode = !o.draft_model.empty() &&
+                      (o.draft == "dfly2" || strata::core::Dfly2Drafter::is_dfly2_pack(o.draft_model));
     // the draft vocabulary subset beside the pack (setup writes it there), else the MTP's, else the whole head
-    const std::string df2_vocab = !o.mtp_draft_vocab.empty() ? o.mtp_draft_vocab   // --mtp-draft-vocab FILE
+    std::string df2_vocab = !o.mtp_draft_vocab.empty() ? o.mtp_draft_vocab   // --mtp-draft-vocab FILE
         : o.draft_model.empty() ? std::string()
-        : o.draft_model.substr(0, o.draft_model.find_last_of('/')) + "/draft_vocab.bin";
+        : o.draft_model.substr(0, o.draft_model.find_last_of("/\\")) + "/draft_vocab.bin";
+    if (o.mtp_draft_vocab.empty() && !df2_vocab.empty() && !std::ifstream(df2_vocab).good() && !o.mtp.empty()) {
+        const std::string mtp_vocab = o.mtp + "/draft_vocab.bin";
+        if (std::ifstream(mtp_vocab).good()) df2_vocab = mtp_vocab;
+    }
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;   // --batch-mtp: one a slot
-    // the draft layer is the compiled shape's MTP head: the canonical Flash-Next one (512 experts) even when the target
-    // is pruned, or the in-file block of a model of another shape (tools/qwen4_mtp_rt.py; MtpDrafter::load refuses a
-    // drafter made for other widths); `static` because MtpDrafter keeps a reference (the batch slots' draft K/V copies
-    // too)
-    static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
     // --draft dflash2 is Qwen3.8-Flash-Next's drafter: it reads the trunk's hidden state at its width, and its kernels are
     // compiled at kCompiledGeometry's.  A build for other widths (-DSTRATA_GEOMETRY) would run it on rows of another
     // size, so it refuses it; the layer count alone does not matter to it.
@@ -6251,16 +6687,22 @@ int main(int argc, char** argv) {
                              ke.blocked.c_str());
         }
     }
-    // --draft: which drafter proposes.  DFlash2 runs on one card, one request at a time (this port): a layer split,
-    // batch slots or pipelined windows keep the MTP.
-    bool want_df2 = (o.draft == "dflash2" || o.draft == "auto") && !o.draft_model.empty();
+    // --draft: which drafter proposes.  DFlash2 / DFly2-KV run on one card, one request at a time (this port):
+    // a layer split, batch slots or pipelined windows keep the MTP.
+    bool want_df2 = (o.draft == "dflash2" || o.draft == "dfly2" || o.draft == "auto") && !o.draft_model.empty();
     if (want_df2 && (multi_gpu || !stages.empty() || o.batch > 0 || o.pipeline_windows >= 2)) {
-        std::fprintf(stderr, "xestrata generate: DFlash2 runs on one card, one request at a time: %s keeps the MTP\n",
+        std::fprintf(stderr, "xestrata generate: %s runs on one card, one request at a time: %s keeps the MTP\n",
+                     dfly2_mode ? "DFly2-KV" : "DFlash2",
                      (multi_gpu || !stages.empty()) ? "a layer split" : o.batch > 0 ? "batch slots" : "pipelined windows");
         want_df2 = false;
-        if (o.draft == "dflash2") o.draft = "mtp";
+        if (o.draft == "dflash2" || o.draft == "dfly2") o.draft = "mtp";
     }
-    if (want_df2)
+    if (want_df2 && dfly2_mode && !o.loop_ckpt.empty()) {
+        std::fprintf(stderr, "xestrata generate: DFly2-KV is disabled while an external Loop adapter is active\n");
+        want_df2 = false;
+        if (o.draft == "dfly2") o.draft = "mtp";
+    }
+    if (want_df2 && !dfly2_mode)
         // the capacity holds the accepted rows a window passes as context (draft, context_async): a lookup window
         // (--suffix-draft, --lookup-chain) may accept up to --spec rows, which the suffix rule raises by 2, so any
         // spec past the narrow window needs the wide capacity, not only spec 16
@@ -6270,20 +6712,26 @@ int main(int argc, char** argv) {
     // auto without --serve: the MTP (the start's measurement runs in --serve, before its first request)
     if (want_df2 && o.draft == "auto" && !o.serve && !o.mtp.empty()) {
         std::fprintf(stderr, "xestrata generate: --draft auto without --serve: the MTP drafts (--serve measures the "
-                             "drafters at its start; --draft dflash2 takes DFlash2)\n");
+                             "drafters at its start; --draft %s takes %s)\n",
+                     dfly2_mode ? "dfly2" : "dflash2", dfly2_mode ? "DFly2-KV" : "DFlash2");
         want_df2 = false;
     }
     // --serve --draft auto with a pack: the drafters are measured at the end of the start, before READY, and the loser
-    // released (strata/spec/draft_probe.hpp).  DFlash2 is then loaded only there, after everything else: the expert
-    // cache is sized as for the MTP alone and DFlash2 sits in the reserve while it is measured, so when the MTP wins the
+    // released (strata/spec/draft_probe.hpp).  DFlash2 / DFly2-KV is then loaded only there, after everything else: the expert
+    // cache is sized as for the MTP alone and the block drafter sits in the reserve while it is measured, so when the MTP wins the
     // engine is as it would have been without the pack.  XESTRATA_DRAFT_PROBE=0: both loaded here, as before.
     const bool probe_ok = o.serve && strata::spec::probe_enabled() && !multi_gpu && stages.empty() && o.batch <= 0 &&
                           o.pipeline_windows < 2;
     bool df2_deferred = false;
     strata::core::Dflash2Drafter::PackShape df2_shape;
+    strata::core::Dfly2Drafter::PackShape dfly2_shape;
     if (want_df2 && o.draft == "auto" && probe_ok && !o.mtp.empty()) {
-        if (!strata::core::Dflash2Drafter::read_shape(o.draft_model, df2_shape, err)) {
-            std::fprintf(stderr, "xestrata generate: DFlash2 not used (%s): the MTP continues\n", err.c_str());
+        const bool ok_shape = dfly2_mode
+                                  ? strata::core::Dfly2Drafter::read_shape(o.draft_model, dfly2_shape, err)
+                                  : strata::core::Dflash2Drafter::read_shape(o.draft_model, df2_shape, err);
+        if (!ok_shape) {
+            std::fprintf(stderr, "xestrata generate: %s not used (%s): the MTP continues\n",
+                         dfly2_mode ? "DFly2-KV" : "DFlash2", err.c_str());
             want_df2 = false;
         } else {
             df2_deferred = true;
@@ -6294,10 +6742,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: --draft dflash2: windows capped at %d tokens (--draft-cap)\n", o.draft_cap);
         o.spec = o.draft_cap;
     }
-    // off, or DFlash2 alone: no MTP layer loaded
-    if (o.draft == "off" || (o.draft == "dflash2" && o.draft_fallback != "mtp")) o.mtp.clear();
-    if (o.draft == "dflash2" && !want_df2 && o.mtp.empty()) {
-        std::fprintf(stderr, "xestrata generate: --draft dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n");
+    // off, or DFlash2 / DFly2-KV alone: no MTP layer loaded
+    if (o.draft == "off" || ((o.draft == "dflash2" || o.draft == "dfly2") && o.draft_fallback != "mtp")) o.mtp.clear();
+    if ((o.draft == "dflash2" || o.draft == "dfly2") && !want_df2 && o.mtp.empty()) {
+        std::fprintf(stderr, "xestrata generate: --draft %s needs --draft-model PACK\n", o.draft.c_str());
         return 2;
     }
     if (!o.mtp.empty()) {
@@ -6318,16 +6766,18 @@ int main(int argc, char** argv) {
     }
     if (want_df2 && !df2_deferred) {
         const strata::core::OnDevice on_df2(0);
-        if (!df2.load(o.draft_model, 0, err)) {
+        const bool ok_load = dfly2_mode ? dfly2.load(o.draft_model, 0, err) : df2.load(o.draft_model, 0, err);
+        if (!ok_load) {
             if (o.draft == "auto") {
-                std::fprintf(stderr, "xestrata generate: DFlash2 not loaded (%s): the MTP continues\n", err.c_str());
+                std::fprintf(stderr, "xestrata generate: %s not loaded (%s): the MTP continues\n",
+                             dfly2_mode ? "DFly2-KV" : "DFlash2", err.c_str());
             } else {
                 std::fprintf(stderr, "xestrata generate: %s%s\n", err.c_str(), vram_free_note().c_str());
                 return 1;
             }
         } else {
             df2_loaded = true;
-            if (o.spec < 2) o.spec = 6;   // DFlash2's window: the anchor + up to 7 drafts (setup writes 6)
+            if (o.spec < 2) o.spec = dfly2_mode ? dfly2.block_size() : 6;
         }
     }
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
@@ -6344,7 +6794,12 @@ int main(int argc, char** argv) {
     bool static_selected = static_mode == 1;
     int block_selected = strata::core::wide_window() == strata::core::WideWindow::On ? 1 : 0;
     strata::core::NativeHead native_head;
-    if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
+    if (is_mix) {
+        if (!wo->iq || !native_head.load_iqr(*wo->iq, wo->bytes, err)) {
+            std::fprintf(stderr, "xestrata generate: MIX1 head: %s\n", err.c_str());
+            return 1;
+        }
+    } else if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_gguf, g.n_embd, n_vocab, err)) {
             std::fprintf(stderr, "xestrata generate: %s%s\n", err.c_str(), vram_free_note().c_str());
@@ -6658,7 +7113,7 @@ int main(int argc, char** argv) {
     // before the first start) is, and a start without the room does not share it.
     const bool shared_empty = !o.shared_expert_arena.empty() &&
                               !strata::core::PinnedArena::shared_filled(o.shared_expert_arena);
-    if (!o.mmap_experts && !o.stream_experts && (o.shared_expert_arena.empty() || shared_empty) &&
+    if (!is_mix && !o.mmap_experts && !o.stream_experts && (o.shared_expert_arena.empty() || shared_empty) &&
         !(native_pack && !std::ifstream(o.pack + (strata::kernels::cpu::expert_layout().mixed() ? "/experts.v2.bin" : "/experts.bin"), std::ios::binary) && o.native_preset.empty())) {
         const char* keep = strata::env_get("ARENA_LOW_RAM");
         strata::core::detail::HostMemory hm;
@@ -6709,7 +7164,9 @@ int main(int argc, char** argv) {
             }
         }
     }
-    if (o.stream_experts) {
+    if (is_mix) {
+        // MIX1 experts live inside MixLoader (GPU VRAM buckets + automatic CPU RAM overflow).
+    } else if (o.stream_experts) {
         if (!native_pack || o.native_preset.empty()) {
             std::fprintf(stderr, "xestrata generate: --stream-experts needs a native (IQ) pack and --native SHARD1\n");
             return 2;
@@ -7153,12 +7610,19 @@ int main(int argc, char** argv) {
                 for (const auto& d : slot_mtp) mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
             // DFlash2's draft head and logits bind after the cache too (its pack and slab are already loaded)
             if (df2_loaded && native_head.loaded())
-                mtp_bind += (int64_t) df2.bind_bytes(native_head.row_bytes(), n_vocab, df2_vocab);
+                mtp_bind += (int64_t) (dfly2_mode ? dfly2.bind_bytes(native_head.row_bytes(), n_vocab, df2_vocab)
+                                                  : df2.bind_bytes(native_head.row_bytes(), n_vocab, df2_vocab));
             {
                 const auto& lsh = strata::core::latent_shared_on(0);
                 lat_rings = (int64_t) lat_windows * lsh.ring * (int64_t) (lsh.d_bytes + lsh.u_bytes);
             }
-            reserve = (((int64_t) o.vram_reserve_mib + prefill_mib + parking_mib) << 20) + mtp_bind + pipe_first + lat_rings;
+            const int64_t kv_fresh_reserve =
+                (strata::core::qsa_kv_elastic() && !kvg_can_shrink_xcache)
+                    ? (int64_t) std::max<uint64_t>(0, strata::core::qsa_kv_elastic_full_bytes() -
+                                                      strata::core::qsa_kv_elastic_mapped_bytes())
+                    : 0;
+            reserve = (((int64_t) o.vram_reserve_mib + prefill_mib + parking_mib) << 20) + mtp_bind + pipe_first + lat_rings +
+                      kv_fresh_reserve;
             // Not rounded: free VRAM moves the cache by a slot or two between starts, and with it the last bits of
             // the output (the 2026-10-02-new-machine record), but rounding to 64 slots cost the RTX 4070 3-4% of its
             // decode.  Runs that must give the same tokens fix the size with --expert-cache N.
@@ -7480,7 +7944,7 @@ int main(int argc, char** argv) {
     }
     // the speculative loop and the serve path read the residency table, which an empty cache does not have: say so now,
     // before a long prompt is read for nothing (an 8 GB card at a 262K context, its KV cache in VRAM: four minutes)
-    if (o.spec > 0 && o.expert_cache == 0) {
+    if (!is_mix && o.spec > 0 && o.expert_cache == 0) {
         std::fprintf(stderr, "xestrata generate: --spec %d needs an expert cache, and this card has no VRAM left for one "
                              "(see above): stopping before the prompt\n", o.spec);
         return 2;
@@ -7585,7 +8049,42 @@ int main(int argc, char** argv) {
         // there: the OS is made to give it back first (PlainModel's open_experts)
         if (strata::core::Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
             strata::platform::make_free_ram((uint64_t) cache_bytes() + (2ull << 30));
+        // Avoid double-zeroing in auto_cache (which calls zero_arena() right after open()) and skip full-arena
+        // zeroing when a startup profile will overwrite the slots (any leftover slots are zeroed after fill).
+        const bool will_fill_profile = !profile.empty() && srcp != nullptr;
+        xcache.set_skip_initial_zero(auto_cache || will_fill_profile);
+        auto plan_usm_tail_bytes = [&](int64_t total_cb) -> uint64_t {
+            if (!(o.prefill_chunk > 0 && !o.no_prefill_borrow && srcp != nullptr) || total_cb <= 0) return 0;
+            const uint64_t max_loan =
+                std::min<uint64_t>(strata::core::max_alloc_bytes(), (uint64_t) total_cb * 85 / 100);
+            if (!o.prefill_auto) {
+                uint64_t best = 0;
+                for (int64_t c = o.prefill_chunk; c >= 256; c /= 2) {
+                    const uint64_t nb = strata::prefill::Prefill::bytes_needed(g, ss, c);
+                    if (nb <= max_loan) { best = nb; break; }
+                }
+                return best;
+            }
+            uint64_t best = 0;
+            strata::prefill::auto_chunk(o.max_context, [&](int64_t c) {
+                for (const int ring : {0, 96}) {
+                    strata::prefill::Prefill::set_ring_override(ring);
+                    for (const bool cap : {false, true}) {
+                        strata::prefill::Prefill::set_group_cap(cap);
+                        const uint64_t nb = strata::prefill::Prefill::bytes_needed(g, ss, c);
+                        if (nb <= max_loan) { best = nb; return true; }
+                    }
+                }
+                return false;
+            });
+            strata::prefill::Prefill::set_ring_override(0);
+            strata::prefill::Prefill::set_group_cap(false);
+            return best;
+        };
         for (int attempt = 0;; ++attempt) {
+            if (kv_elastic_tier >= 2 && kvg_can_shrink_xcache) {
+                xcache.set_usm_elastic(256ull << 20, plan_usm_tail_bytes(cache_bytes()));
+            }
             bool ok = false;
             if (fake_fails > 0) {
                 --fake_fails;
@@ -7697,17 +8196,29 @@ int main(int argc, char** argv) {
     // the policy rather than a hint.
     int64_t prefilled = 0;
     if (!profile.empty() && srcp != nullptr) {
-        const int64_t want = std::min<int64_t>((int64_t) profile.size(), xcache.slots());
-        // STRATA_FILL_THREADS (default 8; 0 or 1 = the loop below): the pairs admitted first, in order (the residency
+        // the pairs in the profile's order over all the layers while the slots last (core/expert_tier's
+        // plan_profile_fill, the other models' engine's as well: its slots are a slot each here)
+        const std::vector<std::pair<int32_t, int32_t>> fill_pairs =
+            strata::core::plan_profile_fill(profile, g.n_layers, g.n_expert, (uint64_t) xcache.slots(),
+                                            [](int64_t) { return (uint64_t) 1; }, [](int64_t) { return true; }, false)
+                .fill;
+        const auto& profile_order = fill_pairs;
+        const int64_t want = (int64_t) profile_order.size();
+        // XESTRATA_FILL_THREADS (default 8; 0 or 1 = the loop below): the pairs admitted first, in order (the residency
         // table and the slot counters are the host thread's), then their reads and copies on several threads over
         // disjoint slots, as the decode-time refill already does - one thread reading a 1.4 MB blob from the mapped
         // files and copying it took 15 s for the 890M's 24,576 experts (2.3 GB/s), the SSD's queue almost empty.  An
         // unbuffered source keeps the loop (its own batched reads).  chenyb999-zhcn/Strata 0c16171ce; Issue #74.
-        const int64_t fill_threads = [] {
-            const char* v = std::getenv("STRATA_FILL_THREADS");
-            return v == nullptr ? (int64_t) 8 : std::clamp<int64_t>(std::strtol(v, nullptr, 10), 0, 32);
-        }();
-        const bool fill_parallel = fill_threads >= 2 && !(srcp == &src && src.unbuffered());
+        const char* fill_threads_env = strata::env_get("FILL_THREADS");
+        const int64_t fill_threads =
+            fill_threads_env == nullptr ? (int64_t) 8 : std::clamp<int64_t>(std::strtol(fill_threads_env, nullptr, 10), 0, 32);
+        // XeStrata-890M: two fills.  A host USM cache (an integrated GPU's, XESTRATA_CACHE_HOST=1) keeps this fork's: the
+        // threads above, each blob's file pages handed back to the OS as it is copied (below; left mapped they and the
+        // cache outgrew the 890M's RAM).  A cache in device memory takes the original's pipelined fill
+        // (core::fill_slots_pipeline: queued batches for blobs the device reads in place, a staging slab for the mapped
+        // ones); XESTRATA_FILL_THREADS given by hand keeps this fork's fill there too.
+        const bool own_fill = xcache.host_usm() || fill_threads_env != nullptr;
+        const bool fill_parallel = own_fill && fill_threads >= 2 && !(srcp == &src && src.unbuffered());
         bool host_fill_used = false;
         // mapped reads: advise the next `fill_ahead` pairs so their reads overlap; STRATA_FILL_AHEAD=0 turns it off
         int64_t fill_ahead = 0;
@@ -7716,27 +8227,29 @@ int main(int argc, char** argv) {
             // 8 threads keep more reads in flight: 1024 pairs ahead filled the 890M's cache in 10.9 s against 11.3 at 256
             // and 9.8-17.9 at 4096 (the advised pages then crowd the copies), the one-thread loop keeps its 256
             fill_ahead = v == nullptr ? (fill_parallel ? 1024 : 256) : std::max<int64_t>(0, std::strtol(v, nullptr, 10));
-            if (fill_ahead > 0 && !src.advise_pairs(profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
+            if (fill_ahead > 0 && !src.advise_pairs(profile_order.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
             std::fprintf(stderr, "xestrata generate: the profile fill asks for %lld pairs ahead (XESTRATA_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
         const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
+        std::vector<uint8_t> slot_filled((size_t) xcache.slots(), 0);   // (the unfilled slots are zeroed below)
         if (fill_parallel) {
             struct FillJob { int64_t i; int32_t layer, expert, slot; int64_t bytes; };
             std::vector<FillJob> jobs;
             jobs.reserve((size_t) want);
             for (int64_t i = 0; i < want; ++i) {
-                const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
+                const int32_t slot = xcache.admit(profile_order[(size_t) i].first, profile_order[(size_t) i].second);
                 if (slot == strata::core::kNotResident) break;
-                jobs.push_back({i, profile[(size_t) i].first, profile[(size_t) i].second, slot,
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first,
-                                                                                          profile[(size_t) i].second)});
+                jobs.push_back({i, profile_order[(size_t) i].first, profile_order[(size_t) i].second, slot,
+                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile_order[(size_t) i].first,
+                                                                                          profile_order[(size_t) i].second)});
+                if (slot >= 0 && slot < xcache.slots()) slot_filled[(size_t) slot] = 1;
             }
             // STRATA_FILL_HOST_COPY=1 (opt-in): a host USM cache's slots written by the CPU's memcpy instead of the SYCL
             // queue's copy (which lines the threads up).  Measured the same on the 890M (12.4 s either way, 8 threads):
             // the reads of the mapped files are the limit, not the copies (Issue #75)
-            const bool host_fill = xcache.host_usm() && [] { const char* v = std::getenv("STRATA_FILL_HOST_COPY"); return v != nullptr && v[0] == '1'; }();
+            const bool host_fill = xcache.host_usm() && [] { const char* v = strata::env_get("FILL_HOST_COPY"); return v != nullptr && v[0] == '1'; }();
             std::atomic<size_t> next{0};
             std::atomic<int64_t> done{0}, bad{-1};
             std::atomic<uint64_t> copied{0};
@@ -7749,7 +8262,7 @@ int main(int argc, char** argv) {
                     if (k >= jobs.size()) return;
                     // the read-ahead rolls with the fill, as in the loop below (the first fill_ahead pairs were advised above)
                     if (fill_ahead > 0 && k + (size_t) fill_ahead < jobs.size())
-                        (void) src.advise_pairs(profile.data() + jobs[k + (size_t) fill_ahead].i, 1);
+                        (void) src.advise_pairs(profile_order.data() + jobs[k + (size_t) fill_ahead].i, 1);
                     const FillJob& j = jobs[k];
                     std::string e;
                     bool tmp_used = false;
@@ -7779,32 +8292,59 @@ int main(int argc, char** argv) {
             fill_bytes = copied.load();
             host_fill_used = host_fill;
         }
-        for (int64_t i = 0; i < want && !fill_parallel; ++i) {
-            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile.data() + i + fill_ahead, 1);
-            const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
+        for (int64_t i = 0; i < want && own_fill && !fill_parallel; ++i) {
+            if (fill_ahead > 0 && i + fill_ahead < want) (void) src.advise_pairs(profile_order.data() + i + fill_ahead, 1);
+            const int32_t slot = xcache.admit(profile_order[(size_t) i].first, profile_order[(size_t) i].second);
             if (slot == strata::core::kNotResident) break;
-            const uint8_t* b = blob_to_copy(srcp, profile[(size_t) i].first, profile[(size_t) i].second, fill_tmp, in_tmp);
+            const uint8_t* b = blob_to_copy(srcp, profile_order[(size_t) i].first, profile_order[(size_t) i].second, fill_tmp, in_tmp);
             if (b == nullptr || !xcache.fill_slot_blocking(slot, b, err,
-                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first, profile[(size_t) i].second))) {
+                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile_order[(size_t) i].first, profile_order[(size_t) i].second))) {
                 std::fprintf(stderr, "xestrata generate: the profile fill failed at pair %lld: %s\n",
                              (long long) i, err.c_str());
                 return 1;
             }
-            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first, profile[(size_t) i].second);
+            fill_bytes += strata::kernels::cpu::expert_layout().blob_bytes(profile_order[(size_t) i].first, profile_order[(size_t) i].second);
+            if (slot >= 0 && slot < xcache.slots()) slot_filled[(size_t) slot] = 1;
             ++prefilled;
             // XeStrata-890M: a host USM cache takes the RAM itself, so the file pages a filled expert was read from
             // go back to the OS at once; left mapped until the fill ends, they and the cache together outgrew the RAM
             // (the 890M's 62 GiB: the kernel's OOM killer stopped the engine during the fill).  The first pair is
             // read again for the check below and handed back with the rest after it.
-            if (xcache.host_usm() && i > 0) (void) srcp->release(profile[(size_t) i].first, profile[(size_t) i].second);
+            if (xcache.host_usm() && i > 0) (void) srcp->release(profile_order[(size_t) i].first, profile_order[(size_t) i].second);
+        }
+        if (!own_fill) {
+            std::vector<strata::core::PipelineFillItem> stage_items;
+            stage_items.reserve((size_t) want);
+            for (int64_t i = 0; i < want; ++i) {
+                const int32_t slot = xcache.admit(profile_order[(size_t) i].first, profile_order[(size_t) i].second);
+                if (slot == strata::core::kNotResident) break;
+                stage_items.push_back({profile_order[(size_t) i].first, profile_order[(size_t) i].second, slot});
+                if (slot >= 0 && slot < xcache.slots()) slot_filled[(size_t) slot] = 1;
+                ++prefilled;
+            }
+            if (fill_ahead > 0 && want > fill_ahead)
+                (void) src.advise_pairs(profile_order.data() + fill_ahead, want - fill_ahead);
+            if (!stage_items.empty() && !strata::core::fill_slots_pipeline(xcache, stage_items, srcp, err, &fill_bytes)) {
+                std::fprintf(stderr, "xestrata generate: the profile fill failed: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        if (!auto_cache && xcache.skip_initial_zero() && prefilled < xcache.slots()) {
+            for (int32_t s = 0; s < (int32_t) xcache.slots(); ++s) {
+                if (!slot_filled[(size_t) s] && !xcache.zero_slot(s)) {
+                    std::fprintf(stderr, "xestrata generate: zeroing unfilled cache slot %d failed: %s\n",
+                                 (int) s, strata::gpu::last_error());
+                    return 1;
+                }
+            }
         }
         const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
-        if (prefilled > 0 && !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
-                                blob_to_copy(srcp, profile[0].first, profile[0].second, fill_tmp, in_tmp), err,
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile[0].first, profile[0].second))) {
+        if (prefilled > 0 && !xcache.verify_slot(xcache.slot_of(profile_order[0].first, profile_order[0].second),
+                                blob_to_copy(srcp, profile_order[0].first, profile_order[0].second, fill_tmp, in_tmp), err,
+                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(profile_order[0].first, profile_order[0].second))) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
@@ -7889,17 +8429,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         int64_t filled = 0;
+        std::vector<strata::core::PipelineFillItem> stage_items;
+        stage_items.reserve(st.profile.size());
         for (const auto& pr : st.profile) {
             if (filled >= st.cache.slots()) break;
             const int32_t slot = st.cache.admit(pr.first, pr.second);
             if (slot == strata::core::kNotResident) break;
-            const uint8_t* b = blob_to_copy(srcp, pr.first, pr.second, fill_tmp, in_tmp);
-            if (b == nullptr || !st.cache.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first, pr.second))) {
-                std::fprintf(stderr, "xestrata generate: layer split, CUDA%d profile fill failed at pair %lld: %s\n",
-                             st.dev, (long long) filled, err.c_str());
-                return 1;
-            }
+            stage_items.push_back({pr.first, pr.second, slot});
             ++filled;
+        }
+        if (!stage_items.empty() && !strata::core::fill_slots_pipeline(st.cache, stage_items, srcp, err)) {
+            std::fprintf(stderr, "xestrata generate: layer split, CUDA%d profile fill failed: %s\n",
+                         st.dev, err.c_str());
+            return 1;
         }
         st.held = filled;
         if (filled == 0 || !st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
@@ -7916,6 +8458,7 @@ int main(int argc, char** argv) {
     }
     if (multi_gpu)
         std::fprintf(stderr, "xestrata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
+    startup_stage.release();
 
     std::array<strata::core::RemoteExperts, 3> remote_experts;
     const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
@@ -8003,6 +8546,7 @@ int main(int argc, char** argv) {
     int64_t gpu_held_now = 0;
     bool gpu_holds_all = false;
     auto count_gpu_held = [&]() -> int64_t {
+        if (is_mix) return (int64_t) mix_loader.gpu_expert_count();
         int64_t held = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const int st = multi_gpu ? stage_of(l) : 0;
@@ -8092,7 +8636,7 @@ int main(int argc, char** argv) {
     float* d_hit_q8_scale = nullptr;   ///< R4.2h: the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
-        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
+        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, g.n_ff);
         if (!strata::gpu::alloc_device(&hit_scratch, (size_t) sb) ||
             !strata::gpu::alloc_device((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) ||
             !strata::gpu::alloc_device((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) ||
@@ -8220,8 +8764,8 @@ int main(int argc, char** argv) {
 
     // ---- the graphs
     strata::core::SessionGraphs gr;
-    bool graph_fallback = false;
-    if (!o.no_capture && !native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
+    bool graph_fallback = is_mix;
+    if (!o.no_capture && !native_pack && !is_mix) {   // plan v0.3 P6: a native pack runs verify windows only
         bool cap_ok = false;
         try {
             cap_ok = strata::core::session_capture(wt, g, ss, d_parts, gr, err, /*split=*/o.gpu_stages);
@@ -8337,7 +8881,14 @@ int main(int argc, char** argv) {
     sp.top_k = o.top_k;
     sp.top_p = o.top_p;
     sp.temperature = o.temperature;
+    sp.edt = o.edt;
+    sp.edt_min = o.edt_min;
+    sp.edt_max = o.edt_max;
+    sp.edt_kref = o.edt_kref;
     sp.gumbel = strata::kernels::gumbel_active();   // the coupled drafter takes the same arm as the target
+    const strata::kernels::SamplerParams cli_base_sp = sp;
+    strata::program::SamplingPhase cli_phase =
+        strata::program::phase_after_tokens(o.phase_sampling, o.tokens.data(), o.tokens.size());
     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
     // per request instead
     if (!o.serve) {
@@ -8770,7 +9321,13 @@ int main(int argc, char** argv) {
         // request never exhausts [floor, top) and OOMs on fresh VRAM; on_top_changed updates lend_first and chunk.
         std::function<int64_t()> max_top;
         std::function<void(int64_t)> on_top_changed;
+        std::function<void()> on_kv_ptrs_changed;
+        std::function<bool()> on_slot_off_changed;
     } kvg;
+    kvg.on_kv_ptrs_changed = [&] {
+        strata::core::session_graphs_free(gr);
+        strata::core::token_graph_free(tgraph);
+    };
     if (const char* v = strata::env_get("KV_GROW_STEP"); v != nullptr && std::strtoll(v, nullptr, 10) > 0)
         kvg.step = std::strtoll(v, nullptr, 10);
     // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
@@ -8792,8 +9349,9 @@ int main(int argc, char** argv) {
     };
     strata::core::VramPressureMonitor vpr;
     auto kvg_start = [&](int64_t top) {
-        kvg.on = strata::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
-                 !host_res.empty() && srcp != nullptr && top > kvg.floor;
+        if (xcache.usm_elastic()) kvg.floor = std::max<int64_t>(kvg.floor, xcache.usm_piece0_end());
+        kvg.on = strata::core::qsa_kv_elastic() && (xcache.vmm_range() != nullptr || xcache.usm_elastic()) &&
+                 d_res != nullptr && !host_res.empty() && srcp != nullptr && top > kvg.floor;
         if (!kvg.on) {
             // #19 KV floor fix: qsa_set_kv_elastic already left the K/V partially mapped (KV_GROW_INIT cells).
             // When the cache is at or below kvg.floor (e.g. tight 8-12 GB cards), leaving kvg.on = false skipped all
@@ -8837,6 +9395,7 @@ int main(int argc, char** argv) {
             bool ok = strata::core::qsa_kv_elastic_grow(target, take_new);
             if (!ok && strata::core::conversation_park_vram_release_all() > 0)
                 ok = strata::core::qsa_kv_elastic_grow(target, take_new);
+            if (strata::core::qsa_kv_elastic_is_usm() && kvg.on_kv_ptrs_changed) kvg.on_kv_ptrs_changed();
             kvg.fresh += fresh;
             kvg.cells = strata::core::qsa_kv_elastic_cells();
             ++kvg.grows;
@@ -8844,6 +9403,121 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "xestrata: K/V grown to %lld cells (%.2f GiB) in new VRAM (cache at/below floor)\n",
                              (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0);
             else
+                std::fprintf(stderr, "xestrata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
+                             strata::gpu::last_error());
+            return ok;
+        }
+        if (xcache.vmm_range() == nullptr && xcache.usm_elastic()) {
+            const uint64_t unit_b = std::max<uint64_t>(strata::core::qsa_kv_elastic_unit_bytes(), 2ull << 20);
+            const uint64_t need_bytes = (uint64_t) need * unit_b;
+            const uint64_t keep_free =
+                std::max<uint64_t>((uint64_t) std::max(o.vram_reserve_mib, 0) << 20, 256ull << 20);
+            size_t fb_now = 0, tb_now = 0;
+            const bool fb_ok = strata::gpu::mem_info(&fb_now, &tb_now);
+            if (release <= 0 && fb_ok && fb_now >= need_bytes + keep_free) {
+                auto fresh_fn = [&]() -> strata::core::VmmChunk { ++kvg.fresh; return 0; };
+                bool grown = strata::core::qsa_kv_elastic_grow(target, fresh_fn);
+                if (!grown && strata::core::conversation_park_vram_release_all() > 0)
+                    grown = strata::core::qsa_kv_elastic_grow(target, fresh_fn);
+                if (strata::core::qsa_kv_elastic_is_usm() && kvg.on_kv_ptrs_changed) kvg.on_kv_ptrs_changed();
+                kvg.cells = strata::core::qsa_kv_elastic_cells();
+                if (grown) {
+                    ++kvg.grows;
+                    std::fprintf(stderr, "xestrata: K/V grown to %lld cells (%.2f GiB) in free VRAM (%lld of %lld "
+                                         "slots hold experts)\n",
+                                 (long long) kvg.cells,
+                                 (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
+                                 (long long) kvg.lo + (long long) (xcache.slots() - kvg.top),
+                                 (long long) xcache.slots());
+                    return true;
+                }
+                need = strata::core::qsa_kv_elastic_need(target);
+            }
+            const int64_t deficit_bytes = release > 0
+                ? (int64_t) ((uint64_t) release * unit_b)
+                : (int64_t) (fb_ok && fb_now < (uint64_t) need * unit_b + keep_free
+                                 ? ((uint64_t) need * unit_b + keep_free - fb_now)
+                                 : (uint64_t) need * unit_b);
+            std::vector<int32_t> owner;
+            std::vector<int32_t> rank;
+            std::vector<std::pair<float, int32_t>> cold;
+            auto heat = [&](int32_t i) -> float {
+                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
+                return u * 1048576.0f - (float) rank[(size_t) i];
+            };
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            int64_t gave = 0, moved = 0;
+            while (xcache.usm_freeable_bytes(kvg.lo, kvg.top) < deficit_bytes && kvg.lo > kvg.floor) {
+                if (owner.empty()) {
+                    owner.assign((size_t) xcache.slots(), -1);
+                    for (size_t i = 0; i < host_res.size(); ++i)
+                        if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
+                    rank.assign(host_res.size(), (int32_t) profile.size());
+                    for (size_t q = 0; q < profile.size(); ++q)
+                        rank[(size_t) profile[q].first * (size_t) g.n_expert + (size_t) profile[q].second] = (int32_t) q;
+                    for (size_t i = 0; i < host_res.size(); ++i)
+                        if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
+                    std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                }
+                --kvg.lo;
+                ++gave;
+                if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
+                    const int64_t layer = oi / g.n_expert;
+                    int32_t vi = -1;
+                    if (!cold.empty() && cold.back().first < heat(oi)) {
+                        vi = cold.back().second;
+                        const int32_t vs = host_res[(size_t) vi];
+                        if (xcache.slot_capacity(vs) < lay.blob_bytes(layer, oi % g.n_expert) ||
+                            !strata::gpu::copy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
+                                               (size_t) lay.blob_bytes(layer, oi % g.n_expert)))
+                            vi = -1;
+                        else {
+                            cold.pop_back();
+                            host_res[(size_t) oi] = vs;
+                            host_res[(size_t) vi] = strata::core::kNotResident;
+                            owner[(size_t) vs] = oi;
+                            ++moved;
+                        }
+                    }
+                    if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
+                    ++kvg.evicted;
+                }
+            }
+            if (gave > 0 && !strata::gpu::device_sync()) {
+                std::fprintf(stderr, "xestrata: moving experts for the K/V failed: %s\n", strata::gpu::last_error());
+                return false;
+            }
+            const int64_t freed_b = xcache.usm_unmap_range(kvg.lo, kvg.top);
+            if (gave > 0 && !upload_residency()) return false;
+            kvg.vram_out += (int64_t) ((uint64_t) freed_b / unit_b);
+            if (release > 0) {
+                if (freed_b > 0) {
+                    std::fprintf(stderr,
+                                 "xestrata: VRAM pressure: expert cache released %lld MiB (%lld slots) back to "
+                                 "driver (%lld of %lld slots hold experts)\n",
+                                 (long long) (freed_b >> 20), (long long) gave,
+                                 (long long) kvg.lo + (long long) (xcache.slots() - kvg.top),
+                                 (long long) xcache.slots());
+                }
+                return freed_b > 0;
+            }
+            int64_t fresh = 0;
+            auto take_new = [&]() -> strata::core::VmmChunk { ++fresh; return 0; };
+            bool ok = strata::core::qsa_kv_elastic_grow(target, take_new);
+            if (!ok && strata::core::conversation_park_vram_release_all() > 0)
+                ok = strata::core::qsa_kv_elastic_grow(target, take_new);
+            if (strata::core::qsa_kv_elastic_is_usm() && kvg.on_kv_ptrs_changed) kvg.on_kv_ptrs_changed();
+            kvg.fresh += fresh;
+            kvg.cells = strata::core::qsa_kv_elastic_cells();
+            ++kvg.grows;
+            std::fprintf(stderr,
+                         "xestrata: K/V grown to %lld cells (%.2f GiB); the expert cache released %lld MiB (%lld "
+                         "slots, %lld hotter experts moved; %lld of %lld slots hold experts)\n",
+                         (long long) kvg.cells,
+                         (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
+                         (long long) (freed_b >> 20), (long long) gave, (long long) moved,
+                         (long long) kvg.lo + (long long) (xcache.slots() - kvg.top), (long long) xcache.slots());
+            if (!ok)
                 std::fprintf(stderr, "xestrata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                              strata::gpu::last_error());
             return ok;
@@ -8862,6 +9536,7 @@ int main(int argc, char** argv) {
                 bool grown = strata::core::qsa_kv_elastic_grow(target, fresh);
                 if (!grown && strata::core::conversation_park_vram_release_all() > 0)
                     grown = strata::core::qsa_kv_elastic_grow(target, fresh);
+                if (strata::core::qsa_kv_elastic_is_usm() && kvg.on_kv_ptrs_changed) kvg.on_kv_ptrs_changed();
                 kvg.cells = strata::core::qsa_kv_elastic_cells();
                 if (grown) { ++kvg.grows; return true; }
                 need = strata::core::qsa_kv_elastic_need(target);
@@ -8923,9 +9598,9 @@ int main(int argc, char** argv) {
                 ++kvg.evicted;
             }
         }
-        // When [kvg.floor, kvg.top) was exhausted by a long context in --serve, expand upward into the unused prompt
-        // loan tail rather than OOMing on fresh VRAM; on_top_changed shrinks lend_first/chunk to match.
-        if (release <= 0 && (int64_t) kvg.spare.size() + freeable() < need && kvg.max_top) {
+        // When [kvg.floor, kvg.top) was exhausted by a long context or a probe borrow in --serve, expand upward into the
+        // unused prompt loan tail rather than OOMing or failing to lend; on_top_changed shrinks lend_first/chunk to match.
+        if ((int64_t) kvg.spare.size() + freeable() < need && kvg.max_top) {
             const int64_t ceiling = kvg.max_top();
             const int64_t old_top = kvg.top;
             while ((int64_t) kvg.spare.size() + freeable() < need && kvg.top < ceiling) {
@@ -8993,6 +9668,7 @@ int main(int argc, char** argv) {
         // STRATA_PARK_VRAM_MIB: the parked conversations' VRAM copies of their K/V give way to the K/V itself
         if (!ok && strata::core::conversation_park_vram_release_all() > 0)
             ok = strata::core::qsa_kv_elastic_grow(target, grow_take);
+        if (strata::core::qsa_kv_elastic_is_usm() && kvg.on_kv_ptrs_changed) kvg.on_kv_ptrs_changed();
         kvg.fresh += fresh;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         ++kvg.grows;
@@ -9017,8 +9693,66 @@ int main(int argc, char** argv) {
             const int64_t target = strata::core::kv_elastic_target(want, kvg.step);
             if (kvg.cells < target + 2 * kvg.step) return true;
             strata::core::qsa_kv_elastic_shrink(target, [](strata::core::VmmChunk h) { strata::core::vmm_chunk_free(h); });
+            if (strata::core::qsa_kv_elastic_is_usm() && kvg.on_kv_ptrs_changed) kvg.on_kv_ptrs_changed();
             kvg.cells = strata::core::qsa_kv_elastic_cells();
             ++kvg.trims;
+            return true;
+        }
+        if (xcache.vmm_range() == nullptr && xcache.usm_elastic()) {
+            const uint64_t unit_b = std::max<uint64_t>(strata::core::qsa_kv_elastic_unit_bytes(), 2ull << 20);
+            if (back > 0) {
+                if (kvg.lo >= kvg.top || kvg.vram_out <= 0) return true;
+                const uint64_t ep0 = xcache.off_epoch();
+                const int64_t added_b = xcache.usm_remap_range(kvg.lo, kvg.top, back * (int64_t) unit_b);
+                if (added_b <= 0) return true;
+                if (xcache.off_epoch() != ep0 && kvg.on_slot_off_changed && !kvg.on_slot_off_changed())
+                    return false;
+                kvg.vram_out = std::max<int64_t>(0, kvg.vram_out - (int64_t) ((uint64_t) added_b / unit_b));
+            } else {
+                const int64_t want = std::max<int64_t>(cells, hold);
+                const int64_t target = strata::core::kv_elastic_target(want, kvg.step);
+                if (kvg.cells < target + 2 * kvg.step) return true;
+                strata::core::qsa_kv_elastic_shrink(target, strata::core::vmm_chunk_free);
+                if (strata::core::qsa_kv_elastic_is_usm() && kvg.on_kv_ptrs_changed) kvg.on_kv_ptrs_changed();
+                kvg.cells = strata::core::qsa_kv_elastic_cells();
+                if (kvg.lo < kvg.top && xcache.usm_unmapped_bytes(kvg.lo, kvg.top) > 0) {
+                    const uint64_t ep0 = xcache.off_epoch();
+                    const int64_t added_b = xcache.usm_remap_range(kvg.lo, kvg.top);
+                    if (xcache.off_epoch() != ep0 && kvg.on_slot_off_changed && !kvg.on_slot_off_changed())
+                        return false;
+                    kvg.vram_out = std::max<int64_t>(0, kvg.vram_out - (int64_t) ((uint64_t) added_b / unit_b));
+                }
+                if (kvg.lo >= kvg.top) { ++kvg.trims; return true; }
+            }
+            const int64_t lo0 = kvg.lo;
+            while (kvg.lo < kvg.top && xcache.usm_slot_mapped(kvg.lo)) ++kvg.lo;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            std::vector<std::pair<size_t, int32_t>> filled;
+            size_t pi = 0;
+            for (int64_t s = lo0; s < kvg.lo; ++s) {
+                const uint64_t room = xcache.slot_capacity(s);
+                for (; pi < profile.size(); ++pi) {
+                    const int32_t l = profile[pi].first, e = profile[pi].second;
+                    const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                    if (host_res[i] >= 0 || lay.blob_bytes(l, e) > room) continue;
+                    const uint8_t* b = blob_to_copy(srcp, l, e, fill_tmp, in_tmp);
+                    if (b == nullptr) continue;
+                    if (in_tmp) strata::gpu::copy(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l, e));
+                    else strata::gpu::copy_async(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l, e), nullptr);
+                    filled.emplace_back(i, (int32_t) s);
+                    ++pi;
+                    break;
+                }
+            }
+            if (!strata::gpu::device_sync()) {
+                std::fprintf(stderr, "xestrata: refilling the expert cache failed: %s\n", strata::gpu::last_error());
+                return false;
+            }
+            for (const auto& fs : filled) host_res[fs.first] = fs.second;
+            if (!filled.empty() && !upload_residency()) return false;
+            ++kvg.trims;
+            std::fprintf(stderr, "xestrata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled "
+                                 "from the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
             return true;
         }
         if (back > 0) {
@@ -9047,6 +9781,7 @@ int main(int argc, char** argv) {
         if (kvg.cells < target + 2 * kvg.step) return true;
         if (xcache.vmm_range()->home_pinned()) {
             strata::core::qsa_kv_elastic_shrink(target, strata::core::vmm_chunk_free);
+            if (strata::core::qsa_kv_elastic_is_usm() && kvg.on_kv_ptrs_changed) kvg.on_kv_ptrs_changed();
             kvg.cells = strata::core::qsa_kv_elastic_cells();
             if (kvg.vram_out > 0 && kvg.lo < kvg.top) {
                 strata::core::VmmRange& r = *xcache.vmm_range();
@@ -9068,6 +9803,7 @@ int main(int argc, char** argv) {
         } else {
         if (kvg.lo >= kvg.top) return true;
         strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
+        if (strata::core::qsa_kv_elastic_is_usm() && kvg.on_kv_ptrs_changed) kvg.on_kv_ptrs_changed();
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         strata::core::VmmRange& r = *xcache.vmm_range();
         const uint64_t G = strata::core::vmm_granularity();
@@ -9102,7 +9838,7 @@ int main(int argc, char** argv) {
         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
         size_t pi = 0;
         for (int64_t s = lo0; s < kvg.lo; ++s) {
-            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
+            const uint64_t room = xcache.slot_capacity(s);
             for (; pi < profile.size(); ++pi) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
@@ -9125,13 +9861,14 @@ int main(int argc, char** argv) {
         if (!upload_residency()) return false;
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
         kvg.spare.clear();
+        const int64_t restored = kvg.lo - lo0;
         if (kvg.lo == kvg.top && kvg.top > kvg.base_top && kvg.vram_out == 0) {
             kvg.top = kvg.lo = kvg.base_top;
             if (kvg.on_top_changed) kvg.on_top_changed(kvg.top);
         }
         ++kvg.trims;
         std::fprintf(stderr, "xestrata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
-                             "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
+                             "the profile\n", (long long) kvg.cells, (long long) restored);
         return true;
     };
     strata::core::TokenHits thits;
@@ -9195,7 +9932,7 @@ int main(int argc, char** argv) {
                      (long long) resident);
     }
     if (!o.no_capture && !graph_fallback && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
-        (hit_fn == nullptr || thits.on()) && !native_pack) {
+        (hit_fn == nullptr || thits.on()) && !native_pack && !is_mix) {
         bool tg_ok = false;
         try {
             tg_ok = strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss,
@@ -9212,7 +9949,8 @@ int main(int argc, char** argv) {
                          err.c_str());
             err.clear();
         } else {
-            std::fprintf(stderr, "xestrata generate: token graph captured (48 layers, one launch per token)\n");
+            std::fprintf(stderr, "xestrata generate: token graph captured (%lld layers, one launch per token)\n",
+                         (long long) g.n_layers);
         }
     }
 
@@ -9282,14 +10020,18 @@ int main(int argc, char** argv) {
         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, s, chunk);
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t k = (int64_t) ((need + (uint64_t) blob - 1) / (uint64_t) blob);
-        if (c.slot_offsets() != nullptr) {   // sized slots: take slots from the end until they hold `need`
+        if (c.slot_offsets() != nullptr) {   // sized/pieced slots: contiguous bytes inside the last USM piece
+            const int64_t piece_floor = c.last_piece_first();
             k = 0;
-            while (k < c.slots() && (uint64_t) (c.bytes() - (int64_t) c.slot_offsets()[c.slots() - k]) < need) ++k;
+            while (c.slots() - k > piece_floor &&
+                   (uint64_t) (c.bytes_of(c.slots()) - c.bytes_of(c.slots() - k)) < need)
+                ++k;
+            if ((uint64_t) (c.bytes_of(c.slots()) - c.bytes_of(c.slots() - k)) < need) return c.slots() + 1;
         }
         return k;
     };
     auto lend_bytes_of = [&](const strata::core::ExpertCache& c, int32_t first) -> uint64_t {
-        return c.slot_offsets() ? (uint64_t) (c.bytes() - (int64_t) c.slot_offsets()[first])
+        return c.slot_offsets() ? (uint64_t) (c.bytes_of(c.slots()) - c.bytes_of(first))
                                 : (uint64_t) (c.slots() - first) * (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
     };
     auto lend_slots = [&](int64_t c) -> int64_t { return lend_slots_of(xcache, ss, -1, c); };
@@ -9660,7 +10402,7 @@ int main(int argc, char** argv) {
     const int win_rows = std::max({(int) strata::kernels::kVerifyNarrowT, o.spec, batch_mtp ? batch_rows : o.batch});
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
-            (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
+            (graph_hits && !is_mix && (thits.d_res == nullptr || host_res.empty()))) {
             std::fprintf(stderr, "xestrata serve: needs --spec T and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
             return 2;
@@ -9720,6 +10462,7 @@ int main(int argc, char** argv) {
                 lend_stages = true;
             }
             int64_t chunk = o.prefill_chunk;
+            bool own_free_vram = false;
             if (const int64_t k = plan_lend(chunk); k > 0) {
                 if (o.prefill_auto)
                     std::fprintf(stderr, "xestrata serve: prompt chunk auto: %lld tokens%s\n", (long long) chunk,
@@ -9728,12 +10471,29 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata serve: prompt chunk %lld -> %lld tokens so its buffers fit in the "
                                          "expert cache\n", (long long) o.prefill_chunk, (long long) chunk);
                 o.prefill_chunk = chunk;
+                // When every expert already fits in VRAM and free VRAM easily holds the prompt scratch beside the
+                // reserve, draft head and verify graphs, allocate the prompt buffers directly instead of lending and
+                // refilling expert-cache slots on every request.
+                if (stages.empty() && !strata::core::qsa_kv_elastic() &&
+                    (int64_t) xcache.slots() >= (int64_t) g.n_layers * g.n_expert) {
+                    size_t free_b = 0, total_b = 0;
+                    if (strata::gpu::mem_info(&free_b, &total_b)) {
+                        free_b = (size_t) strata::core::counted_free(free_b, start_free_b, o.vram_free_mib);
+                        const uint64_t need_b = strata::prefill::Prefill::bytes_needed(g, ss, chunk);
+                        const uint64_t draft_b = !o.mtp.empty() ? mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+                        const uint64_t keep_b = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+                                                draft_b + (512ull << 20);
+                        if (need_b <= strata::core::max_alloc_bytes() && free_b >= keep_b &&
+                            need_b <= free_b - keep_b) {
+                            own_free_vram = true;
+                        }
+                    }
+                }
+                if (!own_free_vram) {
                 lend_first = (int32_t) (xcache.slots() - k);
                 lend_first_now = lend_first;
                 borrow = xcache.device_slot(lend_first);
-                borrow_bytes = xcache.slot_offsets()
-                                   ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[lend_first])
-                                   : (uint64_t) k * (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
+                borrow_bytes = lend_bytes(lend_first);
                 for (const auto& st : stages) {
                     if (alone <= chunk) break;
                     const int64_t kb = lend_slots_of(st->cache, st->ss, st->dev, alone);
@@ -9749,6 +10509,7 @@ int main(int argc, char** argv) {
                                  strata::core::device_info(st->dev).name.c_str(), (long long) st->cache.slots(),
                                  (long long) alone, (long long) kb, pct.c_str());
                 }
+                }
             } else if (o.prefill_auto) {
                 o.prefill_chunk = 1024;   // nothing lendable: small buffers of its own
             }
@@ -9759,7 +10520,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata serve: the prompt path borrows %lld cache slots (%.2f GiB)\n",
                          (long long) (xcache.slots() - lend_first), (double) borrow_bytes / 1073741824.0);
         else
-            std::fprintf(stderr, "xestrata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+            std::fprintf(stderr, "xestrata serve: the prompt path allocates its own buffers (%s)\n",
+                         (int64_t) xcache.slots() >= (int64_t) g.n_layers * g.n_expert
+                             ? "fits in free VRAM, no cache slots borrowed"
+                             : "too few cache slots to borrow");
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next; with CUDA0's
         // loan each borrows the chunk's buffers from the end of its own GPU's cache (plan_lend chose a chunk they fit)
         std::vector<int32_t> st_lend_first(stages.size(), -1), st_lend_first_now(stages.size(), -1);
@@ -9797,10 +10561,61 @@ int main(int argc, char** argv) {
             arm_share_rule(link_gbps, g, (int64_t) xcache.slots(), pool.workers(), "serve");
         }
         mem_mark("before the prompt path init");
-        if (df2_loaded) sp.set_taps(df2.tap_layers(), 0, 2048);   // tap_first set per request (the prompt's length)
+        if (df2_loaded && !dfly2_mode) sp.set_taps(df2.tap_layers(), 0, 2048);   // tap_first set per request (the prompt's length)
         // a DFlash2 measured at the start: the measurement's short prompts need a small staging; the window's 2048
         // rows are taken only if it stays
-        else if (df2_deferred) sp.set_taps(df2_shape.taps, 0, kProbeTapRows);
+        else if (df2_deferred && !dfly2_mode) sp.set_taps(df2_shape.taps, 0, kProbeTapRows);
+        if (is_mix) {
+            sp.set_mix_loader(&mix_loader);
+            if (borrow == nullptr && o.prefill_chunk > 256) {
+                size_t fb = 0, tb = 0;
+                if (strata::gpu::mem_info(&fb, &tb)) {
+                    const size_t eff_fb = (size_t) strata::core::counted_free(fb, start_free_b, o.vram_free_mib);
+                    int64_t ch = o.prefill_chunk;
+                    if (prefill_auto_req) {
+                        const char* lm_env = strata::env_get("PREFILL_LAYER_MAJOR");
+                        const bool lm_off =
+                            lm_env != nullptr && (std::strcmp(lm_env, "0") == 0 || std::strcmp(lm_env, "off") == 0 ||
+                                                  (std::strcmp(lm_env, "auto") != 0 && std::strcmp(lm_env, "on") != 0 &&
+                                                   lm_env[0] != '\0' && std::strtol(lm_env, nullptr, 10) == 0));
+                        const bool mix_lm_overflow =
+                            !mix_loader.all_gpu_resident() &&
+                            (mix_loader.moe_cpu_bytes() >= (128ull << 20) ||
+                             (mix_loader.total_expert_count() > 0 &&
+                              (double) mix_loader.gpu_expert_count() / (double) mix_loader.total_expert_count() < 0.98));
+                        // When MIX1 overflows experts to CPU/PCIe, keep serve's chunk at 2048 so lm_prepare has VRAM
+                        // headroom to run layer-major over multi-chunk prompts (single DMA per layer per super-chunk).
+                        if (!mix_lm_overflow || lm_off) {
+                            const uint64_t draft_b = !o.draft_model.empty() ? (384ull << 20)
+                                                   : !o.mtp.empty()         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                                                                            : 0ull;
+                            const uint64_t keep_auto =
+                                draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
+                            const int64_t max_ch = std::min<int64_t>(16384, std::max<int64_t>(2048, o.max_context));
+                            for (const int64_t cand : {16384, 12288, 8192, 4096, 2048}) {
+                                if (cand > max_ch || cand <= ch) continue;
+                                const uint64_t need =
+                                    strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
+                                if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
+                                    need <= eff_fb - keep_auto) {
+                                    ch = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    const uint64_t keep = 96ull << 20;
+                    while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch, /*mix_mode=*/true) + keep > fb)
+                        ch /= 2;
+                    if (ch != o.prefill_chunk) {
+                        std::fprintf(stderr,
+                                     "xestrata serve: MIX1 prefill chunk %lld -> %lld (free VRAM %llu MiB)\n",
+                                     (long long) o.prefill_chunk, (long long) ch, (unsigned long long) (fb >> 20));
+                        o.prefill_chunk = ch;
+                    }
+                }
+            }
+        }
         if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes)) {
             std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
             if (err.find("fit") != std::string::npos)   // #85: say what frees VRAM
@@ -9845,6 +10660,15 @@ int main(int argc, char** argv) {
             return 1;
         }
         strata::core::Verifier ver;
+        kvg.on_kv_ptrs_changed = [&] {
+            ver.drop_all_graphs();
+            if (dfly2_mode) dfly2.destroy_graphs();
+            strata::core::session_graphs_free(gr);
+            strata::core::token_graph_free(tgraph);
+        };
+        kvg.on_slot_off_changed = [&] {
+            return ver.sync_slot_offsets(xcache.slot_offsets(), xcache.full_slots());
+        };
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
         vh.cache_base = thits.cache_base;
@@ -10057,9 +10881,16 @@ int main(int argc, char** argv) {
                 stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp: slot rotation makes many layouts (LRU)
-        if (adapt_device_table_lags()) ver.set_device_table_lags(true);
-        if (df2_loaded) ver.set_taps(df2.tap_layers());   // the DFlash2 drafter's taps (before init allocates them)
-        else if (df2_deferred) ver.set_taps(df2_shape.taps);
+        // (the resident window graph stays with set_device_table_lags: with every expert resident the adaptive tier
+        // cannot swap a slot.  A MIX1 model's experts are the loader's, not this cache's: nothing lags there)
+        if (!is_mix && adapt_device_table_lags()) ver.set_device_table_lags(true);
+        if (df2_loaded) {
+            if (dfly2_mode) ver.set_qsa_sel_taps(dfly2.target_kv_layers());
+            else ver.set_taps(df2.tap_layers());   // the DFlash2 drafter's taps (before init allocates them)
+        } else if (df2_deferred) {
+            if (dfly2_mode) ver.set_qsa_sel_taps(dfly2_shape.target_kv_layers);
+            else ver.set_taps(df2_shape.taps);
+        }
         const uint64_t draft_reserve = use_mtp ? mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
         bool park_head = !small_card_final && !kvg.on && g.n_expert > 0 &&
                          strata::kernels::cpu::expert_layout().max_blob > 0 && use_mtp && o.prefill_auto && o.batch <= 0 && !multi_gpu && !pipe && !df2_loaded &&
@@ -10086,6 +10917,7 @@ int main(int argc, char** argv) {
             park_head = larger > o.prefill_chunk;
         }
         mtp.set_parkable_head(park_head);
+        if (is_mix) ver.set_mix_loader(&mix_loader);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
                       batch_mtp ? batch_rows : std::max(o.spec, o.batch), err) ||
             (use_mtp &&
@@ -10111,19 +10943,30 @@ int main(int argc, char** argv) {
             }
         }
         if (df2_loaded) {
-            // auto: the MTP's gathered draft head is the same bytes (the same vocabulary file): share it
-            if (use_mtp && same_bytes(df2_vocab, o.mtp + "/" + mtp.vocab_file())) {
-                const auto sh = mtp.shared_head();
-                if (sh.rows != nullptr) df2.share_head({sh.rows, sh.vocab_dev, sh.n, sh.type});
-            }
-            if (!df2.bind(wt, g, &native_head, df2_vocab, err)) {
-                std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
-                return 1;
-            }
-            df2.set_max_drafts(o.spec - 1);
-            if (!df2.prepare(ver.tap_dev(), err)) {
-                std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
-                return 1;
+            if (dfly2_mode) {
+                if (use_mtp && same_bytes(df2_vocab, o.mtp + "/" + mtp.vocab_file())) {
+                    const auto sh = mtp.shared_head();
+                    if (sh.rows != nullptr) dfly2.share_head({sh.rows, sh.vocab_dev, sh.n, sh.type});
+                }
+                if (!dfly2.bind(wt, g, &native_head, df2_vocab, err)) {
+                    std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
+                    return 1;
+                }
+            } else {
+                // auto: the MTP's gathered draft head is the same bytes (the same vocabulary file): share it
+                if (use_mtp && same_bytes(df2_vocab, o.mtp + "/" + mtp.vocab_file())) {
+                    const auto sh = mtp.shared_head();
+                    if (sh.rows != nullptr) df2.share_head({sh.rows, sh.vocab_dev, sh.n, sh.type});
+                }
+                if (!df2.bind(wt, g, &native_head, df2_vocab, err)) {
+                    std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
+                    return 1;
+                }
+                df2.set_max_drafts(o.spec - 1);
+                if (!df2.prepare(ver.tap_dev(), err)) {
+                    std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
+                    return 1;
+                }
             }
         }
         {   // XeStrata-890M: the stop ids for STRATA_VERIFY_ECAP's stop guard (verify_stop_guard; reaches the later stages)
@@ -10353,6 +11196,7 @@ int main(int argc, char** argv) {
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
+        uint64_t loop_cached = 0;  // flash_loop::state_tag the live session and checkpoints were read with
         // ---- parked conversations (--conversation-cache-mib, upstream ccc660b-cecf697): when a request continues
         // another conversation than the live one, the live one's K/V, running state and checkpoints are copied to
         // host RAM first, and a parked one whose tokens start the request is put back instead of read again.  Saved
@@ -10404,6 +11248,7 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 && use_mtp ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+        conversations.enable_default_lock((uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20);
         // The segment pool (park_pool_policy.hpp, upstream 8f4a2e0af / 01e21ef20 / ef371eba8): one arena for the K/V buffers of
         // parked conversations, memory held idle between parks so a park does not pay the first touch of fresh pages
         // (STRATA_PARK_SEGPOOL_MIB=N sets its size, 0 turns it off; unset: min(2 GiB, a quarter of the cache); Linux only, the OS
@@ -10509,6 +11354,20 @@ int main(int argc, char** argv) {
             fp += "\nkv=" + o.kv + " rot=" + (rot ? rot : "") + " max_context=" + std::to_string(o.max_context) +
                   " mtp_window=" + std::to_string(o.mtp_window) + " turn_token=" + std::to_string(o.turn_token) +
                   " no_ple=" + std::to_string((int) o.no_ple) + " cvec=" + cvec_summary;
+            if (const auto& la = strata::kernels::flash_loop::adapter(); la.loaded()) {
+                identity("loop_ckpt", o.loop_ckpt);
+                if (o.loop_ckpt.size() > 12 && o.loop_ckpt.compare(o.loop_ckpt.size() - 12, 12, ".safetensors") == 0) {
+                    const std::string jpath = o.loop_ckpt.substr(0, o.loop_ckpt.size() - 12) + ".json";
+                    std::error_code jec;
+                    if (std::filesystem::is_regular_file(jpath, jec)) identity("loop_json", jpath);
+                }
+                fp += "\nloop_passes=" + std::to_string(la.num_passes) + " loop_coda=" + la.coda_sel +
+                      " loop_dual=" + std::to_string((int) la.dual_coda) +
+                      " loop_cd_omega=" + std::to_string(la.cd_omega) +
+                      " loop_cd_thinking=" + std::to_string((int) la.cd_thinking) +
+                      " loop_think_start=" + std::to_string(la.think_start_id) +
+                      " loop_think_end=" + std::to_string(la.think_end_id);
+            }
             if (multi_gpu) {   // a layer split's files hold each GPU's state: read only by the same split
                 fp += "\nsplit=";
                 for (const int64_t k : split_at) fp += std::to_string(k) + ",";
@@ -10522,35 +11381,44 @@ int main(int argc, char** argv) {
             dopt.checkpoints = (size_t) o.conversation_save_checkpoints;
             dopt.compress = o.conversation_save_compress;
             dopt.stage_parts = multi_gpu ? stages.size() : 0;
+            dopt.queue_budget = (size_t) o.conversation_save_queue_mib << 20;
+            dopt.min_tokens = o.conversation_save_min_tokens;
+            dopt.before_async_write = [] {
+                strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC
+                strata::core::conversation_park_join();                // STRATA_PARK_ASYNC
+            };
+            dopt.on_async_done = [](size_t tokens, const std::string& why, size_t written, double ms, size_t files,
+                                    size_t folder_bytes, const std::string& err) {
+                if (err.empty())
+                    std::fprintf(stderr, "xestrata serve: conversation save: wrote %zu tokens (%s, %zu MiB) in %.1f ms; "
+                                         "files=%zu folder=%zu MiB\n",
+                                 tokens, why.c_str(), written >> 20, ms, files, folder_bytes >> 20);
+                else
+                    std::fprintf(stderr, "xestrata serve: conversation save: %zu tokens not written (%s)\n",
+                                 tokens, err.c_str());
+            };
             std::string de;
             if (disk.open(std::move(dopt), de))
                 std::fprintf(stderr, "xestrata serve: conversation save: %s holds %zu usable conversations (%zu MiB in "
-                                     "the folder)%s\n", o.conversation_save.c_str(), disk.size(),
-                             disk.folder_bytes() >> 20, o.conversation_save_compress ? "; writing compressed" : "");
+                                     "the folder; queue=%lld MiB)%s\n", o.conversation_save.c_str(), disk.size(),
+                             disk.folder_bytes() >> 20, (long long) o.conversation_save_queue_mib,
+                             o.conversation_save_compress ? "; writing compressed" : "");
             else
                 std::fprintf(stderr, "xestrata serve: conversation save: off (%s)\n", de.c_str());
         }
         Clock::time_point disk_expired_at = Clock::now();
         // a failed write loses only the saved copy: the conversation is read again when it comes back
-        auto save_one = [&](const strata::core::SavedConversation& image, const char* why) {
+        auto enqueue_one = [&](strata::core::SavedConversation&& image, const char* why) {
             if (!disk.enabled() || nan_flush) return;
-            strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: its running states have landed
-            strata::core::conversation_park_join();                // STRATA_PARK_ASYNC: and its K/V
-            const auto t0 = Clock::now();
-            size_t written = 0;
+            const size_t tokens = image.live.ids.size();
             std::string de;
-            if (disk.save(image, written, de))
-                std::fprintf(stderr, "xestrata serve: conversation save: wrote %zu tokens (%s, %zu MiB) in %.1f ms; "
-                                     "files=%zu folder=%zu MiB\n", image.live.ids.size(), why, written >> 20,
-                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), disk.size(),
-                             disk.folder_bytes() >> 20);
-            else
+            if (!disk.enqueue(std::move(image), why, de))
                 std::fprintf(stderr, "xestrata serve: conversation save: %zu tokens not written (%s)\n",
-                             image.live.ids.size(), de.c_str());
+                             tokens, de.c_str());
         };
-        std::vector<strata::core::SavedConversation> evicted;   // what the RAM cache pushed out, until written
+        std::vector<strata::core::SavedConversation> evicted;   // what the RAM cache pushed out, until queued
         auto save_evicted = [&]() {
-            for (const auto& image : evicted) save_one(image, "evicted");
+            for (auto& image : evicted) enqueue_one(std::move(image), "evicted");
             evicted.clear();
         };
         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
@@ -10591,6 +11459,13 @@ int main(int argc, char** argv) {
                 }
                 for (auto& m : strata::core::session_mtp_pack_files(o.mtp))
                     files.push_back(std::move(m));
+                if (const auto& la = strata::kernels::flash_loop::adapter(); la.loaded()) {
+                    files.push_back({"loop ckpt", o.loop_ckpt});
+                    if (o.loop_ckpt.size() > 12 &&
+                        o.loop_ckpt.compare(o.loop_ckpt.size() - 12, 12, ".safetensors") == 0) {
+                        files.push_back({"loop json", o.loop_ckpt.substr(0, o.loop_ckpt.size() - 12) + ".json", true});
+                    }
+                }
                 uint64_t fp = 0;
                 // each file is one blocking read of at most 2 MiB (head and tail): announced before it starts
                 if (next_file) next_file();
@@ -10622,6 +11497,18 @@ int main(int argc, char** argv) {
                     {"native_preset", !o.native_preset.empty()}, {"shared_late", o.shared_late},
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn}, {"vision", o.vision}};
+                if (const auto& la = strata::kernels::flash_loop::adapter(); la.loaded()) {
+                    uint32_t omega_bits = 0;
+                    const float w = la.cd_omega == 0.0f ? 0.0f : la.cd_omega;
+                    std::memcpy(&omega_bits, &w, sizeof(omega_bits));
+                    c.switches.push_back({"loop_passes", la.num_passes});
+                    c.switches.push_back({"loop_dual_coda", la.dual_coda ? 1 : 0});
+                    c.switches.push_back({"loop_coda_compact", la.coda_sel == "compact" ? 1 : 0});
+                    c.switches.push_back({"loop_cd_omega_bits", (int64_t) omega_bits});
+                    c.switches.push_back({"loop_cd_thinking", la.cd_thinking ? 1 : 0});
+                    c.switches.push_back({"loop_think_start", (int64_t) la.think_start_id});
+                    c.switches.push_back({"loop_think_end", (int64_t) la.think_end_id});
+                }
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
@@ -10636,6 +11523,7 @@ int main(int argc, char** argv) {
             const std::vector<ImgKey>& imgs;
             std::vector<ConvCheckpoint>& checks;
             bool cvec;
+            uint64_t loop_tag;                                     ///< flash_loop's state tag the conversation was read with
             strata::core::SessionState& session;                   ///< the main device's
             std::vector<strata::core::ConversationStage> stages;   ///< a layer split: every device's session (else empty)
             const strata::core::QsaState* draft;                   ///< the draft layer's K/V saved with the image
@@ -10657,12 +11545,12 @@ int main(int argc, char** argv) {
                              src.ids.size(), (long long) o.conversation_cache_min_tokens, conversations.size());
                 return true;
             }
-            const strata::core::ConversationView view{src.ids, src.imgs, src.checks, src.cvec};
+            const strata::core::ConversationView view{src.ids, src.imgs, src.checks, src.cvec, src.loop_tag};
             // a batch slot's image carries no retained K/V (it describes the main session's conversation), and the
             // main session's stays retained for its own park
             const int64_t retained_n = src.with_reuse ? conversations.retained_tokens() : 0;
             // never another conversation's K/V, nor one whose pictures differ (upstream #1503)
-            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.imgs)
+            auto reuse = src.with_reuse ? conversations.take_reuse_for(src.ids, src.imgs, src.loop_tag)
                                         : strata::core::ConversationKvReuse{};
             if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
                 std::fprintf(stderr, "xestrata serve: conversation cache: retained K/V reused for %lld of its %lld tokens "
@@ -10691,7 +11579,8 @@ int main(int argc, char** argv) {
             // (upstream f87121058: and the older snapshots whose live tokens this one only extends, one line each)
             {
                 std::vector<size_t> gone;
-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone);
+                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone,
+                                                                     src.loop_tag);
                 if (dropped)
                     std::fprintf(stderr, "xestrata serve: conversation cache: dropped %zu superseded cop%s of this "
                                  "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies",
@@ -10705,8 +11594,10 @@ int main(int argc, char** argv) {
             // (upstream synchronises the device here; the capture below joins the copy anyway, so this costs nothing)
             if (segpool != nullptr) strata::core::conversation_park_join();
             const bool room = conversations.make_room(estimate, held, disk.enabled() ? &evicted : nullptr);
-            save_evicted();   // before the capture allocates: the pushed-out images are freed once written
-            if (!room) {
+            save_evicted();   // hand pushed-out images to the async disk writer (non-blocking)
+            const bool direct_disk = !room && disk.enabled() && !nan_flush &&
+                                     disk.can_enqueue(estimate, (int64_t) src.ids.size());
+            if (!room && !direct_disk) {
                 std::fprintf(stderr, "xestrata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available "
                                      "budget)\n", estimate >> 20);
                 return true;
@@ -10734,9 +11625,17 @@ int main(int argc, char** argv) {
                     return strata::core::conversation_memory_admit(
                         mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
                 };
+                // the disk writer's queue holds the images handed to it until they are written: a failed check waits
+                // for the writer and reads again
+                auto flush_queue_for_ram = [&] {
+                    if (disk.queued_bytes() == 0) return false;
+                    disk.flush();
+                    strata::core::release_free_heap();
+                    return admit();
+                };
                 bool fits = admit();
                 if (!fits && segpool != nullptr && segpool->idle_bytes() > 0) { segpool_give_back(); fits = admit(); }
-                fits = fits || (strata::core::release_free_heap() && admit());
+                fits = fits || (strata::core::release_free_heap() && admit()) || flush_queue_for_ram();
                 // #5697 (upstream 96edb9337): oldest first until it fits, and no further than the memory that comes
                 // back: an eviction whose bytes the reading does not show (the C library kept them) stops the loop, and
                 // the rest stay parked.  With --conversation-save each is written first; an evicted conversation's
@@ -10751,6 +11650,7 @@ int main(int argc, char** argv) {
                             if (b == 0 || !conversations.evict_oldest(disk.enabled() ? &evicted : nullptr)) return 0;
                             if (disk.enabled()) {   // written, then freed: its memory back before the next check
                                 save_evicted();
+                                disk.flush();   // (the writer's queue holds the image until it is on the disk)
                                 strata::core::release_free_heap();
                             }
                             segpool_give_back();
@@ -10832,14 +11732,28 @@ int main(int argc, char** argv) {
                 }
                 image.disk_origin = src.disk_origin;
                 const size_t snapshot_bytes = image.bytes();
-                const bool stored = conversations.put(std::move(image), held, disk.enabled() ? &evicted : nullptr);
-                std::fprintf(stderr, "xestrata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu "
-                                     "evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
-                             stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
-                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                             conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes,
-                             reused_bytes);
-                save_evicted();
+                const bool fit_ram = !direct_disk &&
+                                     conversations.make_room(snapshot_bytes, held, disk.enabled() ? &evicted : nullptr);
+                if (!direct_disk) save_evicted();
+                if (!fit_ram) {
+                    const bool offloaded = disk.enabled() && !nan_flush;
+                    if (offloaded) enqueue_one(std::move(image), "direct-disk");
+                    std::fprintf(stderr, "xestrata serve: conversation cache: %s %zu tokens%s in %.1f ms; "
+                                         "parked=%zu bytes=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
+                                 offloaded ? "offloaded" : "skipped", src.ids.size(), src.what.c_str(),
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 conversations.size(), conversations.bytes(), snapshot_bytes, reused_bytes);
+                } else {
+                    const bool stored = conversations.put(std::move(image), held, disk.enabled() ? &evicted : nullptr);
+                    std::fprintf(stderr, "xestrata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu "
+                                         "bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu locked_bytes=%zu\n",
+                                 stored ? "parked" : "skipped",
+                                 src.ids.size(), src.what.c_str(),
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes,
+                                 reused_bytes, conversations.locked_bytes());
+                    save_evicted();
+                }
                 if (segpool != nullptr) {
                     segpool_kick();   // what this park freed or the pool gave back is topped up again once the engine is idle
                     if (strata::env_get("PARK_TRACE"))
@@ -10858,7 +11772,7 @@ int main(int argc, char** argv) {
         };
         auto park_current = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
-            ParkSource src{live, live_imgs, checks, cvec_cached, ss, conv_stages, &mtp.kv_state(), true, "", live_origin};
+            ParkSource src{live, live_imgs, checks, cvec_cached, loop_cached, ss, conv_stages, &mtp.kv_state(), true, "", live_origin};
             return park_source(src, held);
         };
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
@@ -11017,7 +11931,7 @@ int main(int argc, char** argv) {
         // tokens never.
         static const bool split_mtp_batch =
             strata::program::draft_kv::split_env_on(strata::env_get("SPLIT_MTP_BATCH"));
-        if (df2_loaded || df2_deferred) {
+        if (!dfly2_mode && (df2_loaded || df2_deferred)) {
             sp.on_taps = [&](const float* taps, int64_t rows, int64_t p0, std::string& e) -> bool {
                 // keep the DFlash2 ring current (auto: even when the MTP drafts); not yet loaded: nothing to keep
                 return !df2_loaded || df2.context(taps, rows, p0, e);
@@ -11029,7 +11943,7 @@ int main(int argc, char** argv) {
             // E-9: batched through the prompt path when it can (a layer split: not with STRATA_SPLIT_MTP_BATCH=0)
             bool batched = false;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
-                use_mtp && mtp.loaded(), multi_gpu, split_mtp_batch, strata::core::native_embed() != nullptr);
+                use_mtp && mtp.loaded(), multi_gpu, split_mtp_batch, strata::core::native_embed() != nullptr || is_mix);
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
@@ -11048,7 +11962,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (!e.empty() || (use_mtp && mtp.loaded() && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
-            if (df2_loaded) {
+            if (df2_loaded && !dfly2_mode) {
                 std::vector<int32_t> tokens((size_t) T);
                 for (int64_t t = 0; t < T; ++t) tokens[(size_t) t] = (int32_t) cur[(size_t) (p0 + t)];
                 df2.note_rows(tokens.data(), T, p0);
@@ -11185,8 +12099,10 @@ int main(int argc, char** argv) {
             // A layer split is fine: each stage skips by itself; so is a helper GPU, whose experts are computed there and
             // only the misses it does not hold are skipped (#53).
             const bool tail_auto = strata::core::tail_skip_auto();
-            const bool all_experts_resident = !host_res.empty() &&
-                std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+            const bool all_experts_resident = is_mix
+                ? mix_loader.all_gpu_resident()
+                : (!host_res.empty() &&
+                   std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }));
             // #1884 (upstream 6ab541f6): with nearly every expert in the GPU cache the few misses are cheap and the skip
             // costs more draft acceptance than it saves (upstream: V100 32 GB, Coder IQ1_M, 94.8% cached, -1..2% decode).
             // STRATA_TAIL_SKIP_MAX_CACHED=<percent> (default 90) moves the line of auto; 101 = never.
@@ -11228,7 +12144,7 @@ int main(int argc, char** argv) {
                                      "quality drops (at rank 4 they drift 3 to 4 times as far as at 7)\n",
                              strata::core::tail_skip_rank());
         }
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (!is_mix && o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         setup_adapt_fetch(drive.d, host_res, g.n_layers, g.n_expert, xcache.slots(), ver.plan_sink(),
                           !multi_gpu && !pipe && !o.adapt_async && o.batch <= 0 && !src.complement_ready(),
                           "xestrata serve");
@@ -11972,6 +12888,28 @@ int main(int argc, char** argv) {
         }
         strata::core::progress_at("idle");
         strata::gpu::pin_reserve_release();   // the engine is up: the pinned memory's last reserve goes back
+        strata::core::Vision vision_dyn;
+        bool vision_dyn_ready = false;
+        strata::program::MediaCache media_cache;
+        if (o.vision && !o.vision_mmproj.empty()) {
+            std::string verr;
+            const auto vt0 = Clock::now();
+            if (!vision_dyn.open_staged(o.vision_mmproj, verr)) {
+                std::fprintf(stderr, "xestrata serve: dynamic vision encoder unavailable (%s): falling back to sidecar\n",
+                             verr.c_str());
+            } else if (vision_dyn.dim() != g.n_embd) {
+                std::fprintf(stderr,
+                             "xestrata serve: dynamic vision projection_dim %lld != model n_embd %lld: disabled\n",
+                             (long long) vision_dyn.dim(), (long long) g.n_embd);
+            } else {
+                vision_dyn_ready = true;
+                std::fprintf(stderr,
+                             "xestrata serve: dynamic vision encoder staged in host RAM (%.2f GiB weights, 0 MiB VRAM "
+                             "idle) in %.1f s\n",
+                             (double) vision_dyn.weight_bytes() / 1073741824.0,
+                             std::chrono::duration<double>(Clock::now() - vt0).count());
+            }
+        }
         // the INFO line, the watchdog and READY: at once, or after the start's measurement of the drafters (below),
         // whose choice they then report
         int info_spec = o.spec;   // the window the INFO line reports (the start's measurement may keep a smaller one)
@@ -12007,10 +12945,7 @@ int main(int argc, char** argv) {
                     .add("lookup", o.suffix_draft)
                     .add("vram_free_mib", (long long) (free_b >> 20))
                     .add("cvec", cvec_summary)
-                    // the Looped adapter (upstream 0703867d1): the passes it was loaded with (0: none), which a
-                    // request's loop_passes may name beside 1, and LoopCD-Hidden's start-up values
-                    .add("loop_passes", strata::kernels::flash_loop::adapter().loaded()
-                                            ? strata::kernels::flash_loop::adapter().num_passes : 0)
+                    // the Looped adapter's LoopCD-Hidden start-up values (its passes: loop_passes, below)
                     .add_f("loop_cd_omega", strata::kernels::flash_loop::adapter().cd_omega)
                     .add("loop_cd_thinking", strata::kernels::flash_loop::adapter().cd_thinking ? 1 : 0)
                     .add("arena_mib", (long long) (ram_experts >> 20))
@@ -12031,10 +12966,18 @@ int main(int argc, char** argv) {
                     .add("igc_workaround", igc_workaround)
                     .add("svm_workaround", svm.empty() ? "none" : svm)
                     .add("grammar", strata::core::grammar_built() && (o.batch == 0 || o.batch_groups <= 1) ? 1 : 0)
-                    .add("script_table", o.batch == 0 ? 1 : 0)
+                    .add("script_table", o.batch == 0 ? 2 : 0)
                     .add("helper_pci", drive.d.remote_count > 0
                                            ? strata::core::device_info(drive.d.remote[0]->device()).pci.c_str() : "none")
                     .add("helper_mib", drive.d.remote_count > 0 ? (long long) (drive.d.remote[0]->gib() * 1024.0) : 0LL)
+                    .add("loop_passes", strata::kernels::flash_loop::adapter().loaded()
+                                            ? strata::kernels::flash_loop::adapter().num_passes : 0)
+                    .add("loop_mode", strata::kernels::flash_loop::adapter().loaded()
+                                          ? strata::kernels::flash_loop::adapter().mode.c_str() : "none")
+                    .add("loop_bypass_effort_off", strata::kernels::flash_loop::adapter().loaded() &&
+                                                       strata::kernels::flash_loop::adapter().bypass_effort_off ? 1 : 0)
+                    .add("vision_dynamic", vision_dyn_ready ? 1 : 0)
+                    .add("media_cache", o.vision ? 1 : 0)
                     .print();
             }
             strata::core::start_serve_watchdog();   // the three engines' one (strata/core/watchdog.hpp)
@@ -12177,7 +13120,11 @@ int main(int argc, char** argv) {
         }
         strata::spec::DraftPolicy policy_idle(S, 0.03, strata::core::spec_source_costs_default());   // --draft auto: the other drafter's costs (swapped in per request)
         policy_idle.set_robust(spec_cost);
+        // loop_passes=1 bypass costs (kept separate from looped costs)
+        strata::spec::DraftPolicy policy_loop_bypass(S, 0.03, strata::core::spec_source_costs_default());
+        policy_loop_bypass.set_robust(spec_cost);
         bool policy_is_df2 = df2_loaded;   // which drafter's costs `policy` holds
+        bool policy_is_loop_bypass = false;   // whether `policy` currently holds loop_passes=1 costs
         strata::spec::DraftCosts dcosts;   // --draft-costs: `policy`'s table, opened at the first request after the start
         bool dc_tried = o.draft_costs.empty();
         strata::spec::DrafterPolicy drafter_policy;   // --draft auto: MTP or DFlash2 per request (kind x context depth)
@@ -12185,7 +13132,7 @@ int main(int argc, char** argv) {
         strata::spec::HybridDraftController hybrid_ctrl;
         strata::spec::DrafterPolicy gumbel_policy(1.01, 24);    // XESTRATA_SPEC_GUMBEL=auto: off (First) or on (Second)
         const double df2_conf = o.draft_conf > 0.0 ? o.draft_conf : df2_default_conf(xcache.slots());
-        if (df2_loaded) df2.set_max_drafts(S - 1);
+        if (df2_loaded && !dfly2_mode) df2.set_max_drafts(S - 1);
         strata::spec::GuessGate pl_guess(0.2);   // --pipeline-windows 2: which guessed windows start, learned the same way
         // ---- the start's measurement of the drafters (strata/spec/draft_probe.hpp), before READY: a few short
         // requests of a fixed text through this loop (probe_lines; draft= and spec= pick the arm, their output goes to
@@ -12198,10 +13145,13 @@ int main(int argc, char** argv) {
         bool probe_running = false;
         int spec_cap = 0;               // the window the measurement kept (0: S, as configured)
         bool drafting_off = false;      // the measurement kept no drafter (an unused MTP may stay loaded)
+        bool loop_drafting_off = false; // Loop active (passes>=2): probe kept no drafter, while bypass_effort_off keeps MTP for passes=1
         const bool df2_for_probe = df2_deferred;   // DFlash2 is loaded below only to be measured
         std::vector<float> probe_usage;   // the adaptive tier's counts before it
         int probe_stdout = -1;
         size_t probe_free0 = 0;
+        int64_t probe_vram_borrowed = 0;
+        uint64_t probe_vram_borrowed_bytes = 0;
         Clock::time_point probe_t0;
         const int mtp_drafts0 = use_mtp ? mtp.max_drafts() : 0;
         // the VRAM free now, said with the measurement's lines
@@ -12210,13 +13160,27 @@ int main(int argc, char** argv) {
             strata::gpu::mem_info(&fb, &tb);
             return (long long) (fb >> 20);
         };
+        auto restore_probe_vram = [&]() {
+            if (probe_vram_borrowed <= 0) return;
+            const int64_t back = probe_vram_borrowed;
+            probe_vram_borrowed = 0;
+            probe_vram_borrowed_bytes = 0;
+            if (strata::gpu::device_sync()) kvg_trim(0, 0, back);
+        };
         auto df2_drop = [&](const char* why) {
-            if (df2_loaded) df2.release();
+            if (df2_loaded) {
+                if (dfly2_mode) dfly2.release();
+                else df2.release();
+            }
             df2_loaded = false;
             df2_deferred = false;
-            ver.taps_off();
-            sp.taps_off();
-            if (why != nullptr) std::fprintf(stderr, "xestrata serve: DFlash2 released: %s\n", why);
+            if (dfly2_mode) ver.qsa_sel_taps_off();
+            else {
+                ver.taps_off();
+                sp.taps_off();
+            }
+            if (why != nullptr) std::fprintf(stderr, "xestrata serve: %s released: %s\n",
+                                             dfly2_mode ? "DFly2-KV" : "DFlash2", why);
         };
         // the arms' choice applied: the losers released, the window kept, the learning of the measurement's requests
         // forgotten
@@ -12227,7 +13191,11 @@ int main(int argc, char** argv) {
             probe_running = false;
             strata::core::window_choices_paused() = false;
             const long long free_during = free_mib();
-            const strata::spec::DraftProbe judge;
+            const auto& la_pf = strata::kernels::flash_loop::adapter();
+            // When an external Loop adapter is active, MTP was trained on the unlooped base model, so None vs MTP is
+            // an open contest: use a 3% switch margin (still requiring every run of None to beat every run of MTP and
+            // exceed run-to-run spread) rather than the 10% base-model guard.
+            const strata::spec::DraftProbe judge(0.03, la_pf.loaded() ? 0.03 : 0.10);
             const strata::spec::ProbeVerdict v = judge.decide(probe_arms, probe_runs, S_mtp);
             std::fprintf(stderr, "xestrata serve: %s (%.1f s)\n", v.line.c_str(),
                          std::chrono::duration<double>(Clock::now() - probe_t0).count());
@@ -12238,35 +13206,69 @@ int main(int argc, char** argv) {
                 // DFlash2 keeps the VRAM it took from the reserve: only where the reserve the engine started with is
                 // still free beside it (a long prompt's buffers come out of the reserve).  Not --draft dflash2's: it
                 // was loaded before the cache, which was sized around it, so it took nothing from the reserve;
-                // dropped, the run had no drafter at all (the plain engine's same rule, 2026-11-15)
-                if (keep == strata::spec::Drafter::Df2 && df2_deferred &&
-                    free_during < (long long) o.vram_reserve_mib) {
-                    std::fprintf(stderr, "xestrata serve: DFlash2 is not kept: with it %lld MiB of VRAM stay free, less "
-                                         "than the %d MiB reserve: the MTP drafts\n", free_during, o.vram_reserve_mib);
-                    keep = use_mtp ? strata::spec::Drafter::Mtp : strata::spec::Drafter::None;
+                // dropped, the run had no drafter at all (the plain engine's same rule, 2026-11-15).
+                // DFly2-KV is Zero-KV and direct-gather (no tap rings, no DraftSubset copy), so releasing the MTP
+                // often yields net MORE free VRAM than before the probe; judge its post-winner headroom after
+                // crediting the MTP's release and returning any chunks borrowed from the expert cache for the probe.
+                if (keep == strata::spec::Drafter::Df2 && df2_deferred) {
+                    if (dfly2_mode) {
+                        const uint64_t mtp_reclaim =
+                            use_mtp ? mtp.releasable_vram_bytes(o.prompt_cache > 0) : 0;
+                        const long long post_free =
+                            free_during + (long long) (mtp_reclaim >> 20) - (long long) (probe_vram_borrowed_bytes >> 20);
+                        const long long post_keep = std::max<long long>(
+                            kProbeFreeMib, std::min<long long>((long long) (probe_free0 >> 20), (long long) o.vram_reserve_mib));
+                        if (post_free < post_keep) {
+                            std::fprintf(stderr, "xestrata serve: DFly2-KV is not kept: after releasing the MTP ~%lld MiB "
+                                                 "of VRAM would stay free, less than %lld MiB: the MTP drafts\n",
+                                         post_free, post_keep);
+                            keep = use_mtp ? strata::spec::Drafter::Mtp : strata::spec::Drafter::None;
+                        }
+                    } else if (free_during < (long long) o.vram_reserve_mib) {
+                        std::fprintf(stderr, "xestrata serve: DFlash2 is not kept: with it %lld MiB of VRAM stay free, less "
+                                             "than the %d MiB reserve: the MTP drafts\n", free_during, o.vram_reserve_mib);
+                        keep = use_mtp ? strata::spec::Drafter::Mtp : strata::spec::Drafter::None;
+                    }
                 }
                 if (df2_loaded && keep != strata::spec::Drafter::Df2) df2_drop(nullptr);   // one drafter is kept
                 // SAVE is available whenever prompt caching is on, even without a parked-conversation cache or
                 // automatic saves.  Keep the draft K/V for its file layout; the unloaded layer never reads it.
                 const bool conv_needs_mtp = o.prompt_cache > 0;
+                const bool loop_bypass_keeps_mtp =
+                    keep == strata::spec::Drafter::None && la_pf.loaded() && la_pf.bypass_effort_off;
                 if (use_mtp && keep != strata::spec::Drafter::Mtp) {
-                    if (conv_needs_mtp) {
+                    if (loop_bypass_keeps_mtp) {
+                        loop_drafting_off = true;
+                        std::fprintf(stderr, "xestrata serve: Loop active: MTP off for looped requests (kept loaded "
+                                             "for effort-off loop_passes=1 requests)\n");
+                    } else if (conv_needs_mtp) {
                         // a parked or saved conversation carries the draft layer's K/V: that part stays, the rest goes
                         const long long f0 = free_mib();
-                        mtp.release_weights(df2_loaded && df2.head_shared());
+                        const bool shared_h = df2_loaded && (dfly2_mode ? dfly2.head_shared() : df2.head_shared());
+                        mtp.release_weights(shared_h);
                         std::fprintf(stderr, "xestrata serve: the MTP layer's weights, head and buffers released (%lld "
                                              "MiB of VRAM back); its K/V stays (saved sessions carry it)\n",
                                      free_mib() - f0);
-                        if (keep == strata::spec::Drafter::Df2) o.draft_rule = "df2";   // every request: DFlash2
+                        if (keep == strata::spec::Drafter::Df2) o.draft_rule = "df2";   // every request: block drafter
                     } else {
-                        if (df2_loaded && df2.head_shared()) {   // DFlash2's head was the MTP's: its own first
+                        const bool shared_h = df2_loaded && (dfly2_mode ? dfly2.head_shared() : df2.head_shared());
+                        if (shared_h) {   // block drafter's head was the MTP's: take its own first
                             std::string e;
-                            df2.release();
-                            const bool rebound = df2.load(o.draft_model, 0, e) && df2.bind(wt, g, &native_head, df2_vocab, e);
-                            if (rebound) df2.set_max_drafts(S - 1);
-                            if (!rebound || !df2.prepare(ver.tap_dev(), e)) {
-                                std::fprintf(stderr, "xestrata serve: DFlash2 could not take its own head (%s): the MTP "
-                                                     "stays\n", e.c_str());
+                            bool rebound = false;
+                            if (dfly2_mode) {
+                                dfly2.release();
+                                rebound = dfly2.load(o.draft_model, 0, e) && dfly2.bind(wt, g, &native_head, df2_vocab, e);
+                            } else {
+                                df2.release();
+                                rebound = df2.load(o.draft_model, 0, e) && df2.bind(wt, g, &native_head, df2_vocab, e);
+                                if (rebound) {
+                                    df2.set_max_drafts(S - 1);
+                                    rebound = df2.prepare(ver.tap_dev(), e);
+                                }
+                            }
+                            if (!rebound) {
+                                std::fprintf(stderr, "xestrata serve: %s could not take its own head (%s): the MTP "
+                                                     "stays\n", dfly2_mode ? "DFly2-KV" : "DFlash2", e.c_str());
                                 df2_drop(nullptr);
                                 keep = strata::spec::Drafter::Mtp;
                             }
@@ -12277,9 +13279,12 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                drafting_off = keep == strata::spec::Drafter::None;
-                if (keep == strata::spec::Drafter::Mtp && v.spec > 0 && v.spec != S_mtp) spec_cap = v.spec;
-                if (df2_loaded) {   // it stays: the prompt path's taps for the whole window
+                drafting_off = keep == strata::spec::Drafter::None && !loop_bypass_keeps_mtp;
+                if (((keep == strata::spec::Drafter::Mtp && v.spec != S_mtp) ||
+                     (keep == strata::spec::Drafter::Df2 && dfly2_mode && v.spec != S)) &&
+                    v.spec > 0)
+                    spec_cap = v.spec;
+                if (df2_loaded && !dfly2_mode) {   // it stays: the prompt path's taps for the whole window
                     std::string e;
                     if (!sp.set_tap_rows(2048, e)) {
                         std::fprintf(stderr, "xestrata serve: %s: DFlash2 released\n", e.c_str());
@@ -12289,89 +13294,180 @@ int main(int argc, char** argv) {
             } else if (df2_loaded) {
                 df2_drop("the measurement did not finish");
             }
+            restore_probe_vram();
             if (use_mtp) mtp.set_max_drafts(spec_cap > 0 ? std::min(S_mtp, spec_cap) - 1 : mtp_drafts0);
             if (!probe_usage.empty()) drive.d.usage = probe_usage;
             policy = strata::spec::DraftPolicy(S, 0.03, strata::core::spec_source_costs_default());
             policy.set_robust(spec_cost);
             policy_idle = strata::spec::DraftPolicy(S, 0.03, strata::core::spec_source_costs_default());
             policy_idle.set_robust(spec_cost);
+            policy_loop_bypass = strata::spec::DraftPolicy(S, 0.03, strata::core::spec_source_costs_default());
+            policy_loop_bypass.set_robust(spec_cost);
             policy_is_df2 = df2_loaded;
+            policy_is_loop_bypass = false;
             drafter_policy = strata::spec::DrafterPolicy();
             copy_hybrid_policy = strata::spec::DrafterPolicy::make_copy_hybrid_policy();
             hybrid_ctrl.reset_request();
             sfx.reset();
             std::fprintf(stderr, "xestrata serve: drafting: %s%s%s; VRAM free %lld MiB before the measurement, %lld with "
                                  "every drafter loaded, %lld now\n",
-                         df2_loaded ? "DFlash2"
-                         : use_mtp && !drafting_off ? "the MTP"
-                                                     : "no drafter",
+                         df2_loaded ? (dfly2_mode ? "DFly2-KV" : "DFlash2")
+                         : use_mtp && !drafting_off && !loop_drafting_off ? "the MTP"
+                         : loop_drafting_off ? "no drafter (looped) / MTP (effort-off)"
+                                             : "no drafter",
                          spec_cap > 0 ? (", window " + std::to_string(spec_cap)).c_str() : "",
                          drafting_off && use_mtp ? " (the MTP layer's K/V kept for the conversation cache)" : "",
                          (long long) (probe_free0 >> 20),
                          free_during, free_mib());
             o.spec_auto = false;
-            if (drafting_off) info_spec = 1;
+            if (drafting_off || loop_drafting_off) info_spec = 1;
             else if (spec_cap > 0) info_spec = spec_cap;
             announce();
             return true;
         };
+        const int64_t chunk_full = o.prefill_chunk;              // the loan's chunk with the whole cache
+        if (kvg.on && lend_first >= 0) {
+            kvg.max_top = [&]() -> int64_t {
+                const int64_t min_loan = std::min<int64_t>(xcache.slots(), lend_slots(256));
+                return std::max<int64_t>(kvg.top, xcache.slots() - min_loan);
+            };
+            kvg.on_top_changed = [&](int64_t new_top) {
+                const int64_t room = std::max<int64_t>(0, xcache.slots() - new_top);
+                int64_t c = chunk_full;
+                while (c > 256 && lend_slots(c) > room) c = std::max<int64_t>(256, c / 2 / 256 * 256);
+                o.prefill_chunk = c;
+                lend_first = (int32_t) new_top;
+            };
+        }
         {
-            const bool want_arms = probe_ok && !o.native_head_gguf.empty() &&
+            const bool want_arms = probe_ok && (is_mix || !o.native_head_gguf.empty()) &&
                 (o.draft == "auto" || o.spec_auto || (df2_loaded && static_mode < 0 && static_drafter.loaded()) ||
-                 (df2_loaded && S >= strata::kernels::kWindowMaxT && strata::core::wide_window() == strata::core::WideWindow::Auto));
+                 (df2_loaded && !dfly2_mode && S >= strata::kernels::kWindowMaxT && strata::core::wide_window() == strata::core::WideWindow::Auto));
             if (df2_deferred && want_arms) {
-                if (vram_profile.omit_aux_head_on_spill && (small_card_final || reserve_adapted)) {
+                // DFlash2 adds tap rings and prompt tap buffers on top of a tight card; DFly2-KV is Zero-KV and
+                // direct-gather (typically smaller than the MTP it replaces), so judge DFly2-KV by its net
+                // post-winner footprint rather than blocking it via DFlash2's auxiliary-head spill guard.
+                if (!dfly2_mode && vram_profile.omit_aux_head_on_spill && (small_card_final || reserve_adapted)) {
                     std::fprintf(stderr,
                                  "xestrata serve: tight VRAM profile: omitting optional auxiliary DFlash2 head to "
                                  "preserve expert cache headroom (XESTRATA_TIGHT_VRAM=0 overrides)\n");
                     df2_drop(nullptr);
                 } else {
-                // DFlash2 beside everything else, where the VRAM it takes leaves kProbeFreeMib free; its pack must be
+                // DFlash2 / DFly2-KV beside everything else, where the VRAM it takes leaves kProbeFreeMib free; its pack must be
                 // this model's
                 size_t fb = 0, tb = 0;
                 strata::gpu::mem_info(&fb, &tb);
                 probe_free0 = fb;
-                const uint64_t bind = native_head.loaded() ? df2.bind_bytes(native_head.row_bytes(), n_vocab, df2_vocab) : 0;
-                const int64_t left = (int64_t) fb - (int64_t) (df2_shape.bytes + bind) - (64ll << 20);
-                const bool fits_model = df2_shape.hidden == g.n_embd && df2_shape.vocab == n_vocab &&
-                                        *std::max_element(df2_shape.taps.begin(), df2_shape.taps.end()) < g.n_layers;
+                const uint64_t pack_bytes = dfly2_mode ? dfly2_shape.bytes : df2_shape.bytes;
+                const uint64_t bind = native_head.loaded()
+                                          ? (dfly2_mode ? dfly2.bind_bytes(native_head.row_bytes(), n_vocab, df2_vocab,
+                                                                           dfly2_shape.hidden)
+                                                        : df2.bind_bytes(native_head.row_bytes(), n_vocab, df2_vocab))
+                                          : 0;
+                const bool fits_model = dfly2_mode
+                                            ? (dfly2_shape.hidden == g.n_embd && dfly2_shape.vocab == n_vocab &&
+                                               dfly2_shape.n_head == g.n_head && dfly2_shape.n_kv == g.n_head_kv &&
+                                               dfly2_shape.head_dim == g.head_dim &&
+                                               *std::max_element(dfly2_shape.target_kv_layers.begin(),
+                                                                 dfly2_shape.target_kv_layers.end()) < g.n_layers)
+                                            : (df2_shape.hidden == g.n_embd && df2_shape.vocab == n_vocab &&
+                                               *std::max_element(df2_shape.taps.begin(), df2_shape.taps.end()) < g.n_layers);
                 std::string e;
-                // measured only where it could stay: the reserve still free beside it (probe_finish's rule), not less
-                // than the measurement's own room
+                // measured only where it could stay: for DFlash2, the reserve must stay free beside it; for DFly2-KV,
+                // releasing the MTP returns its VRAM so check post-winner headroom and temporarily borrow VMM chunks
+                // from the expert cache during the probe if the two drafters only need extra room while coexisting.
                 const int64_t keep_free = std::max<int64_t>(kProbeFreeMib, o.vram_reserve_mib);
+                const uint64_t mtp_reclaim =
+                    (dfly2_mode && use_mtp) ? mtp.releasable_vram_bytes(o.prompt_cache > 0) : 0;
+                const int64_t need_df = (int64_t) (pack_bytes + bind) + (dfly2_mode ? (16ll << 20) : (64ll << 20));
+                const int64_t post_keep =
+                    dfly2_mode ? std::max<int64_t>(kProbeFreeMib, std::min<int64_t>((int64_t) (fb >> 20), (int64_t) o.vram_reserve_mib))
+                               : keep_free;
+                const int64_t post_left = (int64_t) fb + (int64_t) mtp_reclaim - need_df;
+                // Reserve +48 MiB extra headroom during probe for capturing the wider verify window graph (T=8)
+                // beside both drafters without triggering mid-probe VRAM pressure.
+                const int64_t need_during = need_df + (dfly2_mode ? (48ll << 20) : 0) + (kProbeFreeMib << 20);
+                bool can_measure = fits_model && post_left >= (post_keep << 20);
                 if (!fits_model) {
-                    df2_drop("its pack is another model's (hidden size, vocabulary or taps)");
-                } else if (left < (keep_free << 20)) {
-                    std::fprintf(stderr, "xestrata serve: DFlash2 is not measured: %lld MiB of VRAM free, it takes about "
+                    df2_drop("its pack is another model's (hidden size, vocabulary or layers)");
+                } else if (!can_measure) {
+                    std::fprintf(stderr, "xestrata serve: %s is not measured: %lld MiB of VRAM free, it takes about "
                                          "%llu and %lld must stay free (the reserve: it could not stay): the MTP drafts\n",
-                                 (long long) (fb >> 20), (unsigned long long) ((df2_shape.bytes + bind) >> 20),
-                                 (long long) keep_free);
+                                 dfly2_mode ? "DFly2-KV" : "DFlash2", (long long) (fb >> 20),
+                                 (unsigned long long) ((pack_bytes + bind) >> 20), (long long) post_keep);
                     df2_drop(nullptr);
                 } else {
-                    const strata::core::OnDevice on_df2(0);
-                    if (!df2.load(o.draft_model, 0, e)) {
-                        std::fprintf(stderr, "xestrata serve: DFlash2 not loaded (%s): the MTP drafts\n", e.c_str());
+                    if (dfly2_mode && (int64_t) fb < need_during && kvg.on && !kvg.fresh_only &&
+                        xcache.vmm_range() != nullptr) {
+                        const uint64_t G = strata::core::vmm_granularity();
+                        if (G > 0) {
+                            const int64_t shortfall = need_during - (int64_t) fb;
+                            const int64_t want_chunks = (shortfall + (int64_t) G - 1) / (int64_t) G;
+                            const int64_t top_lim = kvg.max_top ? kvg.max_top() : kvg.top;
+                            const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.floor) + G - 1) / G);
+                            const int64_t c1 = (int64_t) (xcache.slot_offset(top_lim) / G);
+                            int64_t avail_chunks = (int64_t) kvg.spare.size();
+                            const strata::core::VmmRange& r = *xcache.vmm_range();
+                            for (int64_t c = c0; c < c1; ++c) avail_chunks += r.mapped(c) ? 1 : 0;
+                            if (want_chunks > 0 && want_chunks <= avail_chunks) {
+                                const int64_t vram_out0 = kvg.vram_out;
+                                if (kvg_ensure(0, [&] { strata::gpu::device_sync(); }, want_chunks)) {
+                                    probe_vram_borrowed = kvg.vram_out - vram_out0;
+                                    probe_vram_borrowed_bytes =
+                                        (uint64_t) std::max<int64_t>(0, probe_vram_borrowed) * G;
+                                    strata::gpu::mem_info(&fb, &tb);
+                                }
+                            }
+                        }
+                    }
+                    if (dfly2_mode && (int64_t) fb < need_during) {
+                        restore_probe_vram();
+                        std::fprintf(stderr, "xestrata serve: DFly2-KV is not measured: %lld MiB of VRAM free, needs "
+                                             "~%lld MiB beside the MTP during measurement: the MTP drafts\n",
+                                     (long long) (fb >> 20), (long long) (need_during >> 20));
                         df2_drop(nullptr);
                     } else {
-                        if (use_mtp && same_bytes(df2_vocab, o.mtp + "/" + mtp.vocab_file())) {
+                    const strata::core::OnDevice on_df2(0);
+                    const bool ok_load = dfly2_mode ? dfly2.load(o.draft_model, 0, e) : df2.load(o.draft_model, 0, e);
+                    if (!ok_load) {
+                        std::fprintf(stderr, "xestrata serve: %s not loaded (%s): the MTP drafts\n",
+                                     dfly2_mode ? "DFly2-KV" : "DFlash2", e.c_str());
+                        df2_drop(nullptr);
+                        restore_probe_vram();
+                    } else {
+                        // DFlash2 shares the MTP's gathered DraftSubset rows during probe; DFly2-KV gathers directly
+                        // from the native LM head via `dvocab_` (zero DraftSubset copy), so skipping share_head lets
+                        // probe_finish() release the MTP's 170 MiB subset too without reloading DFly2-KV.
+                        if (!dfly2_mode && use_mtp && same_bytes(df2_vocab, o.mtp + "/" + mtp.vocab_file())) {
                             const auto sh = mtp.shared_head();
                             if (sh.rows != nullptr) df2.share_head({sh.rows, sh.vocab_dev, sh.n, sh.type});
                         }
                         df2_loaded = true;
-                        if (!df2.bind(wt, g, &native_head, df2_vocab, e)) {
-                            std::fprintf(stderr, "xestrata serve: DFlash2: %s: the MTP drafts\n", e.c_str());
+                        const bool ok_bind = dfly2_mode ? dfly2.bind(wt, g, &native_head, df2_vocab, e)
+                                                        : df2.bind(wt, g, &native_head, df2_vocab, e);
+                        if (!ok_bind) {
+                            std::fprintf(stderr, "xestrata serve: %s: %s: the MTP drafts\n",
+                                         dfly2_mode ? "DFly2-KV" : "DFlash2", e.c_str());
                             df2_drop(nullptr);
-                        } else if (free_mib() < (long long) keep_free) {
+                            restore_probe_vram();
+                        } else if (!dfly2_mode && free_mib() < (long long) keep_free) {
                             df2_drop("less VRAM than the reserve is left free beside it: it could not stay");
-                        } else {
+                            restore_probe_vram();
+                        } else if (!dfly2_mode) {
                             df2.set_max_drafts(S - 1);
                             if (!df2.prepare(ver.tap_dev(), e)) {
                                 std::fprintf(stderr, "xestrata serve: DFlash2: %s: the MTP drafts\n", e.c_str());
                                 df2_drop(nullptr);
+                                restore_probe_vram();
                             } else if (free_mib() < (long long) kProbeFreeMib) {
                                 df2_drop("less VRAM is left free beside it than the measurement needs");
+                                restore_probe_vram();
                             }
+                        } else if (free_mib() < (long long) kProbeFreeMib) {
+                            df2_drop("less VRAM is left free beside it than the measurement needs");
+                            restore_probe_vram();
                         }
+                    }
                     }
                 }
                 }
@@ -12381,15 +13477,33 @@ int main(int argc, char** argv) {
             if (want_arms) {
                 probe_arms = strata::spec::DraftProbe::arms(use_mtp, df2_loaded, o.draft == "auto", S_mtp, o.spec_auto, S,
                                                              static_mode < 0 && static_drafter.loaded(),
-                                                             S < strata::kernels::kWindowMaxT ? 0 : strata::core::wide_window() == strata::core::WideWindow::On ? 1
+                                                             (dfly2_mode || S < strata::kernels::kWindowMaxT) ? 0
+                                                                 : strata::core::wide_window() == strata::core::WideWindow::On ? 1
                                                                  : strata::core::wide_window() == strata::core::WideWindow::Auto ? 2 : 0,
-                                                             static_mode == 1);
+                                                             static_mode == 1, /*dspark=*/false, /*dspark_spec=*/8,
+                                                             /*bdraft2=*/false, /*bdraft2_spec=*/8, /*bdraft_shead=*/false,
+                                                             /*df2_narrow_auto=*/dfly2_mode && o.spec_auto);
             }
             std::vector<int32_t> prompt;
             if (probe_arms.size() >= 2) {
                 try {
-                    const strata::GgufFile vf(o.native_head_gguf);
-                    prompt = strata::spec::probe_prompt(vf.string_array("tokenizer.ggml.tokens"));
+                    if (is_mix) {
+                        strata::rad::RadReader rd;
+                        std::string rerr;
+                        if (rd.open(o.native_preset, rerr) && rd.vocab()) {
+                            const auto& v = rd.vocab();
+                            std::vector<std::string> toks;
+                            toks.reserve(v.hdr->n_tokens);
+                            for (uint32_t i = 0; i < v.hdr->n_tokens; ++i) toks.emplace_back(rd.str(v.tok_text[i]));
+                            prompt = strata::spec::probe_prompt(toks);
+                        } else {
+                            std::fprintf(stderr, "xestrata serve: the drafters are not measured (MIX1 vocab: %s)\n",
+                                         rerr.c_str());
+                        }
+                    } else {
+                        const strata::GgufFile vf(o.native_head_gguf);
+                        prompt = strata::spec::probe_prompt(vf.string_array("tokenizer.ggml.tokens"));
+                    }
                 } catch (const std::exception& ex) {
                     std::fprintf(stderr, "xestrata serve: the drafters are not measured (the vocabulary: %s)\n", ex.what());
                 }
@@ -12400,6 +13514,16 @@ int main(int argc, char** argv) {
                 std::string ids;
                 for (size_t i = 0; i < prompt.size(); ++i) ids += (i ? "," : "") + std::to_string(prompt[i]);
                 const std::vector<int> plan = strata::spec::DraftProbe::plan((int) probe_arms.size());
+                // Warm up every distinct non-default drafter (e.g. DFly2-KV / DFlash2) before timed runs so one-time
+                // kernel auto-tuning, drafter graph captures, and wider verify window captures never skew arm 0 vs Df2.
+                for (size_t ai = 1; ai < probe_arms.size(); ++ai) {
+                    const strata::spec::ProbeArm& a = probe_arms[ai];
+                    if (a.drafter != strata::spec::Drafter::Df2) continue;
+                    probe_lines.push_back("GEN " + std::to_string(strata::spec::kProbeWarmTokens) + " ckpt=0 draft=" +
+                                          strata::spec::drafter_name(a.drafter) + " spec=" + std::to_string(a.spec) +
+                                          " probe=" + std::to_string(-(3 + (int) ai)) + " " + ids);
+                    break;
+                }
                 for (int k : plan) {
                     const strata::spec::ProbeArm& a = probe_arms[(size_t) std::max(k, 0)];
                     probe_lines.push_back("GEN " + std::to_string(k < 0 ? strata::spec::kProbeWarmTokens
@@ -12425,6 +13549,7 @@ int main(int argc, char** argv) {
             } else if (df2_for_probe && df2_loaded) {
                 // it was loaded to be measured and the measurement cannot run: the MTP, as without the pack
                 df2_drop("the drafters could not be measured");
+                restore_probe_vram();
             }
         }
         if (!probe_running) announce();
@@ -12432,9 +13557,9 @@ int main(int argc, char** argv) {
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
-        constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
+        const int64_t kImagePad = ss.ple.consts.image_token_id;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
-        std::vector<float> img_rows;
+        std::vector<strata::program::MediaBlock> req_media_blocks;
         std::vector<const float*> row_ptr;
         // ---- #533: VRAM <reserve_mib>, between requests, only with --vram-elastic.  It shrinks the expert cache
         // until that much VRAM is free for other programs, or grows it back towards its full size when more than that
@@ -12444,7 +13569,6 @@ int main(int argc, char** argv) {
         // A grow maps them again and puts each slot's expert back (or, when the adaptive tier already brought that
         // one back, the most-routed missing expert of the same layer).
         std::vector<std::pair<int32_t, int32_t>> vram_evicted;   // (residency index, slot) the shrinks took
-        const int64_t chunk_full = o.prefill_chunk;              // the loan's chunk with the whole cache
         auto relend = [&]() {   // the prompt path's loan: the end of the slots left, its chunk as large as fits
             if (lend_first < 0) return;
             const int64_t live = xcache.slots();
@@ -12454,19 +13578,6 @@ int main(int argc, char** argv) {
             o.prefill_chunk = c;
             lend_first = (int32_t) std::max<int64_t>(0, live - lend_slots(c));   // laid out again at the next loan
         };
-        if (kvg.on && lend_first >= 0) {
-            kvg.max_top = [&]() -> int64_t {
-                const int64_t min_loan = std::min<int64_t>(xcache.slots(), lend_slots(256));
-                return std::max<int64_t>(kvg.top, xcache.slots() - min_loan);
-            };
-            kvg.on_top_changed = [&](int64_t new_top) {
-                const int64_t room = std::max<int64_t>(0, xcache.slots() - new_top);
-                int64_t c = chunk_full;
-                while (c > 256 && lend_slots(c) > room) c = std::max<int64_t>(256, c / 2 / 256 * 256);
-                o.prefill_chunk = c;
-                lend_first = (int32_t) new_top;
-            };
-        }
         auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
             // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
             char* end = nullptr;
@@ -12574,7 +13685,7 @@ int main(int argc, char** argv) {
             return true;
         };
         auto vpr_tick = [&](bool at_start, const std::function<void()>& quiesce) -> bool {
-            if (!vpr.active()) return true;
+            if (!vpr.active() || probe_running) return true;
             size_t fb = 0, tb = 0;
             if (!strata::gpu::mem_info(&fb, &tb)) return true;
             const bool use_kvg = kvg.on && !kvg.fresh_only && strata::core::vmm_granularity() > 0;
@@ -12583,9 +13694,10 @@ int main(int argc, char** argv) {
             const auto act = vpr.tick(fb, has_shrunk, at_start);
             if (act == strata::core::VramPressureMonitor::Action::None) return true;
             if (use_kvg) {
+                const uint64_t vpr_unit =
+                    std::max<uint64_t>(strata::core::qsa_kv_elastic_unit_bytes(), 2ull << 20);
                 const int64_t step_chunks = std::max<int64_t>(
-                    1, static_cast<int64_t>((static_cast<uint64_t>(vpr.step_mib()) << 20) /
-                                            strata::core::vmm_granularity()));
+                    1, static_cast<int64_t>((static_cast<uint64_t>(vpr.step_mib()) << 20) / vpr_unit));
                 if (act == strata::core::VramPressureMonitor::Action::Shrink) {
                     if (kvg_ensure(0, quiesce, step_chunks)) vpr.note_shrink();
                 } else if (act == strata::core::VramPressureMonitor::Action::Grow) {
@@ -12631,6 +13743,9 @@ int main(int argc, char** argv) {
             std::vector<ConvCheckpoint> checks;
             int pen_n = 0;                 ///< its penalty window (0: none), so its rows get their own history
             int64_t reply0 = 0;            ///< where its reply began in `ids` (the penalty window's start)
+            strata::kernels::SamplerParams base_sp{};
+            strata::program::PhaseSampling phase_sampling{};
+            strata::program::SamplingPhase cur_phase = strata::program::SamplingPhase::Answer;
             // a prompt read that gave way to a waiting request (BYIELD): `ids` is the part read so far, and the same
             // request continues from it (the read goes on with the same chunks; `from0`: it had started at token 0)
             bool partial = false, partial_from0 = false;
@@ -12713,7 +13828,7 @@ int main(int argc, char** argv) {
                 slot_stages.push_back({bslot_ss[(size_t) b].get(), 0});
                 for (auto& stp : stages) slot_stages.push_back({stp->bslots[(size_t) b].get(), stp->dev});
             }
-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[(size_t) b], std::move(slot_stages),
+            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, 0, *bslot_ss[(size_t) b], std::move(slot_stages),
                            batch_mtp ? &slot_mtp[(size_t) b]->kv_state() : &mtp.kv_state(), false,
                            " from slot " + std::to_string(b), sl.disk_origin};
             try {
@@ -12918,7 +14033,9 @@ int main(int argc, char** argv) {
                 const int b = active[a], i = first[a];
                 const BSlot& sl = bs[(size_t) b];
                 const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
-                keep[(size_t) b] = batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
+                const bool phase_flip =
+                    batch_mtp && strata::program::step_phase(sl.phase_sampling, sl.cur_phase, tok[i + 1]) != sl.cur_phase;
+                keep[(size_t) b] = batch_mtp && !phase_flip && outb[i] == tok[i + 1] && !eos && !sl.stop &&
                                    sl.produced + 2 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + 3 <= o.max_context ? 2 : 1;
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
@@ -12983,8 +14100,15 @@ int main(int argc, char** argv) {
                         gr.stop();
                         break;
                     }
+                    sl.cur_phase = strata::program::step_phase(sl.phase_sampling, sl.cur_phase, y);
                     sl.x = y;
                     sl.p += 1;
+                }
+                if (sl.active && (sl.phase_sampling.active() || sl.base_sp.edt)) {
+                    const auto slot_sp = strata::program::resolve_phase_sampling(
+                        sl.base_sp, sl.phase_sampling, sl.cur_phase, gr.active(), sl.pen_n);
+                    ver.set_slot_sampling(b, slot_sp);
+                    if (batch_mtp && slot_mtp[(size_t) b]) slot_mtp[(size_t) b]->set_draft_sampling(slot_sp);
                 }
                 if (batch_mtp && sl.active) {   // the slot's next proposal from the rows it just kept
                     // the last stage's final rows (final_R_all follows the chain): on the drafter's GPU
@@ -13874,7 +14998,7 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         kept = disk_checks.size();
-                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
+                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, loop_cached};
                         strata::core::SavedConversation meta;
                         std::vector<strata::core::SessionKvSource> sources;
                         // the live running state comes off the device in one synchronous copy
@@ -13976,6 +15100,7 @@ int main(int argc, char** argv) {
                     checks = std::move(image.checkpoints);
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;
+                    loop_cached = image.loop_tag;
                     live_ok = true;
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones and idle slots go
                         cancel_checkpoints();
@@ -14000,6 +15125,103 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            if (strata::program::is_enc_command(line)) {
+                std::vector<std::pair<int32_t, int32_t>> vis_lent;
+                void* vis_temp_buf = nullptr;
+                auto vis_borrow = [&](const std::vector<uint64_t>& block_sizes,
+                                      std::vector<std::pair<uint8_t*, uint64_t>>& spans, void*& stream,
+                                      std::string& berr) -> bool {
+                    const strata::core::OnDevice on_main(0);
+                    if (!ver.wait_commit(berr)) return false;
+                    apply_pending(true);
+                    if (!adapt_tick(true)) {
+                        berr = "an adaptive refill failed";
+                        return false;
+                    }
+                    if (!strata::gpu::device_sync()) {
+                        berr = std::string("device sync failed: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    uint64_t total_need = 0;
+                    for (const uint64_t b : block_sizes) total_need += (b + 255u) & ~uint64_t(255u);
+                    if (xcache.slots() > 0 && d_res != nullptr && srcp != nullptr) {
+                        std::vector<uint8_t> in_ram;
+                        if (srcp == &src && src.complement_ready()) {
+                            in_ram.resize(host_res.size(), 0);
+                            for (size_t i = 0; i < host_res.size(); ++i) {
+                                const int64_t l = (int64_t) i / g.n_expert;
+                                in_ram[i] = src.resident_blob(l, (int64_t) i % g.n_expert) != nullptr ? 1 : 0;
+                            }
+                        }
+                        const size_t row0 = 0;
+                        const size_t row1 =
+                            stages.empty() ? host_res.size() : (size_t) (stages[0]->lb * g.n_expert);
+                        int64_t floor = strata::core::image_lend_floor_rows(host_res, in_ram, xcache.slots(),
+                                                                            row0, row1);
+                        if (kvg.on && xcache.vmm_range() != nullptr && kvg.lo < kvg.top)
+                            floor = std::max<int64_t>(floor, kvg.top);
+                        const int64_t first = strata::core::plan_vision_loan_slots(
+                            xcache.slots(), floor,
+                            [&](int64_t s, std::vector<std::pair<uint8_t*, uint64_t>>& sp) {
+                                xcache.collect_borrow_pieces(s, sp);
+                            },
+                            block_sizes, spans);
+                        if (first >= 0) {
+                            vis_lent.clear();
+                            for (size_t i = row0; i < row1; ++i) {
+                                if (host_res[i] >= first) {
+                                    vis_lent.emplace_back((int32_t) i, host_res[i]);
+                                    host_res[i] = strata::core::kNotResident;
+                                }
+                            }
+                            res_upload();
+                            stream = main_cs;
+                            return true;
+                        }
+                    }
+                    size_t free_b = 0, total_b = 0;
+                    if (strata::gpu::mem_info(&free_b, &total_b)) {
+                        const uint64_t reserve = std::max<uint64_t>(
+                            256ull << 20, o.vram_reserve_mib > 0 ? (uint64_t) o.vram_reserve_mib << 20 : 256ull << 20);
+                        if (total_need <= strata::core::max_alloc_bytes() && (uint64_t) free_b > reserve &&
+                            total_need <= (uint64_t) free_b - reserve) {
+                            void* tmp = nullptr;
+                            if (strata::gpu::alloc_device(&tmp, (size_t) total_need)) {
+                                vis_temp_buf = tmp;
+                                spans.emplace_back(static_cast<uint8_t*>(tmp), total_need);
+                                stream = main_cs;
+                                return true;
+                            }
+                        }
+                    }
+                    berr = "no_room: expert cache cannot lend enough slots for dynamic vision (" +
+                           std::to_string((unsigned long long) ((total_need + (1ull << 20) - 1) >> 20)) +
+                           " MiB needed)";
+                    return false;
+                };
+                auto vis_return = [&](std::string& rerr) -> bool {
+                    const strata::core::OnDevice on_main(0);
+                    if (vis_temp_buf != nullptr) {
+                        (void) strata::gpu::stream_sync(main_cs);
+                        strata::gpu::free(vis_temp_buf);
+                        vis_temp_buf = nullptr;
+                    }
+                    if (vis_lent.empty()) return true;
+                    std::vector<StagedFillItem> stage_items;
+                    stage_items.reserve(vis_lent.size());
+                    for (const auto& [i, slot] : vis_lent) stage_items.push_back({i / g.n_expert, i % g.n_expert, slot});
+                    const bool ok_refill = fill_slots_staged(xcache, stage_items, srcp, fill_tmp, rerr);
+                    if (ok_refill) {
+                        for (const auto& [i, slot] : vis_lent) host_res[(size_t) i] = slot;
+                        res_upload();
+                    }
+                    vis_lent.clear();
+                    return ok_refill;
+                };
+                strata::program::handle_enc_command(line, vision_dyn, vision_dyn_ready, o.vision_max_tokens,
+                                                    o.vision_min_tokens, g.n_embd, media_cache, vis_borrow, vis_return);
+                continue;
+            }
             const bool geni = bgen_rewritten ? bgen_img : (line.rfind("GENI ", 0) == 0);
             const bool is_gen = bgen_rewritten || geni || line.rfind("GEN ", 0) == 0;
             if (!is_gen) {
@@ -14016,18 +15238,14 @@ int main(int argc, char** argv) {
             uint64_t req_seed = 0;
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
             int req_penalty_last_n = 0;
+            int req_no_repeat_ngram = 0;
+            strata::program::PhaseSampling req_ps = o.phase_sampling;
+            bool req_edt = o.edt;
+            float req_edt_min = o.edt_min, req_edt_max = o.edt_max, req_edt_kref = o.edt_kref;
             int64_t req_pen_from = -1;   // pen_from=N: the request continues one whose reply began at token N
             std::string req_bias_text;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
-            // The Looped adapter's choices for this request (upstream 0703867d1; absent: the engine's start-up values).
-            // loop_passes=N: 1 (the stock single pass) or the passes the adapter was loaded with; loop_cd_omega=F:
-            // LoopCD-Hidden's weight (0 turns it off); loop_cd_thinking=0|1: LoopCD-Hidden only inside <think>.
-            const auto& req_la = strata::kernels::flash_loop::adapter();
-            int req_loop_passes = req_la.loaded() ? req_la.num_passes : 1;
-            bool req_loop_passes_set = false;
-            float req_loop_cd_omega = req_la.loaded() ? req_la.cd_omega : 0.0f;
-            bool req_loop_cd_thinking = req_la.loaded() ? req_la.cd_thinking : false;
             // ckpt=0: a one-shot call whose turn no later request extends.  No checkpoint at its last turn boundary
             // (so no split there) nor every --prompt-cache-every tokens, and its session is neither continued nor
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
@@ -14083,8 +15301,13 @@ int main(int argc, char** argv) {
             std::vector<int32_t> req_allowed;
             // route_prior=0|1: STRATA_ROUTE_PRIOR for this request (serve turns it off after a loop; absent: on as started)
             bool req_route_prior = true;
-            // script_table=, script_allow=, script_pending=: the script guard's (src/core/script_guard.cpp)
+            // script_table=, script_allow=, script_pending=, script_code=: the script guard's (src/core/script_guard.cpp)
             std::string req_script, req_script_allow, req_script_pending;
+            bool req_script_code = false;
+            const auto& la_req = strata::kernels::flash_loop::adapter();
+            int req_loop_passes = la_req.loaded() ? la_req.num_passes : 0;
+            float req_loop_cd_omega = la_req.loaded() ? la_req.cd_omega : o.loop_cd_omega;
+            bool req_loop_cd_thinking = la_req.loaded() ? la_req.cd_thinking : o.loop_cd_thinking;
             std::string emb_path;
             {   // GENI takes the same keys (#75: image requests were always greedy); its embedding file path is
                 // the first token without an = (strata/program/gen_keys.hpp, the two engines' one reader)
@@ -14107,42 +15330,39 @@ int main(int argc, char** argv) {
                 kf.seed = &req_seed;
                 kf.penalty_repeat = &req_penalty_repeat; kf.penalty_freq = &req_penalty_freq;
                 kf.penalty_present = &req_penalty_present; kf.penalty_last_n = &req_penalty_last_n;
+                kf.think_temperature = &req_ps.think_temperature;
+                kf.think_top_p = &req_ps.think_top_p;
+                kf.think_penalty_present = &req_ps.think_penalty_present;
+                kf.tool_temperature = &req_ps.tool_temperature;
+                kf.phase_think_ids = &req_ps.phase_think_ids;
+                kf.phase_ans_ids = &req_ps.phase_ans_ids;
+                kf.phase_tool_ids = &req_ps.phase_tool_ids;
+                kf.phase_end_ids = &req_ps.phase_end_ids;
+                kf.edt = &req_edt;
+                kf.edt_min = &req_edt_min;
+                kf.edt_max = &req_edt_max;
+                kf.edt_kref = &req_edt_kref;
+                kf.no_repeat_ngram_size = &req_no_repeat_ngram;
                 kf.pen_from = &req_pen_from;
                 kf.ckpt_int = &req_ckpt; kf.prefill = &req_prefill_only; kf.pin = &req_pin; kf.pin_clamp0 = true;
                 kf.logprobs = &req_logprobs; kf.grammar = &req_grammar;
                 kf.logit_bias = &req_bias_text; kf.logit_bias_present = &req_bias_present;
                 kf.script_table = &req_script; kf.script_allow = &req_script_allow; kf.script_pending = &req_script_pending;
+                kf.script_code = &req_script_code;
                 kf.cvec_int = &req_cvec; kf.aux_cpus_deferred = &req_aux_cpus;
-                kf.loop_passes = &req_loop_passes; kf.loop_passes_set = &req_loop_passes_set;
-                kf.loop_cd_omega = &req_loop_cd_omega; kf.loop_cd_thinking = &req_loop_cd_thinking;
                 kf.pcie_frac = &req_pcie_frac; kf.pcie_set = &req_pcie_set; kf.pcie_float = true;
                 kf.spec_min_p = &req_spec_min_p; kf.minp_rule = &req_minp_rule; kf.spec_float = true;
                 kf.route_prior = &req_route_prior;
                 kf.draft = &req_draft;
                 kf.spec_cap = &req_spec_cap;
+                kf.loop_passes = &req_loop_passes;
+                kf.loop_cd_omega = &req_loop_cd_omega;
+                kf.loop_cd_thinking = &req_loop_cd_thinking;
                 if (probe_running) kf.probe = &req_probe;   // (only the start's own lines carry it)
                 kf.allowed = &req_allowed; kf.img_keys = &req_img_keys;
                 kf.hold_n = &req_hold_n; kf.hold_id = &req_hold_id;   // hold=N:ID (the server's thinking budget)
                 strata::program::parse_gen_keys(endp, kf, geni, &emb_path);
             }
-            if (req_loop_passes_set) {
-                if (!req_la.loaded()) {
-                    if (req_loop_passes != 1) {
-                        std::printf("ERR loop_passes: the engine was started without a Looped adapter (only 1 is "
-                                    "valid, got %d)\n", req_loop_passes);
-                        continue;
-                    }
-                } else if (req_loop_passes != 1 && req_loop_passes != req_la.num_passes) {
-                    std::printf("ERR loop_passes: expected 1 (the stock single pass) or %d (the passes the Looped "
-                                "adapter was loaded with), got %d\n", req_la.num_passes, req_loop_passes);
-                    continue;
-                }
-            }
-            if (!std::isfinite(req_loop_cd_omega)) {
-                std::printf("ERR loop_cd_omega: expected a finite number\n");
-                continue;
-            }
-            if (!req_la.loaded() || req_loop_passes <= 1) req_loop_cd_omega = 0.0f;
             std::vector<float> req_bias;
             std::string bias_error;
             if (req_bias_present &&
@@ -14167,15 +15387,28 @@ int main(int argc, char** argv) {
             }
             static strata::core::ScriptGuard script;   // one request at a time (not with --batch), as the grammar
             script.stop();
+            std::vector<float> req_user_bias;
             if (!req_script.empty()) {
                 if (o.batch > 0) { std::printf("ERR script_table: continuous batching is not supported\n"); continue; }
-                if (!script.start(req_script, req_script_allow, req_script_pending, (int) n_vocab, err)) {
+                if (!script.start(req_script, req_script_allow, req_script_pending, (int) n_vocab, err, req_script_code)) {
                     std::printf("ERR %s\n", err.c_str());
                     continue;
                 }
+                req_user_bias = req_bias;
                 script.apply_bans(req_bias, (int) n_vocab);
                 grammar_rows.resize((size_t) win_rows * (size_t) script.words());
             }
+            strata::core::NoRepeatNgram no_repeat;
+            no_repeat.reset(req_no_repeat_ngram, (int) n_vocab);
+            if (no_repeat.active()) {
+                grammar_rows.resize(std::max(grammar_rows.size(), (size_t) win_rows * (size_t) no_repeat.words()));
+            }
+            auto refresh_script_bias = [&]() -> bool {
+                if (!script.consume_code_toggle()) return true;
+                req_bias = req_user_bias;
+                script.apply_bans(req_bias, (int) n_vocab);
+                return ver.set_logit_bias(req_bias, err) && (!pipe || ver_b.set_logit_bias(req_bias, err));
+            };
             std::vector<int64_t> ids;
             std::string pe;
             if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) ||
@@ -14184,9 +15417,17 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            const bool req_loop_bypass = la_req.loaded() && req_loop_passes == 1;
+            const int req_loop_passes_eff = la_req.loaded() ? (req_loop_bypass ? 1 : la_req.num_passes) : 1;
+            const uint64_t want_loop_tag =
+                strata::kernels::flash_loop::state_tag(req_loop_passes_eff, req_loop_cd_omega, req_loop_cd_thinking);
+            if (la_req.loaded() && req_loop_bypass != policy_is_loop_bypass) {
+                std::swap(policy, policy_loop_bypass);
+                policy_is_loop_bypass = req_loop_bypass;
+            }
             // --draft-costs: the drafters are settled once the start's measurement has run; with two drafters kept, the
             // requests swap their policies, and one table cannot follow both
-            if (!dc_tried && !probe_running) {
+            if (!dc_tried && !probe_running && !req_loop_bypass) {
                 dc_tried = true;
                 if (df2_loaded && use_mtp && mtp.loaded())
                     std::fprintf(stderr, "xestrata serve: draft costs: off, two drafters are kept (each request picks one)\n");
@@ -14194,14 +15435,15 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata serve: %s\n", dcosts.open(policy, o.draft_costs, strata::spec::draft_costs_key(
                                      argc, argv, strata::core::devices_key_text(), o.draft_costs_key)).c_str());
             }
-            dcosts.request_start();
+            if (!req_loop_bypass) dcosts.request_start();
             // --draft auto: this request's drafter (the draft= key, else --draft-rule, else the learned policy)
-            const bool req_off = req_draft == "off" || drafting_off;   // no drafter (the suffix lookup may propose)
+            const bool req_off = req_draft == "off" || drafting_off ||
+                                 (!req_loop_bypass && loop_drafting_off && req_draft != "mtp" && !probe_running);
             req_kind = strata::spec::DrafterPolicy::kind_of(ids.data(), n);
             if (df2_loaded) {
                 const std::string& d = !req_draft.empty() ? req_draft : o.draft_rule;
                 if (d == "mtp") req_df2 = false;
-                else if (d == "dflash2" || d == "df2" || d == "auto") req_df2 = true;
+                else if (d == "dflash2" || d == "df2" || d == "dfly2" || d == "auto") req_df2 = true;
                 else if (d != "off") req_df2 = drafter_policy.choose(req_kind, n, true) == strata::spec::DrafterPolicy::Df2;   // learn
                 if (!use_mtp || !mtp.loaded()) req_df2 = true;   // DFlash2 is the only drafter loaded
                 if (req_off) req_df2 = false;
@@ -14218,10 +15460,13 @@ int main(int argc, char** argv) {
             strata::spec::IntraRequestHybridSwitch intra_switch;
             if (intra_hybrid_on) intra_switch.reset(req_df2, g.n_expert > 0);
             const int64_t df2_short0 = df2.rounds_short, df2_wide0 = df2.rounds_wide;
-            const bool req_static = req_df2 && (probe_running && req_probe >= -1
-                ? probe_arms[(size_t) std::max(req_probe, 0)].static_table : static_selected);
-            const int req_block = probe_running && req_probe >= -1
-                ? probe_arms[(size_t) std::max(req_probe, 0)].block : block_selected;
+            const int probe_arm_i = req_probe <= -3 ? -(req_probe + 3) : std::max(req_probe, 0);
+            const bool probe_has_arm = probe_running && req_probe != -2 && probe_arm_i >= 0 &&
+                                       (size_t) probe_arm_i < probe_arms.size();
+            const bool req_static = req_df2 && (probe_has_arm
+                ? probe_arms[(size_t) probe_arm_i].static_table : static_selected);
+            const int req_block = probe_has_arm
+                ? probe_arms[(size_t) probe_arm_i].block : block_selected;
             strata::spec::DrafterPolicy block_policy(1.01, 1);
             Clock::time_point df2_started;
             const bool req_mtp = use_mtp && mtp.loaded() && !req_df2 && !req_off;   // the MTP drafts this request
@@ -14231,7 +15476,7 @@ int main(int argc, char** argv) {
             double last_neural_draft_ms = 0.0;
             std::vector<int32_t> copy64_buf((size_t) strata::spec::SuffixDrafter::kMaxCopyDrafts + 1, 0);
             // the windows this request checks: the measurement's arm, else the window the measurement kept
-            const int req_cap = req_spec_cap > 0 ? req_spec_cap : req_df2 ? 0 : spec_cap;
+            const int req_cap = req_spec_cap > 0 ? req_spec_cap : (req_df2 && !dfly2_mode) ? 0 : spec_cap;
             const int S_r = req_cap > 0 ? std::min(S, req_cap) : S, S_mtp_r = std::min(S_mtp, S_r);
             if (use_mtp && req_mtp)
                 mtp.set_max_drafts(req_cap > 0 ? S_mtp_r - 1 : mtp_drafts0);
@@ -14268,61 +15513,43 @@ int main(int argc, char** argv) {
                     mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
                 };
                 if (!geni) {
+                    req_media_blocks.clear();
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                 } else {
-                    struct Img { int64_t n, nx, ny; size_t off; };
-                    std::vector<Img> imgs;
-                    img_rows.clear();
-                    std::FILE* f = std::fopen(emb_path.c_str(), "rb");
-                    if (!f) ve = "cannot open " + emb_path;
-                    while (f && ve.empty()) {
-                        int32_t hdr[5];
-                        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-                        if (got == 0) break;
-                        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
-                            (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
-                            ve = "bad embeddings file (expected xestrata-vision records of width " +
-                                 std::to_string((long long) g.n_embd) + ")";
-                            break;
-                        }
-                        const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-                        img_rows.resize(off + cnt);
-                        if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-                        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
-                    }
-                    if (f) std::fclose(f);
+                    req_media_blocks.clear();
+                    (void) strata::program::read_geni_media_file(emb_path, g.n_embd, media_cache, req_media_blocks, ve);
                     int64_t p = 0, i = 0;
                     size_t k = 0;
                     while (ve.empty() && i < n) {
                         if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
-                        if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
-                        const Img& im = imgs[k++];
+                        if (k >= req_media_blocks.size()) { ve = "the prompt has more images than the embeddings file"; break; }
+                        const strata::program::MediaBlock& im = req_media_blocks[k++];
                         {   // what the conversation cache compares: a picture is its grid and its key (else embeddings)
-                            const int64_t grid[3] = {im.n, im.nx, im.ny};
+                            const int64_t grid[3] = {im.n_rows, im.nx, im.ny};
                             uint64_t h = fnv1a(grid, sizeof grid);
-                            if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
+                            if (req_img_keys.size() == req_media_blocks.size())   // #2228: the server's key for picture k
                                 h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
                             else
-                                h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
+                                h = fnv1a(im.rows->data(), im.rows->size() * sizeof(float), h);
                             req_imgs.push_back({i, h});
                         }
-                        for (int64_t j = 0; j < im.n && ve.empty(); ++j)
+                        for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j)
                             if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
-                                ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+                                ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n_rows) +
                                      " rows but fewer <|image_pad|> tokens";
-                        for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
+                        for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j) {
                             const int64_t y = j / im.nx, x = j % im.nx;
                             put(i + j, p, p + y, p + x);
-                            row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                            row_ptr[(size_t) (i + j)] = im.rows->data() + (size_t) j * (size_t) g.n_embd;
                         }
-                        i += im.n;
+                        i += im.n_rows;
                         p += std::max(im.nx, im.ny);
                     }
-                    if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
+                    if (ve.empty() && k != req_media_blocks.size()) ve = "the embeddings file has more images than the prompt";
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
-                tr("positions built", (long long) img_rows.size());
+                tr("positions built", (long long) req_media_blocks.size());
                 strata::gpu::device_sync();
                 tr("device idle");
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
@@ -14381,21 +15608,6 @@ int main(int argc, char** argv) {
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
-            // The Looped adapter for this request: the <think> state in front of a prompt position (for the windows),
-            // and each prompt position's LoopCD-Hidden weight (for the batched prompt read)
-            auto think_before = [&](int64_t pos) {
-                return req_la.loaded() ? strata::kernels::flash_loop::think_state_after(
-                                             ids.data(), std::min<int64_t>(pos, (int64_t) ids.size()),
-                                             req_la.think_start_id, req_la.think_end_id, false)
-                                       : false;
-            };
-            if (req_la.loaded()) {
-                auto omega = std::make_shared<std::vector<float>>(ids.size(), 0.0f);
-                strata::kernels::flash_loop::cd_fill_omega(ids.data(), (int64_t) ids.size(), req_loop_cd_omega,
-                                                           req_loop_cd_thinking, req_la.think_start_id,
-                                                           req_la.think_end_id, false, omega->data());
-                sp.set_loop_request(req_loop_passes == 1, omega);
-            }
             // the last request's final commit may still run on the verifier's queue (set_commit_async): everything
             // below reads, restores or zeroes the session from other queues and the host
             if (!ver.wait_commit(err)) {
@@ -14461,9 +15673,9 @@ int main(int argc, char** argv) {
             session_draft_ring = 0;
             bool from_live = false;
             int64_t newest_ckpt = 0;   // the live session's last checkpoint (its last prompt's end)
-            // the live session and the checkpoints were read with the control vector one way: a switch reads the
-            // prompt again from the start (or from a parked conversation read the other way)
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
+            // the live session and the checkpoints were read with the control vector and loop mode one way: a switch
+            // reads the prompt again from the start (or from a parked conversation read the other way)
+            if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_tag == loop_cached) {
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks) {
                     if (!c.reply) newest_ckpt = std::max(newest_ckpt, (int64_t) c.ids.size());
@@ -14535,19 +15747,25 @@ int main(int argc, char** argv) {
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
                 }
             }
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_tag);
             std::optional<strata::core::SavedConversation> incoming;
             int64_t in_tokens = 0;
             bool in_live = false;
             const char* in_source = "ram";
             // --conversation-save: a file goes further than the live session and every parked conversation
-            const auto saved = disk.enabled() ? disk.best(ids, req_imgs, want_cvec)
+            const auto saved = disk.enabled() ? disk.best(ids, req_imgs, want_cvec, want_loop_tag)
                                               : strata::core::ConversationDisk::Match{};
             if (saved.tokens > std::max(resume, slot_tokens) && saved.tokens > parked.tokens) {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
-                const size_t need = disk.load_bytes(saved.index);
-                if (!strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need,
-                                                             floor)) {
+                const size_t need = disk.load_bytes(saved);
+                bool mem_ok = strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need,
+                                                                      floor);
+                if (!mem_ok && !saved.queued && disk.queued_bytes() > 0) {
+                    disk.flush();
+                    strata::core::release_free_heap();
+                    mem_ok = strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, floor);
+                }
+                if (!mem_ok) {
                     std::fprintf(stderr, "xestrata serve: conversation save: skip reading %zu MiB (physical RAM "
                                          "admission)\n", need >> 20);
                 } else {
@@ -14555,15 +15773,17 @@ int main(int argc, char** argv) {
                     std::string de;
                     try {
                         strata::core::SavedConversation image;
-                        if (disk.load(saved.index, image, de)) {
-                            disk.touch(saved.index);
-                            image.disk_origin = disk.origin(disk.size() - 1);
+                        if (disk.load(saved, image, de)) {
+                            disk.touch(saved);
+                            image.disk_origin = disk.origin(saved);
+                            const size_t loaded_bytes = image.bytes();
                             incoming.emplace(std::move(image));
                             in_tokens = saved.tokens;
                             in_live = saved.live;
-                            in_source = "disk";
-                            std::fprintf(stderr, "xestrata serve: conversation save: read %zu MiB in %.1f ms\n",
-                                         need >> 20,
+                            in_source = saved.queued ? "disk-queue" : "disk";
+                            std::fprintf(stderr, "xestrata serve: conversation save: %s %zu MiB in %.1f ms\n",
+                                         saved.queued && need == 0 ? "reclaimed queued" : "read",
+                                         (need > 0 ? need : loaded_bytes) >> 20,
                                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                         } else {
                             std::fprintf(stderr, "xestrata serve: conversation save: %s\n", de.c_str());
@@ -14620,7 +15840,8 @@ int main(int argc, char** argv) {
             // it still holds this conversation's prefix, and re-parking writes the whole snapshot only for the next
             // turn to drop it again.  0 (the default) parks every turn, as before.
             const size_t park_held = o.conversation_cache_park_gain > 0
-                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
+                                         ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached,
+                                                                              loop_cached)
                                          : 0;
             const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
                                     (int64_t) live.size() >= (int64_t) park_held + o.conversation_cache_park_gain;
@@ -14632,7 +15853,8 @@ int main(int argc, char** argv) {
                 ~ParkDrops() { f = nullptr; }
             } park_drops_reset{park_drops};
             if (park_async_env()) {
-                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached;
+                const bool drops_all = incoming.has_value() || borrow || slot_source >= 0 || want_cvec != cvec_cached ||
+                                       want_loop_tag != loop_cached;
                 park_drops = [&, drops_all](const ConvCheckpoint& c) {
                     return drops_all || (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
                 };
@@ -14772,6 +15994,7 @@ int main(int argc, char** argv) {
                     live_imgs = donor->live.imgs;
                 }
                 cvec_cached = donor->cvec;
+                loop_cached = donor->loop_tag;
                 live_origin = donor->disk_origin;
                 resume = parked.tokens;
                 restored_draft_ring = parked.tokens;
@@ -14812,12 +16035,13 @@ int main(int argc, char** argv) {
                 live_imgs = std::move(incoming->live.imgs);
                 checks = std::move(incoming->checkpoints);
                 cvec_cached = incoming->cvec;
+                loop_cached = incoming->loop_tag;
                 resume = in_tokens;
                 restored_draft_ring = (int64_t) live.size();
                 from_live = in_live;
                 // (a layer split captures in full: its K/V is copied from several devices)
                 if (strata::env_get("SNAPSHOT_FULL_CAPTURE") == nullptr && conv_stages.empty())
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), live, live_imgs);
+                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), live, live_imgs, loop_cached);
                 incoming.reset();   // the running state and checkpoint copies are not needed any more
                 std::fprintf(stderr, "xestrata serve: conversation cache: restored %lld tokens (%s, from %s) in %.1f ms; "
                                      "parked=%zu bytes=%zu\n",
@@ -14826,10 +16050,11 @@ int main(int argc, char** argv) {
                              conversations.size(), conversations.bytes());
             }
             if (resume == 0) live_origin.reset();
-            if (want_cvec != cvec_cached) {
+            if (want_cvec != cvec_cached || want_loop_tag != loop_cached) {
                 live_ok = false;
                 checks.clear();
                 cvec_cached = want_cvec;
+                loop_cached = want_loop_tag;
             }
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
@@ -14917,7 +16142,7 @@ int main(int argc, char** argv) {
             // The snapshot restore already filled the ring. A rewind, however, may need older blocks.
             if (use_mtp && resume > 0 && reread_to <= 0 &&
                 (!strata::core::mtp_kv_snap_enabled() || resume != restored_draft_ring)) mtp.kv_restore(resume);
-            if (df2_loaded) {
+            if (df2_loaded && !dfly2_mode) {
                 // the ring goes on from the live conversation, or starts over (a parked or edited one)
                 bool cold = false;
                 const std::vector<int32_t> ids32(ids.begin(), ids.end());
@@ -15142,9 +16367,6 @@ int main(int argc, char** argv) {
                 // overlaps there)
                 if (pipe && n_stages == 2 && pl_pw >= 1 && strata::env_get("LOGPOS") == nullptr)
                     return read_windows_pl(a, b, e);
-                if (req_la.loaded() &&
-                    !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(a), e))
-                    return false;
                 // every token is committed and the picks are discarded: no head sampling (see set_head_sampling)
                 struct NoHeadSampling {
                     strata::core::Verifier& v;
@@ -15186,7 +16408,7 @@ int main(int argc, char** argv) {
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && mtp.loaded() && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)))
                         return false;
-                    if (df2_loaded) {
+                    if (df2_loaded && !dfly2_mode) {
                         if (!df2.context(ver.tap_dev(), T, q, e)) return false;
                         df2.note_rows(win.data(), T, q);
                     }
@@ -15511,12 +16733,37 @@ int main(int argc, char** argv) {
             req_sp.penalty_repeat = req_penalty_repeat;
             req_sp.penalty_freq = req_penalty_freq;
             req_sp.penalty_present = req_penalty_present;
+            req_sp.edt = req_edt;
+            req_sp.edt_min = req_edt_min;
+            req_sp.edt_max = req_edt_max;
+            req_sp.edt_kref = req_edt_kref;
             req_sp.counter = 0;
+            const strata::kernels::SamplerParams req_base_sp = req_sp;
+            const int max_pen_n = strata::program::max_phase_penalty_last_n(req_base_sp, req_ps);
+            const int hist_n = std::min(max_pen_n, kPenaltyWindowCap);
+            strata::program::SamplingPhase cur_phase =
+                strata::program::phase_after_tokens(req_ps, ids.data(), (size_t) n);
+            req_sp = strata::program::resolve_phase_sampling(req_base_sp, req_ps, cur_phase, !req_grammar.empty(),
+                                                             hist_n);
             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err)) ||
                 !ver.set_allowed(nullptr, 0, err) ||   // a grammar's masks are set window by window
                 !ver.set_route_prior(req_route_prior, err) || (pipe && !ver_b.set_route_prior(req_route_prior, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
+            }
+            if (la_req.loaded()) {
+                const bool resumed_think = read_from > 0 && !req_loop_bypass
+                    ? strata::kernels::flash_loop::think_state_after(
+                          ids.data(), read_from, la_req.think_start_id, la_req.think_end_id, false)
+                    : false;
+                sp.set_loop_request(req_loop_passes_eff, req_loop_cd_omega, req_loop_cd_thinking, resumed_think);
+                if (!ver.set_loop_request(req_loop_passes_eff, req_loop_cd_omega, req_loop_cd_thinking, resumed_think,
+                                          err) ||
+                    (pipe && !ver_b.set_loop_request(req_loop_passes_eff, req_loop_cd_omega, req_loop_cd_thinking,
+                                                     resumed_think, err))) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
             }
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
@@ -15525,6 +16772,10 @@ int main(int argc, char** argv) {
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0, spec_cost, S, req_spec_min_p);
+            if (df2_loaded) {
+                if (dfly2_mode) dfly2.set_draft_sampling(req_sp, o.coupled_draft);
+                else df2.set_draft_sampling(req_sp, o.coupled_draft);
+            }
             {   // aux_cpus=0|1: where the non-pool, non-host threads run for this request (-1 = the start-up --aux-cpus); moves
                 // threads only.  An enabled placement is swept at every request: it catches threads created since.
                 static const bool aux_start = strata::aux_cpus::enabled();
@@ -15544,7 +16795,6 @@ int main(int argc, char** argv) {
                                            : (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
                                                ? drive.d.pcie_num : pcie_num_of(stages[(size_t) st - 1]->pcie_frac);
             if (pipe) for (int st = 0; st < split_drive.n; ++st) split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
-            const int hist_n = std::min(req_sp.penalty_last_n, kPenaltyWindowCap);
             // #4590: the penalties count the tokens this reply has written, not the prompt's last ones (a task's own
             // numbers or a quoted earlier answer were penalised just for being there).  Older assistant turns inside
             // the prompt are not counted either.  XESTRATA_PENALTY_PROMPT=1 keeps the old window (prompt + reply);
@@ -15611,6 +16861,7 @@ int main(int argc, char** argv) {
                 for (int64_t i = 0; i < req_head; ++i) want_head_ids[(size_t) i] = (int32_t) ids[(size_t) i];
                 const strata::core::SavedConversation* cur_head = conversations.head();
                 const bool have_head = cur_head != nullptr && cur_head->cvec == cvec_cached &&
+                    cur_head->loop_tag == loop_cached &&
                     strata::core::conversation_covers(cur_head->live, want_head_ids, {});
                 if (!have_head && req_head >= read_from) head_at = req_head;
             }
@@ -15620,7 +16871,7 @@ int main(int argc, char** argv) {
                 for (int64_t i = 0; i < L; ++i) hids[(size_t) i] = (int32_t) ids[(size_t) i];
                 const std::vector<ImgKey> himgs;
                 const std::vector<ConvCheckpoint> hchecks;
-                const strata::core::ConversationView hview{hids, himgs, hchecks, cvec_cached};
+                const strata::core::ConversationView hview{hids, himgs, hchecks, cvec_cached, loop_cached};
                 size_t hest = 0;
                 std::string herr;
                 if (!strata::core::conversation_snapshot_bytes(hview, ss, g, mtp.kv_state(), hest, herr)) return;
@@ -15637,14 +16888,26 @@ int main(int argc, char** argv) {
                 save_evicted();
                 if (stored)
                     std::fprintf(stderr, "xestrata serve: conversation cache: protected head %lld tokens (%zu MiB); "
-                                         "parked=%zu bytes=%zu\n",
-                                 (long long) L, hbytes >> 20, conversations.size(), conversations.bytes());
+                                         "parked=%zu bytes=%zu locked_bytes=%zu\n",
+                                 (long long) L, hbytes >> 20, conversations.size(), conversations.bytes(),
+                                 conversations.locked_bytes());
             };
-            std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
+            // Visual prefix checkpoints: save right before the final image (when 2+ images are present, so replacing
+            // the final image reuses all earlier images) and right after the final image's pad run (so re-querying
+            // the same images reuses every image).
+            int64_t media_prefix_at = -1;
+            int64_t media_at = -1;
+            if (o.prompt_cache > 0 && req_ckpt && !req_imgs.empty()) {
+                const int64_t mfloor = std::max(resume, root_at);
+                const int64_t mbelow = turn_at > 0 ? turn_at : n - 1;
+                media_prefix_at = strata::program::media_prefix_boundary(req_imgs, mfloor, mbelow);
+                const int64_t mend = strata::program::media_end_boundary(req_imgs, ids, kImagePad, -1);
+                if (mend > mfloor && mend < mbelow) media_at = mend;
+            }
+            std::vector<int64_t> cuts = {reread_to, root_at, media_prefix_at, media_at, message_at, turn_at, n - 1};
             if (pin_at >= 0) cuts.push_back(pin_at);
             if (head_at > read_from) cuts.push_back(head_at);
-            if (pin_at >= 0 || head_at > read_from)
-                std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
+            std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             if (head_at == read_from && head_at > 0) save_head_at(head_at);
             int64_t at = read_from;
             int64_t bat_tokens = 0;   // this request's batched parts, for sr_cost: their tokens and ms (lend, refill)
@@ -15665,6 +16928,16 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 const auto tsp = Clock::now();
+                if (la_req.loaded() && !req_loop_bypass) {
+                    const bool at_think = strata::kernels::flash_loop::think_state_after(
+                        ids.data(), at, la_req.think_start_id, la_req.think_end_id, false);
+                    if (win) {
+                        ver.set_loop_cd_in_thinking(at_think);
+                        if (pipe) ver_b.set_loop_cd_in_thinking(at_think);
+                    } else {
+                        sp.set_loop_request(req_loop_passes_eff, req_loop_cd_omega, req_loop_cd_thinking, at_think);
+                    }
+                }
                 const bool sp_ok = win ? read_windows(at, to, err) : read_part(at, to, err);
                 {
                     const auto now = Clock::now();
@@ -15700,8 +16973,10 @@ int main(int argc, char** argv) {
                 }
                 at = to;
                 // Freeze precisely at the cut; the checkpoint is available for a later request without delaying DONE.
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {
+                if ((to == turn_at || to == root_at || to == message_at || to == pin_at ||
+                     to == media_prefix_at || to == media_at) &&
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at &&
+                                   to != media_prefix_at && to != media_at)) {
                     if (!checkpoint_failure_is_survivable()) {   // upstream #3350: only an unwell device ends the request
                         std::printf("ERR saving a conversation checkpoint failed\n");
                         return 1;
@@ -15746,6 +17021,12 @@ int main(int argc, char** argv) {
             // the verify windows: the first holds the last prompt token alone
             int64_t p = n - 1;
             int32_t x = (int32_t) ids[(size_t) (n - 1)];
+            if (la_req.loaded() && !req_loop_bypass) {
+                const bool prompt_think = strata::kernels::flash_loop::think_state_after(
+                    ids.data(), n - 1, la_req.think_start_id, la_req.think_end_id, false);
+                ver.set_loop_cd_in_thinking(prompt_think);
+                if (pipe) ver_b.set_loop_cd_in_thinking(prompt_think);
+            }
             // (the drafter writes max_t - 1 drafts: 8 rows with --pipeline-windows 2)
             const size_t DS = (size_t) std::max(S, use_mtp ? mtp.max_t() : 0);
             std::vector<int32_t> drafts(DS, 0), window((size_t) S), outv((size_t) S);
@@ -15787,6 +17068,9 @@ int main(int argc, char** argv) {
             auto source_policy = policy;
             strata::core::MtpDrafter::DraftResult generation;
             strata::core::gated::Packet proposal;   // immutable through the synchronous verifier call
+            if (no_repeat.active()) {
+                for (int64_t i = 0; i < n - 1; ++i) no_repeat.append((int32_t) ids[(size_t) i]);
+            }
             bool first_window = true;
             int df2_width = strata::kernels::kVerifyNarrowT;
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
@@ -15899,6 +17183,8 @@ int main(int argc, char** argv) {
                                   : mtp.coupled() ? "coupled draft sampling"
                                   : req_logprobs >= 0 ? "log-probabilities"
                                   : grammar.active() ? "a grammar"
+                                  : no_repeat.active() ? "no_repeat_ngram_size"
+                                  : req_ps.active() ? "phase-linked sampling"
                                   : o.lookup_chain > 0 ? "--lookup-chain" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
@@ -16430,6 +17716,7 @@ int main(int argc, char** argv) {
                         script.commit(outp.data() + i, 1);   // (these windows run with no mask; serve's rewind is left)
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
+                    if (!refresh_script_bias()) return die(err);
                     std::fflush(stdout);
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
@@ -16620,12 +17907,7 @@ int main(int argc, char** argv) {
             // at the request's start chooses it (below).  Copy's hybrid, EditCopy and the rounds Copy preempts look at
             // the drafts and learn within the request, so they stay with the greedy and exact-match windows.
             const bool probabilistic = req_mtp && mtp.prob();
-            // the Looped adapter's choices for the answer's windows (the prompt's windows set them in read_windows)
-            if (req_la.loaded() && !pl_ran && !cancelled &&
-                !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(p), err)) {
-                std::printf("ERR %s\n", err.c_str());
-                return 1;
-            }
+            const bool all_resident_now = count_gpu_held() == g.n_layers * g.n_expert;
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -16642,6 +17924,7 @@ int main(int argc, char** argv) {
                 strata::spec::SuffixDrafter::CopyProposal copy_prop;
                 strata::spec::HybridDraftController::Decision hdec;
                 bool used_hybrid_copy = false;
+                const int S_req = (dfly2_mode && req_cap > 0) ? S_r : S;   // a DFly2-KV request's spec=N caps its windows
                 if (gated_proposal) {
                     const int room = (int) std::min<int64_t>(S, o.max_context - p);
                     source_policy.apply_costs(p);   // held round times whose draws are all committed now
@@ -16673,7 +17956,30 @@ int main(int argc, char** argv) {
                     const int df2_cap = std::min(S_r, df2_width);
                     int valid_df2 = 0;
                     while (valid_df2 < df2_cap - 1 && drafts[(size_t) valid_df2] >= 0) ++valid_df2;
-                    T = strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf);
+                    if (dfly2_mode && o.draft_conf <= 0.0) {
+                        // DFly2-KV reports true full/subset-vocab probabilities (unlike DFlash2's top-16 softmax),
+                        // so size its verify window with DraftPolicy's calibrated cost-aware rule unless --draft-conf
+                        // was explicitly set.
+                        if (!req_minp_rule) {
+                            T = policy.mtp_window(dprob.data(), valid_df2 + 1);
+                        } else if (req_spec_min_p > 0.0) {
+                            T = 1;
+                            while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
+                        } else {
+                            T = valid_df2 + 1;
+                        }
+                    } else if (!dfly2_mode && o.draft_conf <= 0.0 && !static_window) {
+                        if (!req_minp_rule) {
+                            T = policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
+                        } else if (req_spec_min_p > 0.0) {
+                            T = 1;
+                            while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
+                        } else {
+                            T = valid_df2 + 1;
+                        }
+                    } else {
+                        T = strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf);   // DFlash2's confidence cut + GPU path cutoff
+                    }
                 } else if (neural_ran_this_round && cur_mtp && spec_cost && !first_window) {
                     // STRATA_SPEC_PROB judges the MTP drafts against q (set_spec_q below): the window must not offer a
                     // draft for what the drafts after it turned out to be, so it is the prefix each step kept
@@ -16707,7 +18013,7 @@ int main(int argc, char** argv) {
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                 hdec.window_rows = T;
                 if (copy_edit_on && !first_window && !probabilistic) {
-                    ce = copy_edit.propose(S - 1, strata::spec::kWideCopyMaxTokens - 1);
+                    ce = copy_edit.propose(S_req - 1, strata::spec::kWideCopyMaxTokens - 1);
                 }
                 if (o.suffix_draft > 0 && !first_window) {
                     copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
@@ -16768,7 +18074,7 @@ int main(int argc, char** argv) {
                         int cand_k = k;
                         int cand_m = sfx_match;
                         if (!ce.tokens.empty() && (ce.is_edit || ce.match_len > sfx_match || k == 0)) {
-                            cand_k = std::min((int) ce.tokens.size(), S - 1);
+                            cand_k = std::min((int) ce.tokens.size(), S_req - 1);
                             std::copy_n(ce.tokens.begin(), cand_k, sbuf.begin());
                             cand_m = ce.match_len;
                             used_ce = true;
@@ -16776,7 +18082,7 @@ int main(int argc, char** argv) {
                         if (cand_k > 0 && (ce.is_edit || (!cur_mtp && !cur_df2) || !neural_ran_this_round ||
                                            sbuf[0] == drafts[0])) {
                             if (ce.is_edit) {
-                                T = std::min(S, cand_k + 1);
+                                T = std::min(S_req, cand_k + 1);
                                 from_sfx = true;
                                 sfx_match = cand_m;
                             } else {
@@ -16788,11 +18094,11 @@ int main(int argc, char** argv) {
                 } else if (copy_edit_on && !first_window && !ce.tokens.empty() &&
                            (ce.is_edit || (!cur_mtp && !cur_df2) || !neural_ran_this_round ||
                             ce.tokens[0] == drafts[0])) {
-                    const int cand_k = std::min((int) ce.tokens.size(), S - 1);
+                    const int cand_k = std::min((int) ce.tokens.size(), S_req - 1);
                     std::copy_n(ce.tokens.begin(), cand_k, sbuf.begin());
                     used_ce = true;
                     if (ce.is_edit) {
-                        T = std::min(S, cand_k + 1);
+                        T = std::min(S_req, cand_k + 1);
                         from_sfx = true;
                         sfx_match = ce.match_len;
                     } else {
@@ -16803,11 +18109,11 @@ int main(int argc, char** argv) {
                 }
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
+                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S_req) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
-                                                                 std::min(o.lookup_chain, S - T), o.lookup_chain_min,
+                                                                 std::min(o.lookup_chain, S_req - T), o.lookup_chain_min,
                                                                  cbuf.data(), &cm, &csrc);
                     // the policy keeps the chained tokens that pay at this machine's measured window costs
                     if (chain_n > 0 && !chain_fixed) {
@@ -16816,11 +18122,11 @@ int main(int argc, char** argv) {
                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
                     }
                 }
-                if (ngram_on && chain_n == 0 && !first_window && !from_sfx && T < S) {
-                    chain_n = ngram_chain.propose_after(drafts.data(), T - 1, std::min(o.ngram_chain, S - T),
+                if (ngram_on && chain_n == 0 && !first_window && !from_sfx && T < S_req) {
+                    chain_n = ngram_chain.propose_after(drafts.data(), T - 1, std::min(o.ngram_chain, S_req - T),
                                                         cbuf.data(), &cm);
                 }
-                if (adapt_period > 0 && adapt_cuts_windows()) {   // the window ends at the adaptive tier's next position
+                if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit, all_resident_now)) {   // the window ends at the adaptive tier's next position
                     const int lim = (int) std::min<int64_t>(S, (p / adapt_period + 1) * adapt_period - p);
                     T = std::min(T, lim);
                     chain_n = std::max(0, std::min(chain_n, lim - T));
@@ -16848,6 +18154,12 @@ int main(int argc, char** argv) {
                 // token are not committed anyway - `a` stops at the first one below)
                 if (cur_mtp && !gated_proposal && strata::core::mtp_kv_snap_enabled()) {
                     T = strata::spec::verify_stop_cutoff(window.data(), T, o.eos_ids);
+                    T_mtp = std::min(T_mtp, T);
+                    chain_n = T - T_mtp;
+                }
+                const auto pcut = strata::program::cut_window_at_phase(req_ps, cur_phase, window.data(), T);
+                if (pcut.T < T) {
+                    T = pcut.T;
                     T_mtp = std::min(T_mtp, T);
                     chain_n = T - T_mtp;
                 }
@@ -16911,10 +18223,22 @@ int main(int argc, char** argv) {
                 // out what would complete a banned character the rows are in the middle of (most windows: none)
                 bool masked = grammar.active();
                 if (script.active()) masked = script.fill(window.data(), T, grammar_rows.data(), masked) || masked;
-                if (masked || script.active()) {
+                if (no_repeat.active()) masked = no_repeat.fill(window.data(), T, grammar_rows.data(), masked) || masked;
+                if (masked || script.active() || no_repeat.active()) {
                     if (!ver.set_allowed(masked ? grammar_rows.data() : nullptr, T, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
+                    }
+                }
+                if (req_ps.active() || req_base_sp.edt) {
+                    req_sp = strata::program::resolve_phase_sampling(req_base_sp, req_ps, cur_phase, grammar.active(),
+                                                                     hist_n);
+                    ver.set_sampling(req_sp);
+                    if (pcut.split_bonus) {
+                        const auto bonus_sp = strata::program::resolve_phase_sampling(
+                            req_base_sp, req_ps, pcut.bonus_phase, grammar.active(), hist_n);
+                        if (!strata::program::same_phase_sampling(req_sp, bonus_sp))
+                            ver.set_bonus_sampling(&bonus_sp);
                     }
                 }
                 tr("window", p, T);
@@ -16925,20 +18249,66 @@ int main(int argc, char** argv) {
                 // given before each run below (a run clears them)
                 const auto decode_pool_fn = req_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
-                // Multi-branch / multi-level speculative tree (omega mode): when greedy & unmasked & resident, pack
-                // primary drafts + CopyIndex/EditCopy divergence + online n-gram alternatives into one ancestor-masked
-                // parallel tree verify pass.  (GEN hold=N:ID: its rows stop at the hold as a window's do, cap_now)
+                // Multi-branch / multi-level speculative tree (omega mode): pack primary drafts + alternatives into
+                // one ancestor-masked parallel tree verify pass. Under temperature sampling (T > 0), build a
+                // Plackett-Luce sibling tree from MTP draft distributions and verify via Traversal Verification.
+                // (GEN hold=N:ID: its rows stop at the hold as a window's do, cap_now)
                 strata::spec::SpecTree omega_tree;
                 strata::spec::SpecTree::WalkResult omega_walk;
                 bool ran_tree = false;
-                if (T == full_T && !first_window && !from_sfx && !masked && !script.active() && req_logprobs < 0 && fol == nullptr &&
-                    hist_n == 0 && req_sp.greedy && strata::spec::OmegaTreeBuilder::enabled() &&
-                    ver.tree_verify_supported() && p + 2 <= o.max_context && cap_now() - produced_n > 1) {
+                // (not a probabilistic window, STRATA_SPEC_PROB: its drafts are judged against q by rejection sampling,
+                // and a gated proposal's width is the packet's)
+                const bool sampled_tree = !req_sp.greedy && req_sp.temperature > 0.0f && cur_mtp && mtp.coupled() &&
+                                          mtp.n_draft_dists() > 0 && !probabilistic &&
+                                          strata::core::draft_verify_traversal_active();
+                if (!pcut.split_bonus && T == full_T && !first_window && !from_sfx && !masked && !script.active() && !no_repeat.active() &&
+                    req_bias.empty() &&
+                    req_logprobs < 0 && fol == nullptr && hist_n == 0 && (req_sp.greedy || sampled_tree) &&
+                    strata::spec::OmegaTreeBuilder::enabled() && ver.tree_verify_supported() &&
+                    p + 2 <= o.max_context && cap_now() - produced_n > 1) {
                     const int room_d = (int) std::min<int64_t>(o.max_context - p - 1, cap_now() - produced_n - 1);
-                    const int32_t* alt = (!ce.tokens.empty()) ? ce.tokens.data() : nullptr;
-                    const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), S - 1) : 0;
-                    omega.build(omega_tree, x, window.data() + 1, T - 1, dprob.data(), alt, n_alt,
-                                std::min(S, (int) (o.max_context - p)), room_d);
+                    const int tree_cap = std::min(S_req, (int) (o.max_context - p));
+                    if (req_sp.greedy) {
+                        const int32_t* alt = (!ce.tokens.empty()) ? ce.tokens.data() : nullptr;
+                        const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), S_req - 1) : 0;
+                        omega.build(omega_tree, x, window.data() + 1, T - 1, dprob.data(), alt, n_alt,
+                                    tree_cap, room_d);
+                        ver.set_draft_dists(nullptr, 0);
+                    } else {
+                        strata::spec::DraftDist node_states[strata::spec::SpecTree::kMaxNodes] = {};
+                        const int nd = std::min(T - 1, mtp.n_draft_dists());
+                        if (nd >= 1 && tree_cap >= 3 && room_d >= 1 && mtp.draft_dists()[0].status == 1 &&
+                            mtp.draft_dists()[0].count >= 2) {
+                            omega_tree.reset(x);
+                            node_states[0] = mtp.draft_dists()[0];
+                            const int max_kids = strata::spec::OmegaTreeBuilder::mode() >= 3 ? 4 : 3;
+                            const int want0 = std::min({max_kids, node_states[0].count, tree_cap - 1});
+                            const uint64_t node_key = (uint64_t) p ^ 0x9e3779b97f4a7c15ull;
+                            if (want0 >= 2 &&
+                                omega_tree.add_sampled_siblings(0, node_states[0], node_key, want0, tree_cap, room_d) >= 2) {
+                                int cur = -1;
+                                for (int c = 1; c < omega_tree.n_nodes; ++c) {
+                                    if (omega_tree.parent[c] == 0 && omega_tree.token[c] == window[1]) {
+                                        cur = c;
+                                        break;
+                                    }
+                                }
+                                if (cur >= 0) {
+                                    for (int d = 1; d < nd && omega_tree.n_nodes < tree_cap && omega_tree.depth[cur] < room_d;
+                                         ++d) {
+                                        if (mtp.draft_dists()[d].status != 1) break;
+                                        node_states[cur] = mtp.draft_dists()[d];
+                                        node_states[cur].nkids = 1;
+                                        node_states[cur].scheme = 0;
+                                        const int nxt = omega_tree.add_node(cur, window[(size_t) d + 1]);
+                                        if (nxt < 0) break;
+                                        cur = nxt;
+                                    }
+                                }
+                                ver.set_draft_dists(node_states, omega_tree.n_nodes);
+                            }
+                        }
+                    }
                     if (omega_tree.has_branches()) {
                         // XeStrata-890M: the tree window reads the GDN state and commits without the deferral
                         // (Verifier::set_gdn_defer, on in this loop): the rows the last commit left are written first,
@@ -16978,8 +18348,24 @@ int main(int argc, char** argv) {
                                 drive.d.res_dirty = false;
                             }
                         }
-                        if (!from_sfx && !first_window && cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0)
-                            ver.set_draft_dists(mtp.draft_dists(), mtp.n_draft_dists());
+                        const strata::spec::DraftDist* active_dists = nullptr;
+                        int active_dists_n = 0;
+                        if (!from_sfx && !first_window && neural_ran_this_round) {
+                            if (cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0) {
+                                active_dists = mtp.draft_dists();
+                                active_dists_n = mtp.n_draft_dists();
+                            } else if (cur_df2 && !static_window) {
+                                if (dfly2_mode && dfly2.n_draft_dists() > 0) {
+                                    active_dists = dfly2.draft_dists();
+                                    active_dists_n = dfly2.n_draft_dists();
+                                } else if (!dfly2_mode && df2.n_draft_dists() > 0) {
+                                    active_dists = df2.draft_dists();
+                                    active_dists_n = df2.n_draft_dists();
+                                }
+                            }
+                        }
+                        if (active_dists != nullptr && active_dists_n > 0)
+                            ver.set_draft_dists(active_dists, active_dists_n);
                         else
                             ver.set_draft_dists(nullptr, 0);
                         if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
@@ -17089,11 +18475,58 @@ int main(int argc, char** argv) {
                     if (!ver.set_allowed(nullptr, 0, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
                 script.commit(outv.data(), a + 1);
+                if (!refresh_script_bias()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                // Early Prefill Token #1 emit: flush the first token immediately once grammar/script/finite checks
+                // pass, before KV/GDN commit and adapt threads add TTFT tail latency.
+                auto emit_logprobs = [&](int row_i) {
+                    if (req_logprobs < 0) return;   // row i of this window's head logits is the distribution token i came from
+                    static std::vector<float> lrow;
+                    static std::vector<int32_t> lord;
+                    lrow.resize((size_t) ver.vocab());
+                    if (!ver.copy_logits(row_i, lrow.data())) {
+                        std::printf("LP nan\n");
+                        return;
+                    }
+                    float mx = -INFINITY;
+                    for (const float v : lrow) mx = std::max(mx, v);
+                    double se = 0.0;
+                    for (const float v : lrow) se += std::exp((double) v - mx);
+                    const double lse = (double) mx + std::log(se);
+                    std::printf("LP %.6f", (double) lrow[(size_t) outv[(size_t) row_i]] - lse);
+                    if (!req_allowed.empty()) {
+                        for (const int32_t id : req_allowed) {   // never the chosen one or an id past the vocabulary
+                            if (id == outv[(size_t) row_i] || id < 0 || (size_t) id >= lrow.size()) continue;
+                            std::printf(" %d:%.6f", (int) id, (double) lrow[(size_t) id] - lse);
+                        }
+                    } else if (req_logprobs > 0) {
+                        lord.resize(lrow.size());
+                        for (size_t v = 0; v < lrow.size(); ++v) lord[v] = (int32_t) v;
+                        std::partial_sort(lord.begin(), lord.begin() + req_logprobs, lord.end(),
+                                          [&](int32_t x1, int32_t x2) { return lrow[(size_t) x1] > lrow[(size_t) x2]; });
+                        for (int j = 0; j < req_logprobs; ++j)
+                            std::printf(" %d:%.6f", lord[(size_t) j], (double) lrow[(size_t) lord[(size_t) j]] - lse);
+                    }
+                    std::printf("\n");
+                };
+                bool first_tok_emitted = false;
+                if (first_window && ver.nonfinite_row() < 0 && produced_n < cap_now()) {
+                    std::printf("T %d\n", (int) outv[0]);
+                    emit_logprobs(0);
+                    std::fflush(stdout);
+                    first_tok_emitted = true;
+                }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window && neural_ran_this_round) {
-                    if (!cur_df2) policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // this round's drafts, before the next are made
-                    for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
+                    const int trunk_t = ran_tree ? omega_tree.trunk_len : T_mtp;
+                    const int trunk_a =
+                        ran_tree ? std::min(std::max(0, trunk_t - 1), std::max(0, omega_walk.trunk_matched)) : a;
+                    if (!cur_df2 || dfly2_mode) {
+                        policy.observe_mtp_drafts(dprob.data(), trunk_t, trunk_a);   // this round's drafts, before the next are made
+                    } else if (!static_window) {
+                        policy.observe_df2_drafts(dprob.data(), trunk_t, trunk_a);
+                    }
+                    for (int d = 0; d < trunk_t - 1 && d < 8 && d <= trunk_a; ++d) { ++dp_tested[d]; dp_ok[d] += d < trunk_a; }
                 }
                 if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
                     ++t2_rej[a];
@@ -17140,7 +18573,10 @@ int main(int argc, char** argv) {
                     break;
                 }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
-                for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
+                for (int i = 0; i <= a; ++i) {
+                    consumed.push_back(window[(size_t) i]);
+                    if (no_repeat.active()) no_repeat.append(window[(size_t) i]);
+                }
                 if (req_block == 2 && cur_df2 && neural_ran_this_round && !first_window && !static_window && !from_sfx && chain_n == 0 &&
                     produced_n + a + 1 < max_new) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - df2_started).count();
@@ -17154,37 +18590,11 @@ int main(int argc, char** argv) {
                 first_window = false;
                 bool eos = false;
                 for (int i = 0; i <= a && produced_n < cap_now() && !eos; ++i) {
-                    std::printf("T %d\n", (int) outv[(size_t) i]);
-                    if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
-                    if (req_logprobs >= 0) {   // row i of this window's head logits is the distribution token i came from
-                        static std::vector<float> lrow;
-                        static std::vector<int32_t> lord;
-                        lrow.resize((size_t) ver.vocab());
-                        if (!ver.copy_logits(i, lrow.data())) {
-                            std::printf("LP nan\n");
-                        } else {
-                            float mx = -INFINITY;
-                            for (const float v : lrow) mx = std::max(mx, v);
-                            double se = 0.0;
-                            for (const float v : lrow) se += std::exp((double) v - mx);
-                            const double lse = (double) mx + std::log(se);
-                            std::printf("LP %.6f", (double) lrow[(size_t) outv[(size_t) i]] - lse);
-                            if (!req_allowed.empty()) {
-                                for (const int32_t id : req_allowed) {   // never the chosen one or an id past the vocabulary
-                                    if (id == outv[(size_t) i] || id < 0 || (size_t) id >= lrow.size()) continue;
-                                    std::printf(" %d:%.6f", (int) id, (double) lrow[(size_t) id] - lse);
-                                }
-                            } else if (req_logprobs > 0) {
-                                lord.resize(lrow.size());
-                                for (size_t v = 0; v < lrow.size(); ++v) lord[v] = (int32_t) v;
-                                std::partial_sort(lord.begin(), lord.begin() + req_logprobs, lord.end(),
-                                                  [&](int32_t x1, int32_t x2) { return lrow[(size_t) x1] > lrow[(size_t) x2]; });
-                                for (int j = 0; j < req_logprobs; ++j)
-                                    std::printf(" %d:%.6f", lord[(size_t) j], (double) lrow[(size_t) lord[(size_t) j]] - lse);
-                            }
-                            std::printf("\n");
-                        }
+                    if (!(i == 0 && first_tok_emitted)) {
+                        std::printf("T %d\n", (int) outv[(size_t) i]);
+                        emit_logprobs(i);
                     }
+                    if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
@@ -17192,6 +18602,7 @@ int main(int argc, char** argv) {
                     if (copy_edit_on) copy_edit.append(outv[(size_t) i]);
                     if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                    cur_phase = strata::program::step_phase(req_ps, cur_phase, outv[(size_t) i]);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 if (copy_edit_on) {
@@ -17211,7 +18622,8 @@ int main(int argc, char** argv) {
                 const int32_t* wide_src = nullptr;
                 int wide_src_len = 0;
                 int wide_target_W = 0;
-                if (from_sfx && !eos && !masked && !script.active() && req_logprobs < 0 && fol == nullptr &&
+                if (from_sfx && !eos && !masked && !script.active() && !no_repeat.active() && req_logprobs < 0 &&
+                    fol == nullptr &&
                     hist_n == 0 && a == T - 1) {
                     const int rem_room = (int) std::min<int64_t>(cap_now() - produced_n,
                                                                  o.max_context - strata::core::coupled_window_next_pos(p, a));
@@ -17239,7 +18651,7 @@ int main(int argc, char** argv) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
-                    if (df2_loaded && (cur_df2 || req_probe == -2)) {
+                    if (df2_loaded && !dfly2_mode && (cur_df2 || req_probe == -2)) {
                         if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                     }
                     const auto wide_t0 = Clock::now();
@@ -17253,9 +18665,23 @@ int main(int argc, char** argv) {
                                                                       cap_now() - produced_n - 1,
                                                                       o.max_context - wp - 1});
                         if (sub_take <= 0) break;
-                        const int sub_T = sub_take + 1;
+                        int sub_T = sub_take + 1;
                         window[0] = wx;
                         for (int j = 0; j < sub_take; ++j) window[(size_t) j + 1] = wide_src[(size_t) woff + (size_t) j];
+                        const auto wcut = strata::program::cut_window_at_phase(req_ps, cur_phase, window.data(), sub_T);
+                        if (wcut.T < sub_T) sub_T = wcut.T;
+                        const int eff_take = sub_T - 1;
+                        if (req_ps.active() || req_base_sp.edt) {
+                            req_sp = strata::program::resolve_phase_sampling(req_base_sp, req_ps, cur_phase,
+                                                                             grammar.active(), hist_n);
+                            ver.set_sampling(req_sp);
+                            if (wcut.split_bonus) {
+                                const auto bonus_sp = strata::program::resolve_phase_sampling(
+                                    req_base_sp, req_ps, wcut.bonus_phase, grammar.active(), hist_n);
+                                if (!strata::program::same_phase_sampling(req_sp, bonus_sp))
+                                    ver.set_bonus_sampling(&bonus_sp);
+                            }
+                        }
                         drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
                         if (!ver.run(sub_T, window.data(), wp, win_pool_fn, win_pool_user, outv.data(), err) ||
                             drive.d.failed) {
@@ -17263,7 +18689,7 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                         int sa = 0;
-                        while (sa < sub_take && window[(size_t) sa + 1] == outv[(size_t) sa]) ++sa;
+                        while (sa < eff_take && window[(size_t) sa + 1] == outv[(size_t) sa]) ++sa;
                         for (int j = 0; j < sa; ++j)
                             if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end()) {
                                 sa = j; break;
@@ -17273,9 +18699,9 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                         for (int j = 0; j <= sa; ++j) consumed.push_back(window[(size_t) j]);
-                        draft_offered += sub_take;
+                        draft_offered += eff_take;
                         draft_accepted += sa;
-                        w_drafted += sub_take;
+                        w_drafted += eff_take;
                         w_accepted += sa;
                         hybrid_total_accepted += sa + 1;
                         hybrid_total_rows += sub_T;
@@ -17287,6 +18713,7 @@ int main(int argc, char** argv) {
                             if (sfx_on) sfx.append(outv[(size_t) j]);
                             if (copy_edit_on) copy_edit.append(outv[(size_t) j]);
                             if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) j]);
+                            cur_phase = strata::program::step_phase(req_ps, cur_phase, outv[(size_t) j]);
                             eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end();
                         }
                         wx = outv[(size_t) sa];
@@ -17295,16 +18722,16 @@ int main(int argc, char** argv) {
                         wp = next_wp;
                         a = sa;
                         T = sub_T;
-                        const bool bonus_ok = (sa == sub_take) && (woff + sub_take < wlim) &&
-                                              (wx == wide_src[(size_t) woff + (size_t) sub_take]);
-                        woff += sub_take + 1;
+                        const bool bonus_ok = !wcut.split_bonus && (sa == eff_take) && (woff + eff_take < wlim) &&
+                                              (wx == wide_src[(size_t) woff + (size_t) eff_take]);
+                        woff += eff_take + 1;
                         if (!bonus_ok) break;
                         if (use_mtp && mtp.loaded() && !eos && produced_n < cap_now() && woff < wlim &&
                             wp + 1 < o.max_context && !mtp.prefill(ver.final_R_all(), outv.data(), sa + 1, p, err)) {
                             std::printf("ERR %s\n", err.c_str());
                             return 1;
                         }
-                        if (df2_loaded && (cur_df2 || req_probe == -2) && !eos && produced_n < cap_now() && woff < wlim &&
+                        if (df2_loaded && !dfly2_mode && (cur_df2 || req_probe == -2) && !eos && produced_n < cap_now() && woff < wlim &&
                             wp + 1 < o.max_context) {
                             if (df2.context_async(ver.tap_dev(), sa + 1, p, err)) df2.note_rows(window.data(), sa + 1, p);
                         }
@@ -17362,6 +18789,23 @@ int main(int argc, char** argv) {
                         if (cur_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = cur_df2; }
                     }
                 }
+                if ((req_ps.active() || req_base_sp.edt) && !eos && produced_n < cap_now()) {
+                    req_sp = strata::program::resolve_phase_sampling(req_base_sp, req_ps, cur_phase, grammar.active(),
+                                                                     hist_n);
+                    ver.set_sampling(req_sp);
+                    if (use_mtp && mtp.loaded()) mtp.set_draft_sampling(req_sp);
+                    if (df2_loaded) {
+                        if (dfly2_mode) dfly2.set_draft_sampling(req_sp, o.coupled_draft);
+                        else df2.set_draft_sampling(req_sp, o.coupled_draft);
+                    }
+                }
+                // Online MTP auto-skip (Solo non-regression guard / Solo calibration probe): when speculative
+                // throughput lags Solo T=1 (e.g. external Loop lowering acceptance), skip MTP drafting completely.
+                // (Not under a gated proposal: its packet is built from this round's draft.)
+                if (!skip_neural_next && cur_mtp && !req_minp_rule && !gated_proposal && !eos && produced_n < cap_now() &&
+                    !probe_running && policy.skip_mtp_draft()) {
+                    skip_neural_next = true;
+                }
                 if (cur_mtp && !skip_neural_next && hist_n > 0 && mtp.wants_history() && !eos && produced_n < cap_now())
                     mtp.set_draft_history(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), outv[(size_t) a]);
                 generation = {};   // a skipped or failed production must not expose an older q view
@@ -17373,7 +18817,7 @@ int main(int argc, char** argv) {
                 if (!drafted && skip_neural_next) {
                     drafted = true;
                     next_skip_neural = true;
-                    if (df2_loaded && (cur_df2 || req_probe == -2)) {
+                    if (df2_loaded && !dfly2_mode && (cur_df2 || req_probe == -2)) {
                         if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                         else drafted = false;
                     }
@@ -17383,24 +18827,76 @@ int main(int argc, char** argv) {
                     }
                 } else if (!drafted && cur_df2) {
                     if (intra_hybrid_on && use_mtp && mtp.loaded()) {
-                        // Keep MTP KV synchronized asynchronously in parallel with DFlash2's block forward.
+                        // Keep MTP KV synchronized asynchronously in parallel with block drafter forward.
                         mtp_prefill_pending = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, /*sync=*/false);
                     }
-                    const bool wide = S_r >= strata::kernels::kWindowMaxT &&
-                        (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
-                    df2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
-                    df2.set_block_rows(df2_width);
-                    df2_started = Clock::now();
-                    int32_t dd[strata::core::Dflash2Drafter::kMaxDrafts] = {};
-                    float pp[strata::core::Dflash2Drafter::kMaxDrafts] = {};
-                    drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
-                    for (size_t i = 0; i < drafts.size() && i < (size_t) df2_width - 1; ++i) {
-                        drafts[(size_t) i] = dd[i];
-                        dprob[(size_t) i] = pp[i];
+                    if (dfly2_mode) {
+                        df2_width = dfly2.block_size();
+                        df2_started = Clock::now();
+                        int next_cap = std::min(S_r, df2_width);
+                        const int64_t next_pos = p + a + 1;
+                        if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit, all_resident_now)) {
+                            const int lim = (int) std::min<int64_t>(S_r, (next_pos / adapt_period + 1) * adapt_period - next_pos);
+                            next_cap = std::min(next_cap, lim);
+                        }
+                        if (cap_now() > produced_n) {   // (GEN hold=N:ID: the hold's cap)
+                            next_cap = std::min(next_cap, (int) std::min<int64_t>(S_r, cap_now() - produced_n));
+                        }
+                        std::fill(drafts.begin(), drafts.end(), -1);
+                        std::fill(dprob.begin(), dprob.end(), 0.0f);
+                        if (next_cap <= 1) {
+                            drafted = true;
+                        } else {
+                            int32_t dd[strata::core::Dfly2Drafter::kMaxBlockSlots] = {};
+                            float pp[strata::core::Dfly2Drafter::kMaxBlockSlots] = {};
+                            const int n_kv_l = (int) dfly2.target_kv_layers().size();
+                            const int32_t* sel_ptrs[8] = {};
+                            for (int li = 0; li < n_kv_l; ++li) sel_ptrs[li] = ver.qsa_sel_tap_row_dev(li, a);
+                            const int32_t rope_pos0 = (!mrope_host.empty() && (size_t) next_pos * 3 < mrope_host.size())
+                                                          ? mrope_host[(size_t) next_pos * 3]
+                                                          : (int32_t) next_pos;
+                            const int want_d = std::min({(int) drafts.size(), dfly2.max_drafts(), next_cap - 1});
+                            strata::core::Dfly2Drafter::More dfly2_more;
+                            if (o.draft_conf > 0.0) {
+                                dfly2_more = [&](int n_made, const float* pr) {
+                                    double prod = 1.0;
+                                    for (int i = 0; i < n_made; ++i) prod *= (double) pr[i];
+                                    return prod >= df2_conf;
+                                };
+                            } else if (!req_minp_rule) {
+                                dfly2_more = [&](int n_made, const float* pr) {
+                                    return policy.mtp_extend(pr, n_made, next_cap);
+                                };
+                            } else if (req_spec_min_p > 0.0) {
+                                dfly2_more = [&](int n_made, const float* pr) {
+                                    return pr[n_made - 1] >= (float) req_spec_min_p;
+                                };
+                            }
+                            drafted = dfly2.draft(ss, g, ver.head_mixed_row_dev(a), sel_ptrs, ver.step_row_dev(a),
+                                                  outv[(size_t) a], rope_pos0, dd, pp, err, want_d, nullptr,
+                                                  dfly2_more, next_pos);
+                            for (size_t i = 0; i < drafts.size() && i < (size_t) want_d; ++i) {
+                                drafts[(size_t) i] = dd[i];
+                                dprob[(size_t) i] = pp[i];
+                            }
+                        }
+                    } else {
+                        const bool wide = S_r >= strata::kernels::kWindowMaxT &&
+                            (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
+                        df2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
+                        df2.set_block_rows(df2_width);
+                        df2_started = Clock::now();
+                        int32_t dd[strata::core::Dflash2Drafter::kMaxDrafts] = {};
+                        float pp[strata::core::Dflash2Drafter::kMaxDrafts] = {};
+                        drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                        for (size_t i = 0; i < drafts.size() && i < (size_t) df2_width - 1; ++i) {
+                            drafts[(size_t) i] = dd[i];
+                            dprob[(size_t) i] = pp[i];
+                        }
+                        // the committed rows are the window's inputs: position p + i holds window[i] (outv[i] is the
+                        // token of p + i + 1, the next row)
+                        df2.note_rows(window.data(), a + 1, p);
                     }
-                    // the committed rows are the window's inputs: position p + i holds window[i] (outv[i] is the
-                    // token of p + i + 1, the next row)
-                    df2.note_rows(window.data(), a + 1, p);
                 } else if (!drafted && cur_mtp) {
                     // the chain on the device (one host sync a round) drafts the whole chain without draft()'s rules:
                     // not where STRATA_SPEC_COST's chain rule picks the window (the HIP integrated GPU's default), nor
@@ -17417,12 +18913,12 @@ int main(int argc, char** argv) {
                     }
                     // --draft auto: keep the idle DFlash2 ring current with this window's accepted rows (not in the
                     // start's measurement: its MTP arm is timed as the MTP alone runs)
-                    if (drafted && df2_loaded && !cur_df2 && req_probe == -2) {
+                    if (drafted && df2_loaded && !dfly2_mode && !cur_df2 && req_probe == -2) {
                         if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                     }
                 } else if (!drafted) {
                     drafted = true;
-                } else if (df2_loaded && (cur_df2 || req_probe == -2)) {
+                } else if (df2_loaded && !dfly2_mode && (cur_df2 || req_probe == -2)) {
                     // the request's last window (stop or length): no draft follows it, but its committed rows are
                     // the next turn's history - note them as plain's loop does, with their context for the log
                     if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
@@ -17481,13 +18977,15 @@ int main(int argc, char** argv) {
                 // drafts only)
                 const double policy_ms_now = ver.captured_last() ? 0.0 : std::max(0.1, round_ms_now - adapt_join_ms);
                 if (timed_round && !eos && chain_n == 0) {
+                    const int round_steps = skip_neural_next ? 0 : ((cur_df2 && !dfly2_mode) ? 1 : -1);
                     if (req_copy_hybrid) {
                         hdec.use_copy = from_sfx;
                         hdec.window_rows = hybrid_total_rows;
                         hybrid_ctrl.observe(policy, hdec, hybrid_total_accepted, from_sfx ? sfx_match : 0,
-                                            policy_ms_now, skip_neural_next ? 0.0 : last_neural_draft_ms);
+                                            policy_ms_now, skip_neural_next ? 0.0 : last_neural_draft_ms,
+                                            round_steps);
                     } else {
-                        policy.observe(from_sfx, T, a, sfx_match, policy_ms_now);
+                        policy.observe(from_sfx, T, a, sfx_match, policy_ms_now, round_steps);
                     }
                 } else if (timed_round && !eos) {   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm, policy_ms_now);
@@ -17539,7 +19037,7 @@ int main(int argc, char** argv) {
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0))
                 finish = "hold";
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-            if (req_df2 && strata::env_auto("DF2_BLOCK_LOG") == 1)
+            if (req_df2 && !dfly2_mode && strata::env_auto("DF2_BLOCK_LOG") == 1)
                 std::fprintf(stderr, "xestrata dflash2: block rounds 8=%lld 16=%lld static=%d\n",
                              (long long) (df2.rounds_short - df2_short0), (long long) (df2.rounds_wide - df2_wide0),
                              (int) req_static);
@@ -17562,7 +19060,10 @@ int main(int argc, char** argv) {
                                            req_copy_hybrid ? strata::spec::DrafterPolicy::Second
                                                            : strata::spec::DrafterPolicy::First,
                                            produced_n, decode_ms);
-            if (const std::string m = dcosts.request_end(); !m.empty()) std::fprintf(stderr, "xestrata serve: %s\n", m.c_str());
+            if (!req_loop_bypass) {
+                if (const std::string m = dcosts.request_end(); !m.empty())
+                    std::fprintf(stderr, "xestrata serve: %s\n", m.c_str());
+            }
             if (gumbel_auto && req_kind_g != 0 && decode_ms > 0.0)   // XESTRATA_SPEC_GUMBEL=auto learn: the same speed
                 gumbel_policy.observe(req_kind_g, n, req_gumbel ? strata::spec::DrafterPolicy::Second
                                                                 : strata::spec::DrafterPolicy::First,
@@ -17767,12 +19268,12 @@ int main(int argc, char** argv) {
                     sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);
                     sl.t0 = Clock::now();
                     sl.ids = live;
+                    sl.base_sp = req_base_sp;
+                    sl.phase_sampling = req_ps;
+                    sl.cur_phase = cur_phase;
                     {   // its penalty window in the slot's decode: the reply, from the last prompt token (the first
                         // window feeds it), as the solo loop counts it; a continued leg names where it began
-                        const bool slot_pen = req_sp.penalty_last_n > 0 &&
-                                              (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f ||
-                                               req_sp.penalty_present != 0.0f);
-                        sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;
+                        sl.pen_n = hist_n;
                         sl.reply0 = (int64_t) strata::kernels::penalty_window_from(live.size() > 0 ? live.size() - 1 : 0,
                                                                                   pen_prompt);
                         if (req_pen_from >= 0 && !pen_prompt)
@@ -17932,19 +19433,34 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
-        // --conversation-save: the parked conversations, then the live one (the newest file)
+        // --conversation-save: the parked conversations, then the live one (the newest file), draining the async writer
         if (disk.enabled()) {
-            for (const auto& image : conversations.entries()) save_one(image, "exit");
+            auto save_exit = [&](strata::core::SavedConversation&& image) {
+                if (!disk.enabled() || nan_flush) return;
+                const size_t tokens = image.live.ids.size();
+                std::string de;
+                if (!disk.enqueue(std::move(image), "exit", de, /*flush_if_full=*/true))
+                    std::fprintf(stderr, "xestrata serve: conversation save: %zu tokens not written (%s)\n",
+                                 tokens, de.c_str());
+            };
+            while (conversations.size() > 0) save_exit(conversations.take(0));
             if (live_ok && !live.empty()) {
                 (void) conversations.take_reuse();   // its RAM goes before the live session's capture
-                const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached};
+                const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, loop_cached};
                 std::string de;
                 auto capture = [&](strata::core::SavedConversation& image) {
                     const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
                     size_t estimate = 0;
                     if (!ver.wait_commit(de) || !snapshot_bytes(view, estimate, de)) return false;
-                    if (!strata::core::conversation_memory_admit(strata::core::available_host_bytes(),
-                                                                 estimate, floor)) {
+                    bool mem_ok = strata::core::conversation_memory_admit(strata::core::available_host_bytes(),
+                                                                          estimate, floor);
+                    if (!mem_ok && disk.queued_bytes() > 0) {
+                        disk.flush();
+                        strata::core::release_free_heap();
+                        mem_ok = strata::core::conversation_memory_admit(strata::core::available_host_bytes(),
+                                                                         estimate, floor);
+                    }
+                    if (!mem_ok) {
                         de = "physical RAM admission";
                         return false;
                     }
@@ -17954,7 +19470,7 @@ int main(int argc, char** argv) {
                 };
                 try {
                     strata::core::SavedConversation image;
-                    if (capture(image)) save_one(image, "exit");
+                    if (capture(image)) save_exit(std::move(image));
                     else std::fprintf(stderr, "xestrata serve: conversation save: live session not written (%s)\n",
                                       de.c_str());
                 } catch (const std::bad_alloc&) {
@@ -17962,6 +19478,7 @@ int main(int argc, char** argv) {
                                          "failed)\n");
                 }
             }
+            disk.flush();
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
         // the GPUs' queues drained before main's locals free their memory, as on SIGTERM (route_stop_signals): a
@@ -18081,14 +19598,29 @@ int main(int argc, char** argv) {
                 }
                 if (!defer_draft) (void) auto_slots(chunk);
             }
+            bool own_free_vram = false;
+            if (k > 0 && !defer_draft && !multi_gpu && !strata::core::qsa_kv_elastic()) {
+                size_t free_b = 0, total_b = 0;
+                if (strata::gpu::mem_info(&free_b, &total_b)) {
+                    free_b = (size_t) strata::core::counted_free(free_b, start_free_b, o.vram_free_mib);
+                    const uint64_t need_b = strata::prefill::Prefill::bytes_needed(g, ss, chunk);
+                    const uint64_t draft_b = !o.mtp.empty() ? mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+                    const uint64_t keep_b = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+                                            draft_b + (256ull << 20);
+                    if (need_b <= strata::core::max_alloc_bytes() && free_b >= keep_b &&
+                        need_b <= free_b - keep_b) {
+                        own_free_vram = true;
+                        k = 0;
+                    }
+                }
+            }
             if (o.prefill_auto) {
-                o.prefill_chunk = k > 0 || defer_draft ? chunk : 1024;
+                o.prefill_chunk = (k > 0 || defer_draft || own_free_vram) ? chunk : 1024;
                 std::fprintf(stderr, "xestrata generate: prompt chunk auto: %lld tokens%s\n", (long long) o.prefill_chunk,
                              strata::prefill::Prefill::group_cap() ? " (the int8 group scratch holds one group's rows)" : "");
             } else if (chunk != o.prefill_chunk) {
                 k = 0;                                 // a fixed chunk that does not fit: its own buffers, as before
             }
-            const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             if (k > 0) {   // the lent slots are refilled after the prompt
                 const int32_t first = (int32_t) (xcache.slots() - k);
                 // the elastic K/V first: its hot experts move into slots of the loan, which are refilled after it
@@ -18102,8 +19634,7 @@ int main(int argc, char** argv) {
                     }
                 upload_residency();
                 borrow = xcache.device_slot(first);
-                borrow_bytes = xcache.slot_offsets() ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[first])
-                                                     : (uint64_t) k * (uint64_t) blob;
+                borrow_bytes = lend_bytes(first);
                 std::fprintf(stderr, "xestrata generate: prompt path borrows %lld cache slots (%.2f GiB)\n", (long long) k,
                              (double) borrow_bytes / 1073741824.0);
             }
@@ -18118,7 +19649,62 @@ int main(int argc, char** argv) {
             prefill.set_cpu_pool(&pool);
             arm_share_rule(link_gbps, g, (int64_t) xcache.slots(), pool.workers(), "generate");
         }
-        if (df2_loaded) prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, (int64_t) o.tokens.size() - 2047), 2048);
+        if (df2_loaded && !dfly2_mode) prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, (int64_t) o.tokens.size() - 2047), 2048);
+        if (is_mix) {
+            prefill.set_mix_loader(&mix_loader);
+            if (borrow == nullptr && o.prefill_chunk > 256) {
+                size_t fb = 0, tb = 0;
+                if (strata::gpu::mem_info(&fb, &tb)) {
+                    const size_t eff_fb = (size_t) strata::core::counted_free(fb, start_free_b, o.vram_free_mib);
+                    int64_t ch = o.prefill_chunk;
+                    if (prefill_auto_req) {
+                        const char* lm_env = strata::env_get("PREFILL_LAYER_MAJOR");
+                        const bool lm_off =
+                            lm_env != nullptr && (std::strcmp(lm_env, "0") == 0 || std::strcmp(lm_env, "off") == 0 ||
+                                                  (std::strcmp(lm_env, "auto") != 0 && std::strcmp(lm_env, "on") != 0 &&
+                                                   lm_env[0] != '\0' && std::strtol(lm_env, nullptr, 10) == 0));
+                        const bool mix_lm_overflow =
+                            !mix_loader.all_gpu_resident() &&
+                            (mix_loader.moe_cpu_bytes() >= (128ull << 20) ||
+                             (mix_loader.total_expert_count() > 0 &&
+                              (double) mix_loader.gpu_expert_count() / (double) mix_loader.total_expert_count() < 0.98));
+                        // When MIX1 overflows experts to CPU/PCIe, only expand chunk above 2048 if the whole prompt
+                        // fits in one chunk (1 PCIe pass); otherwise keep ch=2048 to preserve VRAM for layer-major.
+                        const bool prefer_lm_headroom = mix_lm_overflow && !lm_off;
+                        const uint64_t draft_b = !o.draft_model.empty() ? (384ull << 20)
+                                               : !o.mtp.empty()         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                                                                        : 0ull;
+                        const uint64_t keep_auto =
+                            draft_b + ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) << 20);
+                        int64_t want_ch = 2048;
+                        for (const int64_t step : {2048, 4096, 8192, 12288, 16384}) {
+                            want_ch = step;
+                            if (want_ch >= (int64_t) o.tokens.size()) break;
+                        }
+                        const int64_t max_ch = std::min<int64_t>(want_ch, std::max<int64_t>(2048, o.max_context));
+                        for (const int64_t cand : {16384, 12288, 8192, 4096, 2048}) {
+                            if (cand > max_ch || cand <= ch) continue;
+                            if (prefer_lm_headroom && cand < (int64_t) o.tokens.size()) continue;
+                            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, cand, /*mix_mode=*/true);
+                            if (need <= strata::core::max_alloc_bytes() && eff_fb >= keep_auto &&
+                                need <= eff_fb - keep_auto) {
+                                ch = cand;
+                                break;
+                            }
+                        }
+                    }
+                    const uint64_t keep = 96ull << 20;
+                    while (ch > 256 && strata::prefill::Prefill::bytes_needed(g, ss, ch, /*mix_mode=*/true) + keep > fb)
+                        ch /= 2;
+                    if (ch != o.prefill_chunk) {
+                        std::fprintf(stderr,
+                                     "xestrata generate: MIX1 prefill chunk %lld -> %lld (free VRAM %llu MiB)\n",
+                                     (long long) o.prefill_chunk, (long long) ch, (unsigned long long) (fb >> 20));
+                        o.prefill_chunk = ch;
+                    }
+                }
+            }
+        }
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -18139,7 +19725,7 @@ int main(int argc, char** argv) {
                 return e.empty() && mtp.prefill(R_rows, nxt.data(), T, p0, e);
             };
         }
-        if (df2_loaded) {
+        if (df2_loaded && !dfly2_mode) {
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t p0, std::string& e) -> bool {
                 return df2.context(taps, rows, p0, e);
             };
@@ -18156,7 +19742,7 @@ int main(int argc, char** argv) {
         // Persistent Exact Prefix Cache (--prefix-cache DIR / XESTRATA_PREFIX_CACHE_DIR) across restarts.
         strata::core::ConversationDisk pc_disk;
         int64_t pc_reused = 0;
-        if (!o.prefix_cache.empty() && !multi_gpu && !df2_loaded && n_batched > 0) {
+        if (!o.prefix_cache.empty() && !multi_gpu && (!df2_loaded || dfly2_mode) && n_batched > 0) {
             std::string fp = "engine=" STRATA_VERSION;
             auto identity = [&](const char* key, const std::string& path) {
                 fp += std::string("\n") + key + "=" + strata::core::conversation_file_identity(path);
@@ -18208,12 +19794,11 @@ int main(int argc, char** argv) {
         }
         if (pc_reused < n_batched) {
             if (const auto& cli_la = strata::kernels::flash_loop::adapter(); cli_la.loaded()) {
-                // the Looped adapter's LoopCD-Hidden weight of each prompt position (--loop-cd-thinking: inside <think>)
-                auto omega = std::make_shared<std::vector<float>>(o.tokens.size(), 0.0f);
-                strata::kernels::flash_loop::cd_fill_omega(o.tokens.data(), (int64_t) o.tokens.size(), cli_la.cd_omega,
-                                                           cli_la.cd_thinking, cli_la.think_start_id,
-                                                           cli_la.think_end_id, false, omega->data());
-                prefill.set_loop_request(false, omega);
+                const bool resumed_think = pc_reused > 0
+                    ? strata::kernels::flash_loop::think_state_after(
+                          o.tokens.data(), pc_reused, cli_la.think_start_id, cli_la.think_end_id, false)
+                    : false;
+                prefill.set_loop_request(cli_la.num_passes, cli_la.cd_omega, cli_la.cd_thinking, resumed_think);
             }
             if (!prefill.run(o.tokens.data() + pc_reused, n_batched - pc_reused, pc_reused, err)) {
                 std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
@@ -18312,9 +19897,21 @@ int main(int argc, char** argv) {
         kvg_start(xcache.slots());
         if (!kvg_ensure(n_prompt + o.max_new + 64, [] { strata::gpu::device_sync(); })) return 1;
     }
+    // All-resident MIX1 without a drafter (--draft off / o.spec == 0): run through Verifier's captured T=1
+    // resident graph (self-commit + late PLE overlap) instead of the uncaptured per-layer eager loop.
+    const bool mix_graph_t1 = is_mix && !o.serve && o.spec == 0 && mix_loader.all_gpu_resident() && !o.no_capture &&
+                              layer_dump == nullptr && half_dump == nullptr && final_r == nullptr &&
+                              o.dump_mixed.empty() && o.dump_residual.empty() && !o.stage_timing &&
+                              o.dump_routing.empty();
+    if (mix_graph_t1) {
+        o.spec = 2;
+        o.suffix_draft = 0;
+        o.lookup_chain = 0;
+        o.ngram_chain = 0;
+    }
     for (int64_t pos = pos_start;; ++pos) {
-        // plan v0.3 P6: a native pack's last prompt token is the first verify window (T = 1)
-        if (native_pack) { spec_pos = pos; break; }
+        // plan v0.3 P6: a native pack's (or all-resident MIX1 T=1's) last prompt token is the first verify window (T = 1)
+        if (native_pack || (mix_graph_t1 && pos == n_prompt - 1)) { spec_pos = pos; break; }
         if (pos >= o.max_context) {
             std::fprintf(stderr, "xestrata generate: ran out of context at position %lld\n", (long long) pos);
             return 2;
@@ -18372,6 +19969,65 @@ int main(int argc, char** argv) {
         drive.d.failed = false;
         err.clear();
         auto run_eager_step = [&](int64_t step_pos) -> bool {
+            if (is_mix) {
+                if (layer_stage != nullptr) {
+                    const size_t rn = (size_t) g.hc * (size_t) g.n_embd;
+                    if (!strata::gpu::copy_async(layer_stage, ss.R, rn * sizeof(float), main_cs)) {
+                        err = std::string("mix decode: dump input residual: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                }
+                const uint64_t gdn_stride =
+                    (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                    (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+                int64_t qsa_index = 0;
+                int64_t gdn_index = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const bool qsa = strata::core::is_qsa_layer(g, l);
+                    if (!qsa) {
+                        ss.gdn.state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_stride;
+                        ss.gdn.conv_state = ss.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        ++gdn_index;
+                    }
+                    const strata::core::QsaState& qst = qsa ? ss.qsa_states[qsa_index] : ss.qsa_states[ss.qsa_primary()];
+                    err.clear();
+                    if (!strata::core::block_layer_pre(wt, g, l, step_pos, /*pos_base=*/0, ss.gdn, qst, ss.qsa_bufs,
+                                                       ss.moe, ss.k, ss.block, main_cs, err, /*db=*/nullptr,
+                                                       ss.ple.ready() ? &ss.ple : nullptr)) {
+                        err.insert(0, "mix decode: pre layer " + std::to_string(l) + ": ");
+                        return false;
+                    }
+                    if (o.shared_late && !strata::core::moe_shared(wt, g, l, ss.moe, ss.block.mixed, main_cs, err)) {
+                        err.insert(0, "mix decode: shared layer " + std::to_string(l) + ": ");
+                        return false;
+                    }
+                    if (!mix_loader.run_moe(l, ss.block.mixed, ss.moe.ids, ss.moe.weights, 1, ss.k,
+                                            ss.block.block_out, ss.moe.shared, nullptr, main_cs, err)) {
+                        err.insert(0, "mix decode: moe layer " + std::to_string(l) + ": ");
+                        return false;
+                    }
+                    if (!strata::core::block_layer_post(wt, g, l, ss.k, ss.moe, ss.block, /*parts=*/nullptr, main_cs,
+                                                        err)) {
+                        err.insert(0, "mix decode: post layer " + std::to_string(l) + ": ");
+                        return false;
+                    }
+                    if (layer_stage != nullptr) {
+                        const size_t rn = (size_t) g.hc * (size_t) g.n_embd;
+                        if (!strata::gpu::copy_async(layer_stage + (size_t) (l + 1) * rn, ss.R, rn * sizeof(float),
+                                                     main_cs)) {
+                            err = std::string("mix decode: dump layer ") + std::to_string(l) + ": " +
+                                  strata::gpu::last_error();
+                            return false;
+                        }
+                    }
+                    if (qsa) ++qsa_index;
+                }
+                if (!strata::gpu::stream_sync(main_cs)) {
+                    err = std::string("mix decode: final sync: ") + strata::gpu::last_error();
+                    return false;
+                }
+                return true;
+            }
             if (pool_fn == nullptr && hit_fn == nullptr && layer_stage == nullptr) {
                 return strata::core::session_token(wt, g, step_pos, /*pos_base=*/0, ss, d_parts, main_cs,
                                                    o.sync_every_layer, err);
@@ -18467,13 +20123,13 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        if (o.no_capture) {
+        if (o.no_capture && !is_mix) {
             if (!strata::core::session_token(wt, g, pos, /*pos_base=*/0, ss, d_parts, main_cs,
                                              o.sync_every_layer, err)) {
                 std::fprintf(stderr, "xestrata generate: session_token: %s\n", err.c_str());
                 return 1;
             }
-        } else if (graph_fallback) {
+        } else if (o.no_capture || graph_fallback) {
             if (!run_eager_step(pos)) {
                 std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                 return 1;
@@ -18612,6 +20268,9 @@ int main(int argc, char** argv) {
         int next = 0;
         // The draw is Philox(seed, position), as in a verify window (row t at pos0 draws pos0 + t): a seed gives
         // the same text whether a token comes from this path or from the speculative loop below.
+        if (pos >= n_prompt - 1 && (o.phase_sampling.active() || cli_base_sp.edt)) {
+            sp = strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, cli_phase, false, 0);
+        }
         sp.counter = (uint64_t) pos;
         strata::kernels::sample_tokens(d_logits, 1, (int) n_vocab, nullptr, 0, sp, d_next, token_stream);
         if (!strata::gpu::copy_async(&next, d_next, sizeof(int), token_stream) ||
@@ -18653,7 +20312,10 @@ int main(int argc, char** argv) {
         // position and recording only from `n_prompt - 1` onward is what keeps the two cases from needing
         // separate handling - and the version that "obviously" only samples after the prompt loses exactly one
         // token's worth of conditioning.
-        if (pos >= n_prompt - 1) produced.push_back(next);
+        if (pos >= n_prompt - 1) {
+            produced.push_back(next);
+            cli_phase = strata::program::step_phase(o.phase_sampling, cli_phase, next);
+        }
         if ((int64_t) produced.size() >= o.max_new) break;
         if (o.stop_eos && pos >= n_prompt - 1 &&
             std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) next) != o.eos_ids.end()) break;
@@ -18694,13 +20356,22 @@ int main(int argc, char** argv) {
         // --spec-follow: the run ends with the continuation
         const int64_t max_new = follow.empty() ? o.max_new : std::min<int64_t>(o.max_new, (int64_t) follow.size());
         int64_t follow_differ = 0, follow_emitted = 0;
-        if (thits.d_res == nullptr) {
+        if (!is_mix && thits.d_res == nullptr) {
             std::fprintf(stderr, "xestrata generate: --spec needs the device residency table (--expert-profile, "
                                  "--expert-cache and the token graph)\n");
             return 2;
         }
         mem_mark("the head and the prompt path");
         strata::core::Verifier ver;
+        kvg.on_kv_ptrs_changed = [&] {
+            ver.drop_all_graphs();
+            if (dfly2_mode) dfly2.destroy_graphs();
+            strata::core::session_graphs_free(gr);
+            strata::core::token_graph_free(tgraph);
+        };
+        kvg.on_slot_off_changed = [&] {
+            return ver.sync_slot_offsets(xcache.slot_offsets(), xcache.full_slots());
+        };
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
         vh.cache_base = thits.cache_base;
@@ -18708,8 +20379,14 @@ int main(int argc, char** argv) {
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
         vh.h_res = host_res.empty() ? nullptr : host_res.data();   // every expert resident: windows without the host
-        if (adapt_device_table_lags()) ver.set_device_table_lags(true);
-        if (df2_loaded) ver.set_taps(df2.tap_layers());
+        // (the resident window graph stays with set_device_table_lags: with every expert resident the adaptive tier
+        // cannot swap a slot.  A MIX1 model's experts are the loader's, not this cache's: nothing lags there)
+        if (!is_mix && adapt_device_table_lags()) ver.set_device_table_lags(true);
+        if (df2_loaded) {
+            if (dfly2_mode) ver.set_qsa_sel_taps(dfly2.target_kv_layers());
+            else ver.set_taps(df2.tap_layers());
+        }
+        if (is_mix) ver.set_mix_loader(&mix_loader);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
@@ -18734,23 +20411,46 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata generate: draft head prepared after prompt in %.1f ms\n", ms);
         }
         if (df2_loaded) {
-            if (use_mtp && same_bytes(df2_vocab, o.mtp + "/" + mtp.vocab_file())) {
-                const auto sh = mtp.shared_head();
-                if (sh.rows != nullptr) df2.share_head({sh.rows, sh.vocab_dev, sh.n, sh.type});
-            }
-            if (!df2.bind(wt, g, &native_head, df2_vocab, err)) {
-                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-                return 1;
-            }
-            df2.set_max_drafts(o.spec - 1);
-            if (!df2.prepare(ver.tap_dev(), err)) {
-                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-                return 1;
+            if (dfly2_mode) {
+                if (use_mtp && same_bytes(df2_vocab, o.mtp + "/" + mtp.vocab_file())) {
+                    const auto sh = mtp.shared_head();
+                    if (sh.rows != nullptr) dfly2.share_head({sh.rows, sh.vocab_dev, sh.n, sh.type});
+                }
+                if (!dfly2.bind(wt, g, &native_head, df2_vocab, err)) {
+                    std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                    return 1;
+                }
+            } else {
+                if (use_mtp && same_bytes(df2_vocab, o.mtp + "/" + mtp.vocab_file())) {
+                    const auto sh = mtp.shared_head();
+                    if (sh.rows != nullptr) df2.share_head({sh.rows, sh.vocab_dev, sh.n, sh.type});
+                }
+                if (!df2.bind(wt, g, &native_head, df2_vocab, err)) {
+                    std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                    return 1;
+                }
+                df2.set_max_drafts(o.spec - 1);
+                if (!df2.prepare(ver.tap_dev(), err)) {
+                    std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                    return 1;
+                }
             }
         }
         mem_mark("the verifier and the drafter's binding");
+        if (o.phase_sampling.active() || cli_base_sp.edt) {
+            sp = strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, cli_phase, false, 0);
+        }
         if (use_mtp) mtp.set_draft_sampling(sp);
+        if (df2_loaded) {
+            if (dfly2_mode) dfly2.set_draft_sampling(sp, o.coupled_draft);
+            else df2.set_draft_sampling(sp, o.coupled_draft);
+        }
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
+        if (const auto& la_cli = strata::kernels::flash_loop::adapter(); la_cli.loaded()) {
+            const bool prompt_think = strata::kernels::flash_loop::think_state_after(
+                o.tokens.data(), spec_pos, la_cli.think_start_id, la_cli.think_end_id, false);
+            ver.set_loop_cd_in_thinking(prompt_think);
+        }
         ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
         // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
@@ -18802,7 +20502,7 @@ int main(int argc, char** argv) {
         const double per_expert_ms = pcie_split.c > 0.0 ? std::max(0.0, pcie_split.c - pcie_split.q) : 0.04;
         pcie_move_if_pays(drive.d, ver.fetch_branch(), saved_prefill_stats, host_res, o.spec);
         const int64_t pcie0 = drive.d.pcie_experts;
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (!is_mix && o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         setup_adapt_fetch(drive.d, host_res, g.n_layers, g.n_expert, xcache.slots(), ver.plan_sink(),
                           !multi_gpu && !src.complement_ready(), "xestrata generate");
         {
@@ -18817,6 +20517,7 @@ int main(int argc, char** argv) {
         // The cut windows cost decode 1.3% there (16 prompts on one text: 57.2 -> 56.5 tok/s); every 32 or 64 tokens
         // with the swaps and the decay scaled to the same rate was slower still (56.0, 55.7)
         int64_t adapt_period = drive.d.usage.empty() ? 0 : 4 * (int64_t) o.adapt_every;
+        const bool all_resident_cli = count_gpu_held() == g.n_layers * g.n_expert;
         bool adapt_auto = adapt_period > 0 && !o.adapt_every_given;   // auto_adapt_period, once
         drive.d.usage_by_window = adapt_period > 0;
         ver.set_route_record(adapt_period > 0);
@@ -18982,15 +20683,15 @@ int main(int argc, char** argv) {
         // "draft probability >= --spec-min-p" (or STRATA_SPEC_CUM's product)
         const bool spec_cost = strata::core::spec_cost_default();   // STRATA_SPEC_COST; on by default on the HIP integrated GPU
         std::vector<float> dwin((size_t) o.spec, 0.0f);   // the draft probabilities this round's window was chosen from
-        // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
-        // generated token and the MTP's first cell); otherwise the token loop already did that.
-        bool first_window = native_pack;
+        // plan v0.3 P6: with a native pack (or all-resident MIX1 T=1) the first window is the last prompt token
+        // alone (it produces the first generated token and the MTP's first cell); otherwise the token loop already did that.
+        bool first_window = native_pack || mix_graph_t1;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         const bool use_df2 = df2_loaded;   // the CLI: DFlash2 is the drafter when loaded (--draft auto acts as dflash2)
         int df2_width = strata::kernels::kVerifyNarrowT;
         const double df2_conf = o.draft_conf > 0.0 ? o.draft_conf : df2_default_conf(xcache.slots());
-        if (use_df2) df2.set_max_drafts(o.spec - 1);
+        if (use_df2 && !dfly2_mode) df2.set_max_drafts(o.spec - 1);
         strata::spec::DraftPolicy policy(o.spec, 0.03, strata::core::spec_source_costs_default());   // MTP or lookup window (see draft_policy.hpp)
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed; upstream #3416)
         const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
@@ -19068,8 +20769,8 @@ int main(int argc, char** argv) {
         }
         strata::spec::CopyEditDrafter copy_edit;
         strata::spec::OmegaTreeBuilder omega;
-        const bool copy_edit_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
-                                  strata::spec::CopyEditDrafter::edit_copy_enabled();
+        const bool copy_edit_on = !mix_graph_t1 && (strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                                                    strata::spec::CopyEditDrafter::edit_copy_enabled());
         strata::spec::WideCalibResult wide_calib;
         if (strata::spec::wide_copy_enabled() && o.spec >= 4 && !multi_gpu &&
             o.max_context >= strata::spec::kWideCopyMaxTokens + 8) {
@@ -19175,11 +20876,13 @@ int main(int argc, char** argv) {
             policy.set_context(p);   // STRATA_SPEC_COST: the round costs of this context length
             const bool neural_ran_this_round = !next_skip_neural;
             next_skip_neural = false;
+            bool cli_static_window = false;
             if (cur_df2 && static_selected && neural_ran_this_round && !first_window) {
                 const int32_t prev = produced.size() > 1 ? (int32_t) produced[produced.size() - 2]
                     : o.tokens.empty() ? -1 : (int32_t) o.tokens.back();
                 const int count = static_drafter.propose(prev, x, std::min(o.spec, df2_width) - 1, sbuf.data());
                 if (count > 0) {
+                    cli_static_window = true;
                     for (int i = 0; i < o.spec - 1; ++i) {
                         if (i < count) drafts[(size_t) i] = sbuf[(size_t) i];
                         dprob[(size_t) i] = i < count ? 1.0f : 0.0f;
@@ -19215,7 +20918,27 @@ int main(int argc, char** argv) {
                 const int df2_cap = std::min(o.spec, df2_width);
                 int valid_df2 = 0;
                 while (valid_df2 < df2_cap - 1 && drafts[(size_t) valid_df2] >= 0) ++valid_df2;
-                T = strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf);
+                if (dfly2_mode && o.draft_conf <= 0.0) {
+                    if (!minp_rule) {
+                        T = policy.mtp_window(dprob.data(), valid_df2 + 1);
+                    } else if (o.spec_min_p > 0.0) {
+                        T = 1;
+                        while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
+                    } else {
+                        T = valid_df2 + 1;
+                    }
+                } else if (!dfly2_mode && o.draft_conf <= 0.0 && !cli_static_window) {
+                    if (!minp_rule) {
+                        T = policy.block_window(dprob.data(), valid_df2 + 1, df2_conf);
+                    } else if (o.spec_min_p > 0.0) {
+                        T = 1;
+                        while (T < valid_df2 + 1 && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
+                    } else {
+                        T = valid_df2 + 1;
+                    }
+                } else {
+                    T = strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf);
+                }
             } else if (neural_ran_this_round && cur_mtp && spec_cost && !first_window) {
                 T = std::clamp(chain_rows, 1, S_mtp);
             } else if (neural_ran_this_round && cur_mtp && !minp_rule) {
@@ -19306,7 +21029,7 @@ int main(int argc, char** argv) {
             // its end the window takes only the rows that fit (the admission checked the prompt and max_new, which a
             // full window can overrun)
             int room = (int) std::min<int64_t>(o.spec, o.max_context - p);
-            if (adapt_period > 0 && adapt_cuts_windows())
+            if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit, all_resident_cli))
                 room = (int) std::min<int64_t>(room, (p / adapt_period + 1) * adapt_period - p);
             T = std::min(T, room);
             // A window size whose graph is not captured yet takes VRAM to capture.  Where too little is free (the
@@ -19362,6 +21085,21 @@ int main(int argc, char** argv) {
                 T_mtp = std::min(T_mtp, T);
                 chain_n = T - T_mtp;
             }
+            const auto pcut = strata::program::cut_window_at_phase(o.phase_sampling, cli_phase, window.data(), T);
+            if (pcut.T < T) {
+                T = pcut.T;
+                T_mtp = std::min(T_mtp, T);
+                chain_n = T - T_mtp;
+            }
+            if (o.phase_sampling.active() || cli_base_sp.edt) {
+                sp = strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, cli_phase, false, 0);
+                ver.set_sampling(sp);
+                if (pcut.split_bonus) {
+                    const auto bonus_sp =
+                        strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, pcut.bonus_phase, false, 0);
+                    if (!strata::program::same_phase_sampling(sp, bonus_sp)) ver.set_bonus_sampling(&bonus_sp);
+                }
+            }
             ++window_hist[(size_t) T];
             drive.d.layers = 0;
             drive.d.experts = 0;
@@ -19393,7 +21131,7 @@ int main(int argc, char** argv) {
             bool ran_tree = false;
             strata::spec::SpecTree omega_tree;
             strata::spec::SpecTree::WalkResult omega_walk;
-            if (T == full_T && strata::spec::OmegaTreeBuilder::enabled() && !first_window && T >= 2 &&
+            if (!pcut.split_bonus && T == full_T && strata::spec::OmegaTreeBuilder::enabled() && !first_window && T >= 2 &&
                 o.spec_corrupt == 0 && dump == nullptr && follow.empty() && hashes == nullptr &&
                 !use_df2 && !probabilistic && ver.tree_verify_supported()) {
                 const int32_t* alt = (from_sfx && use_mtp) ? drafts.data()
@@ -19430,9 +21168,24 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    if (!from_sfx && !first_window && cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0 &&
-                        o.spec_corrupt == 0)
-                        ver.set_draft_dists(mtp.draft_dists(), mtp.n_draft_dists());
+                    const strata::spec::DraftDist* active_dists = nullptr;
+                    int active_dists_n = 0;
+                    if (!from_sfx && !first_window && neural_ran_this_round && o.spec_corrupt == 0) {
+                        if (cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0) {
+                            active_dists = mtp.draft_dists();
+                            active_dists_n = mtp.n_draft_dists();
+                        } else if (cur_df2 && !cli_static_window) {
+                            if (dfly2_mode && dfly2.n_draft_dists() > 0) {
+                                active_dists = dfly2.draft_dists();
+                                active_dists_n = dfly2.n_draft_dists();
+                            } else if (!dfly2_mode && df2.n_draft_dists() > 0) {
+                                active_dists = df2.draft_dists();
+                                active_dists_n = df2.n_draft_dists();
+                            }
+                        }
+                    }
+                    if (active_dists != nullptr && active_dists_n > 0)
+                        ver.set_draft_dists(active_dists, active_dists_n);
                     else
                         ver.set_draft_dists(nullptr, 0);
                     if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
@@ -19506,7 +21259,16 @@ int main(int argc, char** argv) {
                     ++a;
                 }
             }
-            if (!from_sfx && !first_window && !cur_df2 && neural_ran_this_round) policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // before the next drafts
+            if (!from_sfx && !first_window && neural_ran_this_round) {
+                const int trunk_t = ran_tree ? omega_tree.trunk_len : T_mtp;
+                const int trunk_a =
+                    ran_tree ? std::min(std::max(0, trunk_t - 1), std::max(0, omega_walk.trunk_matched)) : a;
+                if (!cur_df2 || dfly2_mode) {
+                    policy.observe_mtp_drafts(dprob.data(), trunk_t, trunk_a);   // before the next drafts
+                } else if (!cli_static_window) {
+                    policy.observe_df2_drafts(dprob.data(), trunk_t, trunk_a);
+                }
+            }
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
                 first_window = false;
@@ -19553,6 +21315,7 @@ int main(int argc, char** argv) {
                 if (copy_edit_on) copy_edit.append(outv[(size_t) i]);
                 if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) i]);
                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                cli_phase = strata::program::step_phase(o.phase_sampling, cli_phase, outv[(size_t) i]);
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 if (!follow.empty()) { follow_differ += fdiff[(size_t) i]; ++follow_emitted; }
             }
@@ -19598,7 +21361,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                     return 1;
                 }
-                if (df2_loaded && cur_df2) {
+                if (df2_loaded && !dfly2_mode && cur_df2) {
                     if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                 }
                 const auto wide_t0 = Clock::now();
@@ -19664,7 +21427,7 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                         return 1;
                     }
-                    if (df2_loaded && cur_df2 && !eos && (int64_t) produced.size() < max_new && woff < wlim &&
+                    if (df2_loaded && !dfly2_mode && cur_df2 && !eos && (int64_t) produced.size() < max_new && woff < wlim &&
                         wp + 1 < o.max_context) {
                         if (df2.context_async(ver.tap_dev(), sa + 1, p, err)) df2.note_rows(window.data(), sa + 1, p);
                     }
@@ -19702,6 +21465,15 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
+            if ((o.phase_sampling.active() || cli_base_sp.edt) && (int64_t) produced.size() < max_new) {
+                sp = strata::program::resolve_phase_sampling(cli_base_sp, o.phase_sampling, cli_phase, false, 0);
+                ver.set_sampling(sp);
+                if (use_mtp) mtp.set_draft_sampling(sp);
+                if (df2_loaded) {
+                    if (dfly2_mode) dfly2.set_draft_sampling(sp, o.coupled_draft);
+                    else df2.set_draft_sampling(sp, o.coupled_draft);
+                }
+            }
             bool skip_neural_next = false;
             if (copy_hybrid_on && !probabilistic && (int64_t) produced.size() < max_new && (cur_df2 || cur_mtp)) {
                 const int64_t next_p = strata::core::coupled_window_next_pos(p, a);
@@ -19731,6 +21503,11 @@ int main(int argc, char** argv) {
                 cur_df2 = want_df2;
                 cur_mtp = !want_df2 && use_mtp && mtp.loaded();
             }
+            if (!skip_neural_next && cur_mtp && !minp_rule && !gated_proposal && (int64_t) produced.size() < max_new &&
+                follow.empty() && dump == nullptr && hashes == nullptr && o.spec_corrupt == 0 &&
+                policy.skip_mtp_draft()) {
+                skip_neural_next = true;
+            }
             generation = {};
             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
             bool drafted = (int64_t) produced.size() >= max_new;
@@ -19740,7 +21517,7 @@ int main(int argc, char** argv) {
             if (!drafted && skip_neural_next) {
                 drafted = true;
                 next_skip_neural = true;
-                if (df2_loaded && cur_df2) {
+                if (df2_loaded && !dfly2_mode && cur_df2) {
                     if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                     else drafted = false;
                 }
@@ -19752,17 +21529,68 @@ int main(int argc, char** argv) {
                 if (intra_hybrid_on && use_mtp && mtp.loaded()) {
                     mtp_prefill_pending = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, /*sync=*/false);
                 }
-                df2_width = block_selected == 1 && o.spec >= strata::kernels::kWindowMaxT
-                    ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
-                df2.set_block_rows(df2_width);
-                int32_t dd[strata::core::Dflash2Drafter::kMaxDrafts] = {};
-                float pp[strata::core::Dflash2Drafter::kMaxDrafts] = {};
-                drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
-                for (size_t i = 0; i < drafts.size() && i < (size_t) df2_width - 1; ++i) {
-                    drafts[(size_t) i] = dd[i];
-                    dprob[(size_t) i] = pp[i];
+                if (dfly2_mode) {
+                    df2_width = dfly2.block_size();
+                    int next_cap = std::min(o.spec, df2_width);
+                    const int64_t next_pos = p + a + 1;
+                    if (adapt_period > 0 && adapt_cuts_windows(drive.d.fetch_admit, all_resident_cli)) {
+                        const int lim = (int) std::min<int64_t>(o.spec, (next_pos / adapt_period + 1) * adapt_period - next_pos);
+                        next_cap = std::min(next_cap, lim);
+                    }
+                    if (max_new > (int64_t) produced.size()) {
+                        next_cap = std::min(next_cap, (int) std::min<int64_t>(o.spec, max_new - (int64_t) produced.size()));
+                    }
+                    std::fill(drafts.begin(), drafts.end(), -1);
+                    std::fill(dprob.begin(), dprob.end(), 0.0f);
+                    if (next_cap <= 1) {
+                        drafted = true;
+                    } else {
+                        int32_t dd[strata::core::Dfly2Drafter::kMaxBlockSlots] = {};
+                        float pp[strata::core::Dfly2Drafter::kMaxBlockSlots] = {};
+                        const int n_kv_l = (int) dfly2.target_kv_layers().size();
+                        const int32_t* sel_ptrs[8] = {};
+                        for (int li = 0; li < n_kv_l; ++li) sel_ptrs[li] = ver.qsa_sel_tap_row_dev(li, a);
+                        const int32_t rope_pos0 = (!mrope_host.empty() && (size_t) next_pos * 3 < mrope_host.size())
+                                                      ? mrope_host[(size_t) next_pos * 3]
+                                                      : (int32_t) next_pos;
+                        const int want_d = std::min({(int) drafts.size(), dfly2.max_drafts(), next_cap - 1});
+                        strata::core::Dfly2Drafter::More dfly2_more;
+                        if (o.draft_conf > 0.0) {
+                            dfly2_more = [&](int n_made, const float* pr) {
+                                double prod = 1.0;
+                                for (int i = 0; i < n_made; ++i) prod *= (double) pr[i];
+                                return prod >= df2_conf;
+                            };
+                        } else if (!minp_rule) {
+                            dfly2_more = [&](int n_made, const float* pr) {
+                                return policy.mtp_extend(pr, n_made, next_cap);
+                            };
+                        } else if (o.spec_min_p > 0.0) {
+                            dfly2_more = [&](int n_made, const float* pr) {
+                                return pr[n_made - 1] >= (float) o.spec_min_p;
+                            };
+                        }
+                        drafted = dfly2.draft(ss, g, ver.head_mixed_row_dev(a), sel_ptrs, ver.step_row_dev(a),
+                                              outv[(size_t) a], rope_pos0, dd, pp, err, want_d, nullptr, dfly2_more,
+                                              next_pos);
+                        for (size_t i = 0; i < drafts.size() && i < (size_t) want_d; ++i) {
+                            drafts[(size_t) i] = dd[i];
+                            dprob[(size_t) i] = pp[i];
+                        }
+                    }
+                } else {
+                    df2_width = block_selected == 1 && o.spec >= strata::kernels::kWindowMaxT
+                        ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
+                    df2.set_block_rows(df2_width);
+                    int32_t dd[strata::core::Dflash2Drafter::kMaxDrafts] = {};
+                    float pp[strata::core::Dflash2Drafter::kMaxDrafts] = {};
+                    drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                    for (size_t i = 0; i < drafts.size() && i < (size_t) df2_width - 1; ++i) {
+                        drafts[(size_t) i] = dd[i];
+                        dprob[(size_t) i] = pp[i];
+                    }
+                    df2.note_rows(window.data(), a + 1, p);
                 }
-                df2.note_rows(window.data(), a + 1, p);
             } else if (!drafted && cur_mtp) {
                 // the chain on the device drafts the whole chain without draft()'s rules: not where STRATA_SPEC_COST's
                 // chain rule picks the window, nor for a gated proposal or a probabilistic window (as serve's)
@@ -19775,7 +21603,7 @@ int main(int argc, char** argv) {
                     drafted = mtp.draft(ran_tree ? (a + 1) : T, outv.data(), p, a, drafts.data(), err, dprob.data(),
                                         gated_proposal ? gated_more : draft_more, nullptr, gated_proposal ? &generation : nullptr);
                 }
-                if (drafted && df2_loaded && intra_hybrid_on) {
+                if (drafted && df2_loaded && !dfly2_mode && intra_hybrid_on) {
                     if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                 }
             } else if (!drafted) {
@@ -19823,13 +21651,14 @@ int main(int argc, char** argv) {
                 source_policy.defer_cost(std::max<int64_t>(p - a - 2 + T, p + S_mtp), T, round_ms);
             const bool timed = timed_round && !ver.captured_last();
             if (timed && chain_n == 0) {
+                const int round_steps = skip_neural_next ? 0 : ((cur_df2 && !dfly2_mode) ? 1 : -1);
                 if (copy_hybrid_on) {
                     hdec.use_copy = from_sfx;
                     hdec.window_rows = hybrid_total_rows;
                     hybrid_ctrl.observe(policy, hdec, hybrid_total_accepted, from_sfx ? sfx_match : 0, policy_ms,
-                                        skip_neural_next ? 0.0 : last_neural_draft_ms);
+                                        skip_neural_next ? 0.0 : last_neural_draft_ms, round_steps);
                 } else {
-                    policy.observe(from_sfx, T, a, sfx_match, policy_ms);
+                    policy.observe(from_sfx, T, a, sfx_match, policy_ms, round_steps);
                 }
             } else if (timed) {
                 policy.observe_chain(T_mtp, chain_n, a, cm, policy_ms);
@@ -20095,7 +21924,7 @@ int main(int argc, char** argv) {
             std::printf("%-24s   wait-park %.3f  drain %.3f  re-park %.3f  ms/token\n",
                         "  pool phases", wp / per, dr / per, rp / per);
         }
-        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
+        std::printf("%-24s %lld blobs read\n", "  expert blobs", srcp ? (long long) srcp->reads() : 0ll);
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
             std::printf("  CUDA%d experts           %lld routed entries computed\n",
                         r + 1, (long long) remote_experts[(size_t) r].computed());
@@ -20162,6 +21991,7 @@ int main(int argc, char** argv) {
     strata::core::session_release(ss);
     strata::gpu::free(sbuf);
     strata::gpu::free(arena);
+    mix_loader.release_all();
     strata::kernels::flash_loop::free();
     return 0;
 }

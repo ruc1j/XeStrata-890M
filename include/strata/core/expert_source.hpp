@@ -116,8 +116,10 @@ uint64_t ram_reserve_bytes();
 void set_ram_reserve_bytes(uint64_t bytes);
 
 /// A headroom kept free beside a RAM copy or cache, raised to the RAM reserve: the copy (an engine's experts, the
-/// image engine's streamed layers) takes less, so the reserve stays free.
-inline uint64_t ram_headroom(uint64_t headroom) { return std::max(headroom, ram_reserve_bytes()); }
+/// image engine's streamed layers) takes less, so the reserve stays free.  When XESTRATA_RAM_HEADROOM_MIB /
+/// STRATA_RAM_HEADROOM_MIB is set to a positive MiB value, it replaces the automatic headroom (while still keeping at
+/// least ram_reserve_bytes(), #104).
+uint64_t ram_headroom(uint64_t headroom);
 
 /// #4051 (upstream 07d5ecfac): wait for the RAM an arena needs to come back.  An engine that was still exiting (or a
 /// program that was ending) holds memory a few seconds longer than its process; loading into that shortfall sent a 60 GiB
@@ -1346,7 +1348,7 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
 /// native_expert_supported has no kernels for, or (`mixed_gu` false: Qwen3.8's experts, which take one gate/up type)
 /// a gate and up of different types.  Both engines check it at startup, before anything is allocated (upstream
 /// efeffd8): an unsupported type would only fail inside the first window.  --check-model reports it.
-std::vector<std::string> native_layer_problems(bool mixed_gu);
+std::vector<std::string> native_layer_problems(bool mixed_gu, bool allow_r1q2 = false);
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst,
                           const strata::kernels::cpu::ExpertLayout& lay, int threads);
 

@@ -64,6 +64,8 @@ struct Form {
     bool rotated = true;
     uint32_t mad_a = kDefaultMadA;
     uint32_t mad_b = kDefaultMadB;
+
+    constexpr bool has_256_group() const noexcept { return scale == ScaleKind::U8Group256RowBf16; }
 };
 
 constexpr bool is_trellis(Kind k) noexcept { return k == Kind::TrellisMad || k == Kind::TrellisLut; }
@@ -228,6 +230,9 @@ struct WeightDev {
     const void* scale2 = nullptr;   ///< RowF32: optional float[K/128] col_factor; E4m3: float*; U8Group256: uint16_t*
     const int8_t* lut = nullptr;    ///< TrellisLut: int8[1<<L]; ScalarTable: int8[256]
     const uint8_t* zeros = nullptr; ///< Zero: tile-major u8[N, K/128]
+
+    constexpr int N() const noexcept { return rows; }
+    constexpr int K() const noexcept { return cols; }
 };
 
 /// One width class of a vocabulary-weighted lm_head (vhead).
@@ -255,11 +260,13 @@ bool mma_usable(void* stream);
 /// 0=DP4a, 1=Intel XMX16, 2=Intel XMX8, 3=AMD WMMA, 4=NVIDIA sm_80+ mma_s8, 5=joint_matrix 16x16x16.
 int mma_backend_kind(void* stream);
 
-/// Fused fwht128 + int8 activation quantization (FP32 or BF16 input).
+/// Fused fwht128 + int8 activation quantization (FP32, BF16, or FP16 input).
 void had_quant_act_i8(const float* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode,
                       void* stream);
 void had_quant_act_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode,
                            void* stream);
+void had_quant_act_i8_f16(const uint16_t* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode,
+                          void* stream, bool rotated = true);
 
 /// Fused (optional residual add) + RMSNorm((w + wadd)) + fwht128 + int8 activation quantization.
 void rmsnorm_had_quant_i8(const float* x, float* residual_inout, const float* norm_w, int M, int K, float eps,
@@ -271,9 +278,9 @@ void rmsnorm_had_quant_i8_bf16(const uint16_t* x, uint16_t* residual_inout, cons
 /// Fused gated product (silu(gate)*up or sigmoid(gate)*up) + fwht128 + int8 quantization.
 /// When `up_opt` is nullptr, `gate_up` is packed [M, 2*K] (gate first half, up second half).
 void gated_had_quant_i8(const float* gate_up, const float* up_opt, int M, int K, ActMode act, int8_t* q, float* s,
-                        float* out_gated_opt, ActScaleMode mode, void* stream);
+                        float* out_gated_opt, ActScaleMode mode, void* stream, bool rotated = true);
 void gated_had_quant_i8_bf16(const uint16_t* gate_up, const uint16_t* up_opt, int M, int K, ActMode act, int8_t* q,
-                             float* s, uint16_t* out_gated_opt, ActScaleMode mode, void* stream);
+                             float* s, uint16_t* out_gated_opt, ActScaleMode mode, void* stream, bool rotated = true);
 
 /// Generic IQR GEMM / GEMV: Y[M, N] = X[M, K] @ W[N, K]^T (or += when `add` is true).
 /// Automatically selects Split-K DP4a GEMV vs 3-GPU int8 MMA (XMX / WMMA / NVIDIA mma_s8 / joint_matrix).
@@ -281,6 +288,15 @@ void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y
           bool add = false);
 void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y, int64_t ldy, void* stream);
 void gemm_f16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y_f16, int64_t ldy, void* stream);
+
+/// Virtual-concatenated IQR GEMM pair sharing the same quantized activation `(xq, xs)`.
+/// `out_kind`: 0 = FP32 (`float*`), 1 = BF16 (`uint16_t*`), 2 = FP16 (`uint16_t*`).
+/// Switches `(w0, y0, ldy0, out_kind0)` and `(w1, y1, ldy1, out_kind1)` by N-tile index `tn` in a single launch
+/// when `w0.cols == w1.cols && w0.form.rotated == w1.form.rotated &&
+/// w0.form.has_256_group() == w1.form.has_256_group() && (w0.rows % 128 == 0)`, falling back to two sequential
+/// `gemm*` calls sharing `(xq, xs)` otherwise.
+void gemm_pair_ex(const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs, int M,
+                  void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1, void* stream);
 
 /// Typed W0-2 wrapper over ActView: enforces I8 + RadFwht128UnnormI8 input and dispatches FP32 / BF16 / FP16 output.
 inline void gemm_view(const WeightDev& w, const strata::prefill::ActView& xq_view,
@@ -317,6 +333,10 @@ void logits_vocab_bf16(const VheadDev& head, const uint16_t* x, int64_t ldx, int
 /// Unrotated int8 lm_head (IQ6R-L..IQ8R): Y[M, N] = X[M, K] @ W_i8[N, K]^T.
 void logits_i8(const WeightDev& head_i8, const float* x, int64_t ldx, int M, float* logits, int64_t ld_logits,
                void* stream);
+/// Indexed unrotated int8 lm_head for DraftHeadSketch candidate verification:
+/// out[i] = dot(W_i8[vocab_map ? vocab_map[cand[i]] : cand[i]], x) for i in [0, n_cand).
+void logits_i8_indexed(const WeightDev& head_i8, const float* x, const int32_t* cand, const int32_t* vocab_map,
+                       int n_cand, float* out, void* stream);
 
 /// Embedding lookup from canonical row-major IQR table (TrellisLut, TrellisMad, SignedI8, ScalarTable, Zero).
 /// Applies inverse unnormalized fwht128 when `embed_canonical.form.rotated` is true.
@@ -341,16 +361,21 @@ void rmsnorm_had_quant_i8_bf16(const uint16_t* x, uint16_t* residual_inout, cons
                                float eps, float wadd, int8_t* q, float* s, uint16_t* out_norm_opt, ActScaleMode mode);
 
 void gated_had_quant_i8(const float* gate_up, const float* up_opt, int M, int K, ActMode act, int8_t* q, float* s,
-                        float* out_gated_opt, ActScaleMode mode);
+                        float* out_gated_opt, ActScaleMode mode, bool rotated = true);
 void gated_had_quant_i8_bf16(const uint16_t* gate_up, const uint16_t* up_opt, int M, int K, ActMode act, int8_t* q,
-                             float* s, uint16_t* out_gated_opt, ActScaleMode mode);
+                             float* s, uint16_t* out_gated_opt, ActScaleMode mode, bool rotated = true);
 
 /// Decode one row of a repacked WeightDev to its int8 values `[w.cols]`.
 void dequant_row_i8(const WeightDev& w, int row, int8_t* out_i8);
 
 /// CPU GEMM over a repacked WeightDev (bit-exact integer dots per 128/256 group, matching GPU).
 void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, bool add = false);
+/// Row-range variant of `cpu::gemm` for multi-core row striping over `[r0, r1)` (`0 <= r0 <= r1 <= w.rows`).
+void gemm_rows(const WeightDev& w, const int8_t* xq, const float* xs, int M, int r0, int r1, float* y, int64_t ldy,
+               bool add = false);
 void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y, int64_t ldy);
+void gemm_pair_ex(const WeightDev& w0, const WeightDev& w1, const int8_t* xq, const float* xs, int M,
+                  void* y0, int64_t ldy0, int out_kind0, void* y1, int64_t ldy1, int out_kind1);
 
 /// Direct CPU oracle GEMM from canonical .rad planes (no repacking required).
 void gemm_canonical(const Form& f, int rows, int cols, const CanonicalPlanes& planes, const int8_t* xq,

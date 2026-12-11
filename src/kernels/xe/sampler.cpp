@@ -10,6 +10,7 @@
 // smaller index), and lane 0 of a butterfly combines the same lanes in the same order as CUDA's shuffle-down tree.
 #include "strata/kernels/sampler.hpp"
 #include "xe_shuffle.hpp"
+#include "strata/core/gpu.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/kernels/exact.hpp"
@@ -89,8 +90,13 @@ inline D gumbel_noise(uint64_t seed, uint64_t counter, uint32_t token) {
         const D u = ((D) (h >> 12) + 0.5) * (1.0 / 4503599627370496.0);   // (0, 1), never 0 or 1
         return -sycl::log(-sycl::log(u));
     } else {
-        const D u = ((D) (uint32_t) (h >> 41) + 0.5f) * (1.0f / 8388608.0f);
-        return -sycl::log(-sycl::log(u));
+        // Exact 64-bit dyadic uniform v = 1 - u in [2^-64, 1 - 2^-24] via 64-bit clz so the upper Gumbel tail
+        // -log(-log1p(-v)) retains full FP32 mantissa precision down to v = 2^-64 (G up to ~44.36) without FP64.
+        const uint64_t nz = h | 1ull;
+        const uint32_t lz = (uint32_t) sycl::clz(nz);
+        const uint32_t mant = (uint32_t) ((nz << lz) >> 40) & 0x7FFFFFu;
+        const float v = sycl::bit_cast<float>(((126u - lz) << 23) | mant);
+        return -sycl::log(-sycl::log1p(-v));
     }
 }
 
@@ -216,7 +222,7 @@ inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, con
                           const int32_t* sub_to_id = nullptr, SampleCandidates* out_cands = nullptr,
                           bool need_pick = true, spec::DraftDeviceOut* out_dist = nullptr, bool traversal_draw = false,
                           int draft_j = 0, bool gate_qmax = false) {
-    const float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
+    float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
     int n_keep = k;
     float mx = sel_logit[0];
     for (int i = 1; i < k; ++i) mx = sycl::fmax(mx, sel_logit[i]);
@@ -238,6 +244,44 @@ inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, con
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
     if (n_keep < 1) n_keep = 1;
+    if (pp.edt && pp.temperature > 0.0f && !pp.greedy) {
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        const float pos_inf = std::numeric_limits<float>::infinity();
+        auto is_fin = [&](float x) { return x > neg_inf && x < pos_inf && x == x; };
+        int n_fin = 0;
+        D z_max = (D) 0;
+        for (int i = 0; i < n_keep; ++i) {
+            const float raw = sel_logit[i];
+            if (is_fin(raw)) {
+                const D z = (D) raw;
+                z_max = (n_fin == 0) ? z : sycl::fmax(z_max, z);
+                ++n_fin;
+            }
+        }
+        D alpha = (D) 0;
+        if (n_fin >= 2) {
+            D sum_w = (D) 0;
+            for (int i = 0; i < n_keep; ++i) {
+                const float raw = sel_logit[i];
+                if (is_fin(raw)) sum_w += sycl::exp((D) raw - z_max);
+            }
+            if (sum_w > (D) 0) {
+                const D inv_sum = (D) 1 / sum_w;
+                D entropy = (D) 0;
+                for (int i = 0; i < n_keep; ++i) {
+                    const float raw = sel_logit[i];
+                    if (is_fin(raw)) {
+                        const D p_i = sycl::exp((D) raw - z_max) * inv_sum;
+                        if (p_i > (D) 0) entropy -= p_i * sycl::log(p_i);
+                    }
+                }
+                const D kref = sycl::fmax((D) pp.edt_kref, (D) 1.000001);
+                alpha = sycl::clamp(entropy / sycl::log(kref), (D) 0, (D) 1);
+            }
+        }
+        const float raw_t = (float) ((D) pp.edt_min + ((D) pp.edt_max - (D) pp.edt_min) * alpha);
+        inv_t = 1.0f / sycl::fmax(raw_t, 1.0e-6f);
+    }
     if (out_cands != nullptr && tid == 0) {
         const float neg_inf = -std::numeric_limits<float>::infinity();
         int cnt = 0;
@@ -415,7 +459,7 @@ sycl::event sample_launch(sycl::queue& q, const float* logits, int n_tokens, int
         sycl::local_accessor<int, 1> sel_ids(sycl::range<1>(KMAX), h);
         sycl::local_accessor<float, 1> sel_logit(sycl::range<1>(KMAX), h);
         h.parallel_for<SampleKernel<THREADS, D, NF>>(sycl::nd_range<1>((size_t) n_tokens * THREADS, THREADS),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0);
             const int tid = (int) it.get_local_id(0);
             const sycl::sub_group sg = it.get_sub_group();
@@ -531,7 +575,7 @@ sycl::event split_stage1(sycl::queue& q, const float* logits, int n_tokens, int 
         sycl::local_accessor<float, 1> sv(sycl::range<1>(SPLIT_T / WARP), h);
         sycl::local_accessor<int, 1> si(sycl::range<1>(SPLIT_T / WARP + 1), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) nb * SPLIT_T}, {1, (size_t) SPLIT_T}),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, SPLIT_T), sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0), j = (int) it.get_group(1), tid = (int) it.get_local_id(1);
             const int base = j * SPLIT_BL, n = sycl::min(SPLIT_BL, n_vocab - base);
             const float* l = logits + (size_t) t * n_vocab;
@@ -603,7 +647,7 @@ sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParam
         sycl::local_accessor<int, 1> sel_ids(sycl::range<1>(KMAX), h);
         sycl::local_accessor<float, 1> sel_logit(sycl::range<1>(KMAX), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) SPLIT_T}, {1, (size_t) SPLIT_T}),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, SPLIT_T), sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0), tid = (int) it.get_local_id(1);
             const sycl::sub_group sg = it.get_sub_group();
             for (int c = tid; c < m; c += SPLIT_T) {
@@ -947,7 +991,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                 sycl::local_accessor<int, 1> si(sycl::range<1>(kNw), h);
                 h.parallel_for(
                     sycl::nd_range<2>({(size_t) n_tokens, (size_t) kGreedyBlocks * kGreedyWg}, {1, kGreedyWg}),
-                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kGreedyWg), sycl::reqd_sub_group_size(WARP)]] {
                         const int t = (int) it.get_group(0);
                         const int blk = (int) it.get_group(1);
                         const int tid = (int) it.get_local_id(1);
@@ -982,7 +1026,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                 sycl::local_accessor<int, 1> si(sycl::range<1>(kNw), h);
                 h.parallel_for(
                     sycl::nd_range<2>({(size_t) n_tokens, kGreedyBlocks}, {1, kGreedyBlocks}),
-                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kGreedyBlocks), sycl::reqd_sub_group_size(WARP)]] {
                         const int t = (int) it.get_group(0);
                         const int tid = (int) it.get_local_id(1);
                         float wv = bv[(size_t) t * kGreedyBlocks + (size_t) tid];
@@ -1117,7 +1161,9 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     auto* lv = static_cast<float*>(scratch);
     auto* li = reinterpret_cast<int32_t*>(lv + (size_t) nb * KMAX);
     auto* counts = li + (size_t) nb * KMAX;
-    q.memset(counts, 0, (size_t) nv * sizeof(int32_t));
+    if (!strata::gpu::memset_async(counts, 0, (size_t) nv * sizeof(int32_t), stream)) {
+        throw core::DeviceError("coupled_draft_sample: zero counts: " + std::string(strata::gpu::last_error()));
+    }
     q.parallel_for(sycl::range<1>((size_t) cap), [=](sycl::id<1> i) {
         const int h = core::coupled_hist_len(params->penalty_last_n, cap);
         if ((int) i[0] >= h) return;

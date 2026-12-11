@@ -228,9 +228,11 @@ Where the fork kept its own shape (an integrated GPU on the HIP backend is decid
 - the HC up product's integer arm (`XESTRATA_GR_UP_DP4A`): only with `=1` on an integrated GPU on the HIP backend.
   Upstream picks the arm by timing while the engine runs, and the 890M's 6 chats changed from start to start; the
   speed was within the run-to-run spread.
-- the BF16 GEMV at one row: the work-group form on an integrated GPU on the HIP backend (`XESTRATA_MMVF_T1` picks
+- the BF16 GEMV: at one row, the work-group form on an integrated GPU on the HIP backend (`XESTRATA_MMVF_T1` picks
   another). With the vec2 form upstream picks by timing, a token's row had other bits in a window of one row than in
-  one of several, so the 890M's answers followed the windows' sizes and changed from start to start.
+  one of several, so the 890M's answers followed the windows' sizes and changed from start to start. Among the
+  multi-row forms, the MMA form runs only with `XESTRATA_MMVF_MMA=1` and the 2-rows form only with `XESTRATA_MMVF_R2=1`
+  (both change bits against the single-row call).
 - KV: the engine's default on an integrated GPU on the HIP backend stays FP16; on an integrated AMD GPU setup passes
   int8 above an 8K context. Upstream's default is i6r. The fork's prompt attention (`PA_FAST`) reads FP16, int8 and
   q4_0 only; with i6r the 3,378-token prefill ran 324.3 tok/s, with int8 327.7, the decode at the same speed.

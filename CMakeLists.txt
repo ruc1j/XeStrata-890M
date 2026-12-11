@@ -14,7 +14,7 @@ set(STRATA_UPSTREAM_COMMIT "3f72fa2")
 # version is <upstream>-<revision> everywhere: the version name (the tag, what the engine says) xe<upstream>-<revision>
 # (xe0.1.43.1-1), the packages <upstream>-<revision> (rpm: Version and Release).  Before 2026-10-13 a later release
 # took a fifth number instead (xe0.1.43.1 was 0.1.43's second), which upstream's own 0.1.43.1 then collided with.
-set(XESTRATA_REVISION 1)
+set(XESTRATA_REVISION 3)
 set(XESTRATA_VERSION "${STRATA_UPSTREAM_VERSION}-${XESTRATA_REVISION}")
 set(STRATA_VERSION_NAME "xe${XESTRATA_VERSION}")
 # The packages' version: an upstream pre-release (0.2.0-beta) with "~" for its "-" (0.2.0~beta), which deb and rpm
@@ -650,7 +650,9 @@ if(STRATA_ENABLE_XE)
                                     src/core/tune_cache.cpp src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
                                     src/kernels/xe/mamba2.cpp
                                     src/kernels/xe/ernie5_5.cpp
-                                    src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp src/kernels/xe/shead.cpp
+                                    src/kernels/xe/suzume.cpp
+                                    src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp
+                                    src/kernels/xe/dfly2.cpp src/kernels/xe/shead.cpp
                                     src/kernels/xe/rad_ops.cpp)
   # Host-only CUDA runtime/library wrappers (cublasLt, cuDNN, CUTLASS images): kept out of strata_kernels so their
   # CUDA-version-specific headers and cubins never invalidate strata_kernels' SPIR-V / AMD ccache or device links.
@@ -779,14 +781,16 @@ if(STRATA_ENABLE_XE)
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
                                    src/core/gguf_expert_source.cpp src/core/elastic_kv_ssd.cpp
                                    src/core/kv_split_decode.cpp src/core/conversation_arena.cpp
-                                   src/core/remote_experts.cpp src/core/expert_cache.cpp src/core/native_head.cpp
-                                   src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
+                                   src/core/remote_experts.cpp src/core/expert_cache.cpp
+                                   src/core/startup_staging_pool.cpp src/core/native_head.cpp
+                                   src/core/native_dense.cpp src/core/mix_loader.cpp
+                                   src/core/verify.cpp src/core/moe_window.cpp
                                    src/core/latent.cpp
                                    src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_loop.cpp
-                                   src/core/plain_model_ernie.cpp
+                                   src/core/plain_model_ernie.cpp src/core/plain_model_suzume.cpp
                                    src/core/pcie_split.cpp src/core/pcie_auto.cpp
                                    src/artifact/yskn.cpp
-                                   src/core/mtp.cpp src/core/dflash2.cpp src/core/dspark.cpp
+                                   src/core/mtp.cpp src/core/dflash2.cpp src/core/dfly2.cpp src/core/dspark.cpp
                                    src/core/shead.cpp src/core/bdraft2.cpp src/core/bdraft2_runner.cpp
                                    src/core/rad_dflash2_runner.cpp
                                    src/core/conversation_snapshot.cpp
@@ -796,6 +800,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/twindex_capture.cpp
                                    src/core/draft_ring_log.cpp
                                    src/core/conversation_memory.cpp src/core/conversation_disk.cpp
+                                   src/core/host_range_lock.cpp
                                    src/core/conversation_file.cpp src/core/control_vector.cpp
                                    src/core/vmm.cpp src/core/draft_head.cpp
                                    src/core/grammar.cpp src/core/script_guard.cpp src/core/plain_cpu.cpp
@@ -1161,7 +1166,8 @@ if(STRATA_ENABLE_XE)
   # src/kernels/xe/iq_mmq.cpp is written for, and the FP16 GEMM path elsewhere.  Upstream 0.1.38's quantized and fused
   # expert products on the decode kernels' DP4a dots ran at 0.34x and 0.25x of it on the B70 and were dropped.
   add_library(strata_prefill STATIC src/prefill/gemm.cpp src/prefill/kernels.cpp src/prefill/gdn_tc.cpp
-                                    src/prefill/gdn_chunk.cpp src/prefill/prefill.cpp src/prefill/moe_mmq.cpp
+                                    src/prefill/gdn_chunk.cpp src/prefill/gdn_chunk_esimd.cpp
+                                    src/prefill/prefill.cpp src/prefill/moe_mmq.cpp
                                     src/prefill/plain_prompt.cpp src/prefill/plain_prompt_glm5.cpp
                                     src/prefill/plain_prompt_ernie.cpp)
   target_include_directories(strata_prefill PUBLIC include)
@@ -1207,19 +1213,22 @@ if(STRATA_ENABLE_XE)
     endif()
   endif()
 
+  # the vision encoder the chat's picture reader, the in-engine dynamic vision loan, and the image engine share
+  # (Qwen3-VL's ViT, src/core/vision.cpp), with the attention, row kernels, and host image decode/resize helpers
+  # (src/kernels/xe/image_attn.cpp, image_sdpa.cpp, vision_rows.cpp, src/image/qi_image_io.cpp, img_crop.cpp,
+  # img_color.cpp), and strata-vision, the standalone picture reader on GPU or CPU.
+  add_library(strata_vision STATIC src/core/vision.cpp src/kernels/xe/image_attn.cpp src/kernels/xe/image_sdpa.cpp
+                           src/kernels/xe/vision_rows.cpp src/image/qi_image_io.cpp src/image/img_crop.cpp
+                           src/image/img_color.cpp)
+  target_include_directories(strata_vision PUBLIC include)
+  target_include_directories(strata_vision SYSTEM PRIVATE third_party/main/stb)
+  set_source_files_properties(src/image/qi_image_io.cpp PROPERTIES COMPILE_OPTIONS "-w")
+  target_link_libraries(strata_vision PUBLIC strata_prefill strata_kernels strata_kernels_cpu)
+
   # `strata generate` (P2.S6): the program that composes the components into tokens
   add_executable(strata src/program/generate.cpp src/program/plain_generate.cpp src/program/option_scope.cpp)
   strata_utf8_manifest(strata)
-  target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
-
-  # the vision encoder the chat's picture reader and the image engine share (Qwen3-VL's ViT, src/core/vision.cpp), with
-  # the attention and the row kernels it shares with the image engine (src/kernels/xe/image_attn.cpp, image_sdpa.cpp,
-  # vision_rows.cpp), and strata-vision, the chat's picture reader that runs it on the GPU or, without --gpu, on the CPU
-  # (tools/vision/strata_vision.cpp; the CPU's rows are kernels/cpu/vision_cpu.hpp's).
-  add_library(strata_vision STATIC src/core/vision.cpp src/kernels/xe/image_attn.cpp src/kernels/xe/image_sdpa.cpp
-                           src/kernels/xe/vision_rows.cpp)
-  target_include_directories(strata_vision PUBLIC include)
-  target_link_libraries(strata_vision PUBLIC strata_prefill strata_kernels)
+  target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec strata_vision)
 
   # the image engine (Qwen-Image-2.1's DiT, src/image/): its kernels and the DiT; strata-image-probe, one block of the
   # DiT against tools/image/qi21_ref.py's NumPy reference, and strata-image-dit-probe, the whole DiT and its sampler
@@ -1229,7 +1238,7 @@ if(STRATA_ENABLE_XE)
                            src/image/dit_loras.cpp src/image/image_lora.cpp
                            src/image/w8_choice.cpp
                            src/image/qi_vae.cpp src/image/qi_pipeline.cpp
-                           src/image/img_start.cpp src/image/img_crop.cpp src/image/img_color.cpp
+                           src/image/img_start.cpp
                            src/image/tile_sides.cpp src/image/img_out.cpp
                            src/upscale/upscale.cpp src/upscale/esrgan.cpp src/upscale/seedvr2_dit.cpp
                            src/upscale/seedvr2.cpp src/image/yolo_detect.cpp
@@ -1251,7 +1260,7 @@ if(STRATA_ENABLE_XE)
                            src/image/moss_pipeline.cpp
                            src/image/anima_dit.cpp src/image/anima_pipeline.cpp src/image/flow_sampler.cpp
                            src/image/guidance.cpp
-                           src/image/qi_stream.cpp src/image/qi_image_io.cpp
+                           src/image/qi_stream.cpp
                            src/image/comfy_quant_file.cpp src/image/comfy_quant_kernels.cpp
                            src/image/image_preprocess.cpp src/image/image_vit.cpp
                            src/image/hunyuanimage3_file.cpp
@@ -1961,6 +1970,9 @@ if(STRATA_ENABLE_XE)
     add_executable(ernie5_5_parity src/kernels/ernie5_5_parity.cpp)
     target_link_libraries(ernie5_5_parity PRIVATE strata_kernels)
     add_test(NAME ernie5_5_parity COMMAND ernie5_5_parity)
+    add_executable(suzume_parity src/kernels/suzume_parity.cpp)
+    target_link_libraries(suzume_parity PRIVATE strata_kernels)
+    add_test(NAME suzume_parity COMMAND suzume_parity)
     # the reads IGC 2.27 to 2.30 miscompile for Xe2 GPUs, through the runtime's workaround (AGENTS.md)
     add_executable(igc_gep_probe src/kernels/igc_gep_probe.cpp)
     target_link_libraries(igc_gep_probe PRIVATE strata_kernels)
@@ -2215,6 +2227,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(message_boundary_test src/program/message_boundary_test.cpp)
   target_include_directories(message_boundary_test PRIVATE include)
   add_test(NAME message_boundary_test COMMAND message_boundary_test)
+  add_executable(vision_loan_test src/core/vision_loan_test.cpp)
+  target_include_directories(vision_loan_test PRIVATE include)
+  add_test(NAME vision_loan_test COMMAND vision_loan_test)
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)
@@ -2315,6 +2330,17 @@ if(STRATA_BUILD_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+  # --conversation-save async disk queue (host only): enqueue, flush, zero-I/O pending hit, supersede drop, limits
+  add_executable(conversation_disk_test src/core/conversation_disk_test.cpp src/core/conversation_disk.cpp
+                                        src/core/prefix_cache.cpp)
+  target_include_directories(conversation_disk_test PRIVATE include)
+  target_link_libraries(conversation_disk_test PRIVATE strata_platform)
+  if(STRATA_BLOSC2_INCLUDE AND STRATA_BLOSC2_LIB)
+    target_include_directories(conversation_disk_test PRIVATE ${STRATA_BLOSC2_INCLUDE})
+    target_compile_definitions(conversation_disk_test PRIVATE STRATA_HAVE_BLOSC2=1)
+    target_link_libraries(conversation_disk_test PRIVATE ${STRATA_BLOSC2_LIB})
+  endif()
+  add_test(NAME conversation_disk_test COMMAND conversation_disk_test)
   # SAVE's opt-in reclaim (--session-save-reclaim, upstream 73ed39ae): which host caches go, in which order, and that
   # the RAM check runs again after each step
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
@@ -2351,7 +2377,8 @@ add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu
             src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp src/kernels/cpu/i8_gemm_avx512.cpp
             src/kernels/cpu/cpu_ops.cpp src/kernels/cpu/vision_cpu.cpp src/kernels/cpu/vision_cpu_avx2.cpp
             src/kernels/cpu/vision_cpu_avx512.cpp src/kernels/cpu/resize_rows.cpp src/kernels/cpu/resize_rows_avx2.cpp
-            src/kernels/cpu/latent_rows.cpp src/quant/sk_codecs.cpp src/quant/sk_codecs_avx512.cpp
+            src/kernels/cpu/latent_rows.cpp src/kernels/cpu/pinned_copy.cpp
+            src/quant/sk_codecs.cpp src/quant/sk_codecs_avx512.cpp
             src/artifact/rad_reader.cpp src/kernels/cpu/iqr_cpu.cpp src/kernels/cpu/iqr_moe_cpu.cpp)
 target_include_directories(strata_kernels_cpu PUBLIC include)
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
@@ -2413,6 +2440,7 @@ set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/canon_expert.cpp
 # dispatch file to know whether the VNNI copy exists to be reached.
 set_property(SOURCE src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp src/kernels/cpu/i8_gemm_avx512.cpp
              src/kernels/cpu/resize_rows.cpp src/kernels/cpu/resize_rows_avx2.cpp src/quant/sk_codecs.cpp
+             src/kernels/cpu/iqr_cpu.cpp
              APPEND PROPERTY
              COMPILE_DEFINITIONS ${_strata_avxvnni})
 # AVX-VNNI-INT8 (Arrow Lake, Lunar Lake and later): the int8 product's vpdpbssd copy (i8_gemm_rows.inl), in functions
@@ -2429,7 +2457,8 @@ int main() {
 ]=] STRATA_HAVE_AVXVNNIINT8_INTRINSICS)
 unset(CMAKE_REQUIRED_FLAGS)
 if(STRATA_HAVE_AVXVNNIINT8_INTRINSICS)
-  set_property(SOURCE src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp APPEND PROPERTY
+  set_property(SOURCE src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp src/kernels/cpu/iqr_cpu.cpp
+               APPEND PROPERTY
                COMPILE_DEFINITIONS STRATA_AVXVNNIINT8=1)
 endif()
 find_package(Threads REQUIRED)

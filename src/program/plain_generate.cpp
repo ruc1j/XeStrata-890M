@@ -19,7 +19,11 @@
 #include "strata/program/gen_keys.hpp"
 #include "strata/program/id_list.hpp"
 #include "strata/program/info_line.hpp"
+#include "strata/program/media_cache.hpp"
 #include "strata/program/shared_options.hpp"
+#include "strata/program/vision_loan_cmd.hpp"
+
+#include "strata/core/vision.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/strata_manifest.hpp"
@@ -35,9 +39,11 @@
 #include "strata/core/device.hpp"
 #include "strata/core/ernie5_5_layout.hpp"
 #include "strata/core/grammar.hpp"
+#include "strata/core/no_repeat_ngram.hpp"
 #include "strata/core/script_guard.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dfly2.hpp"
 #include "strata/core/bdraft2_runner.hpp"
 #include "strata/core/rad_dflash2_runner.hpp"
 #include "strata/core/window_rows.hpp"
@@ -73,6 +79,7 @@
 #include "strata/platform/env.hpp"
 #include "strata/platform/process.hpp"
 #include "strata/platform/replace.hpp"
+#include "strata/platform/thread_name.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -90,6 +97,7 @@
 #include <fstream>
 #include <iterator>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -121,6 +129,7 @@ bool parse_ids(std::string_view text, std::vector<int32_t>& out) {
 // bytes after its data).
 std::string architecture(const std::string& path) {
     if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return "ernie5_5_moe";
+    if (std::filesystem::is_directory(path) && strata::is_suzume_safetensors_dir(path)) return "suzume";
     if (strata::artifact::is_strata_file(path)) {
         strata::artifact::StrataFileReader rd;
         strata::artifact::StrataManifest man;
@@ -131,7 +140,7 @@ std::string architecture(const std::string& path) {
         return man.arch;
     }
     if (strata::artifact::is_yskn_text_file(path)) return "inkling2_loop";   // a .yskn v2 Inkling-2-Mini text model
-    if (strata::rad::RadReader::probe(path)) {
+    if (strata::rad::RadReader::probe(path) || strata::rad::RadReader::probe_mix(path)) {
         strata::rad::RadReader rd;
         std::string err;
         if (!rd.open(path, err)) throw std::runtime_error(err);
@@ -155,8 +164,9 @@ bool is_ernie_arch(const std::string& arch) {
 // load, so the dense products' W8A8 choice (Gemm::llm_w8a8) and the int8 library it may load land before the
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
-    if (arch.empty() || is_ernie_arch(arch) || strata::artifact::is_strata_file(path) ||
-        strata::artifact::is_yskn_text_file(path) || strata::rad::RadReader::probe(path))
+    if (arch.empty() || is_ernie_arch(arch) || arch == "suzume" || strata::artifact::is_strata_file(path) ||
+        strata::artifact::is_yskn_text_file(path) || strata::rad::RadReader::probe(path) ||
+        strata::rad::RadReader::probe_mix(path))
         return false;
     try {
         const GgufModel m = GgufModel::open(path);
@@ -172,6 +182,14 @@ bool dense_gguf(const std::string& path, const std::string& arch) {
 std::vector<int32_t> eos_tokens(const std::string& path) {
     std::vector<int32_t> ids;
     if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return {2, 8};
+    if (std::filesystem::is_directory(path) && strata::is_suzume_safetensors_dir(path)) {
+        std::ifstream f(std::filesystem::path(path) / "config.json", std::ios::binary);
+        const std::string cfg((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        strata::ModelSpec spec;
+        std::string err;
+        if (strata::read_suzume_config_json(cfg, spec, err)) return {spec.suzume_eos_token_id};
+        return {3};
+    }
     if (strata::artifact::is_strata_file(path)) {
         strata::artifact::StrataFileReader rd;
         strata::artifact::StrataManifest man;
@@ -202,7 +220,7 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
         ids.erase(std::remove(ids.begin(), ids.end(), -1), ids.end());
         return ids;
     }
-    if (strata::rad::RadReader::probe(path)) {
+    if (strata::rad::RadReader::probe(path) || strata::rad::RadReader::probe_mix(path)) {
         strata::rad::RadReader rd;
         std::string err;
         if (rd.open(path, err) && rd.vocab()) {
@@ -232,7 +250,7 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
 // The id of the token spelled `text` in the GGUF's vocabulary, -1 when it has none
 int32_t token_id(const std::string& path, const char* text) {
     if (strata::artifact::is_strata_file(path) || strata::artifact::is_yskn_text_file(path)) return -1;
-    if (strata::rad::RadReader::probe(path)) {
+    if (strata::rad::RadReader::probe(path) || strata::rad::RadReader::probe_mix(path)) {
         strata::rad::RadReader rd;
         std::string err;
         if (!rd.open(path, err) || !rd.vocab() || text == nullptr) return -1;
@@ -307,7 +325,7 @@ bool wants_wide_window(const strata::core::PlainOptions& opt, bool serve) {
         !opt.split_at.empty() || opt.split_auto || opt.batch_slots != 0 || opt.cpu || opt.pipeline_windows >= 2 ||
         !strata::spec::probe_enabled() ||
         std::filesystem::path(opt.draft_model).extension() == ".yskn" ||
-        strata::rad::RadReader::probe(opt.draft_model))
+        strata::rad::RadReader::probe(opt.draft_model) || strata::rad::RadReader::probe_mix(opt.draft_model))
         return false;
     strata::core::Dflash2Drafter::PackShape shape;
     std::string err;
@@ -344,6 +362,10 @@ struct Checkpoint {
 };
 
 struct ConversationCache {
+    ConversationCache() = default;
+    ~ConversationCache() { clear_all(); }
+    ConversationCache(const ConversationCache&) = delete;
+    ConversationCache& operator=(const ConversationCache&) = delete;
     int64_t budget = -1;          // bytes; 0: off, -1: not given (plain_main sizes it, core's auto_conversation_cache_mib)
     int slots = 9999;             // --conversation-cache-slots; the default leaves it to the budget
     int64_t min_free = 2560ll << 20;
@@ -367,6 +389,81 @@ struct ConversationCache {
     };
     std::list<Entry> parked;      // most recent first
     std::optional<Entry> head;    // Candidate 8: protected system-prompt/tools snapshot outside LRU slots
+    size_t evictions = 0;
+    size_t locked = 0;
+    std::map<const void*, size_t> locked_ranges;
+    template <class Fn>
+    static void each_snap_range(const strata::core::PlainModel::Snapshot& s, Fn fn) {
+        if (s.frozen.empty()) {
+            for (const auto& part : s.parts)
+                if (!part.empty()) fn(part.data(), part.size());
+            return;
+        }
+        // Only lock handles whose background D2H copy has published ReadyHost; FrozenInVram handles are still being
+        // resized/filled by the worker thread and are picked up by lock_ready() once ready.
+        for (const auto& h : s.frozen) {
+            if (h.state() != strata::core::FreezeState::ReadyHost) continue;
+            for (const auto& part : h.host_parts())
+                if (!part.empty()) fn(part.data(), part.size());
+        }
+    }
+    void lock_entry(const Entry& e) {
+        if (budget <= 0) return;
+        const size_t cap = strata::core::conversation_lock_cap(
+            static_cast<size_t>(budget), locked, static_cast<uint64_t>(std::max<int64_t>(0, min_free)));
+        each_snap_range(e.snap, [&](const void* p, size_t n) {
+            if (locked >= cap || locked_ranges.count(p) != 0) return;
+            const size_t ask = std::min(n, cap - locked);
+            const size_t got = strata::core::kMlockRange.lock(p, ask);
+            if (got == 0) return;
+            locked_ranges[p] = got;
+            locked += got;
+        });
+    }
+    void unlock_entry(const Entry& e) {
+        each_snap_range(e.snap, [&](const void* p, size_t) {
+            const auto it = locked_ranges.find(p);
+            if (it == locked_ranges.end()) return;
+            strata::core::kMlockRange.unlock(p, it->second);
+            locked = locked > it->second ? locked - it->second : 0;
+            locked_ranges.erase(it);
+        });
+    }
+    void lock_ready() {
+        if (budget <= 0) return;
+        for (const Entry& e : parked) lock_entry(e);
+        if (head) lock_entry(*head);
+    }
+    void push_parked(Entry&& e) {
+        parked.push_front(std::move(e));
+        lock_entry(parked.front());
+    }
+    void pop_parked_back() {
+        if (parked.empty()) return;
+        unlock_entry(parked.back());
+        parked.pop_back();
+    }
+    Entry take_parked_back() {
+        unlock_entry(parked.back());
+        Entry out = std::move(parked.back());
+        parked.pop_back();
+        return out;
+    }
+    std::list<Entry>::iterator erase_parked(std::list<Entry>::iterator it) {
+        unlock_entry(*it);
+        return parked.erase(it);
+    }
+    void clear_head() {
+        if (head) {
+            unlock_entry(*head);
+            head.reset();
+        }
+    }
+    void clear_all() {
+        for (const Entry& e : parked) unlock_entry(e);
+        parked.clear();
+        clear_head();
+    }
     static int64_t entry_bytes(const Entry& e) {
         int64_t n = (int64_t) e.snap.bytes();
         for (const Checkpoint& c : e.checks) n += (int64_t) c.snap->bytes();
@@ -384,21 +481,24 @@ struct ConversationCache {
         if (head) n += entry_bytes(*head);
         return n;
     }
-    bool put_head(Entry&& e, const std::function<void(const Entry&)>& on_evict = {}) {
+    bool put_head(Entry&& e, const std::function<void(Entry&&)>& on_evict = {}) {
         if (budget <= 0) return false;
         const int64_t need = entry_bytes(e);
         if (need > budget) return false;
         int64_t cur = used() - (head ? entry_bytes(*head) : 0);
         bool dropped = false;
         while (!parked.empty() && cur + need > budget) {
-            if (on_evict) on_evict(parked.back());
             cur -= entry_bytes(parked.back());
-            parked.pop_back();
+            Entry ev = take_parked_back();
+            if (on_evict) on_evict(std::move(ev));
+            ++evictions;
             dropped = true;
         }
         if (dropped) strata::core::release_free_heap();
         if (cur + need > budget) return false;
+        clear_head();
         head = std::move(e);
+        lock_entry(*head);
         return true;
     }
 };
@@ -416,7 +516,8 @@ constexpr uint8_t kPartRaw = 0, kPartBlosc2 = 1;
 
 bool session_write(const std::string& path, const std::string& model_id, const std::vector<int32_t>& ids,
                    const strata::core::PlainModel::Snapshot& snap, const std::vector<Checkpoint>& checks,
-                   size_t& bytes, std::string& err, bool compress = false, bool* used_direct = nullptr) {
+                   size_t& bytes, std::string& err, bool compress = false, bool* used_direct = nullptr,
+                   bool background = false) {
     strata::core::DirectStreamWriter dw;
     if (!dw.open(path, err)) return false;
     uint64_t digest = 1469598103934665603ull;
@@ -439,7 +540,8 @@ bool session_write(const std::string& path, const std::string& model_id, const s
                 const uint64_t n = part.size();
                 const uint8_t ts = i < typesize.size() ? typesize[i] : 0;
                 // a part that does not shrink is stored as it is
-                const bool z = compress && ts > 0 && n > 0 && strata::core::conversation_compress(part.data(), n, ts, packed) &&
+                const bool z = compress && ts > 0 && n > 0 &&
+                               strata::core::conversation_compress(part.data(), n, ts, packed, background) &&
                                packed.size() < n;
                 const uint8_t codec = z ? kPartBlosc2 : kPartRaw;
                 ok = put(&n, 8) && put(&ts, 1) && put(&codec, 1);
@@ -586,6 +688,11 @@ bool session_read(const std::string& path, const std::string& model_id, std::vec
 // computation cache: one written by another model, engine or setting (`id`) is left alone until it expires, a damaged
 // one is deleted.  The folder's age limit and budget count both engines' files (conversation_folder_expire).
 struct ConversationFolder {
+    ConversationFolder() = default;
+    ~ConversationFolder() { close(); }
+    ConversationFolder(const ConversationFolder&) = delete;
+    ConversationFolder& operator=(const ConversationFolder&) = delete;
+
     std::filesystem::path dir;            // empty: off
     std::string id;                       // the model, engine and settings a file must have been written with
     int64_t budget_mib = 32768;           // --conversation-save-mib
@@ -593,29 +700,77 @@ struct ConversationFolder {
     int64_t min_free_mib = 4096;          // --session-min-free-mib: the disk space a file must leave free
     int checkpoints = 2;                  // --conversation-save-checkpoints: a file's (the root, the longest)
     bool compress = false;                // --conversation-save-compress: the floating-point parts through c-blosc2
-    bool last_io_direct = false;
+    int64_t queue_mib = 4096;             // --conversation-save-queue-mib (0: synchronous)
+    int64_t min_tokens = 0;               // --conversation-save-min-tokens (0: no floor)
+    std::atomic<bool> last_io_direct{false};
+    std::function<void(size_t tokens, const std::string& why, size_t bytes, double ms, const std::string& err)>
+        on_async_done;
     struct Entry {
         std::filesystem::path path;
         std::vector<int32_t> ids;
         std::vector<Checkpoint> checks;   // their lengths and kinds (no states)
         size_t bytes = 0;
     };
-    std::vector<Entry> entries;           // least recently used first
+    struct Match {
+        int64_t tokens = 0;
+        int ck = -1;
+        std::filesystem::path path;
+        bool queued = false;
+        uint64_t job_id = 0;
+    };
+    std::vector<Entry> entries;           // least recently used first (protected by mu_ once writer starts)
 
     bool on() const { return !dir.empty(); }
 
-    void forget(const std::filesystem::path& p) {
+    size_t entry_count() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return entries.size();
+    }
+    uint64_t queued_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return queued_bytes_;
+    }
+    void flush() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return queue_.empty() && !in_flight_.has_value(); });
+    }
+    void close() {
+        flush();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (writer_.joinable()) writer_.join();
+        std::lock_guard<std::mutex> lk(mu_);
+        entries.clear();
+        queue_.clear();
+        in_flight_.reset();
+        finished_paths_.clear();
+        queued_bytes_ = 0;
+        stop_ = false;
+    }
+    void forget_locked(const std::filesystem::path& p) {
         entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const Entry& e) { return e.path == p; }),
                       entries.end());
     }
-    size_t expire() {
+    void forget(const std::filesystem::path& p) {
+        std::lock_guard<std::mutex> lk(mu_);
+        forget_locked(p);
+    }
+    size_t expire_locked() {
         size_t left = 0;
         return strata::core::conversation_folder_expire(dir, std::chrono::hours(hours), (size_t) budget_mib << 20,
-                                                        left, [&](const std::filesystem::path& p) { forget(p); });
+                                                        left, [&](const std::filesystem::path& p) { forget_locked(p); });
+    }
+    size_t expire() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return expire_locked();
     }
     // Makes the folder (its owner's only), drops the writes a crash cut short, expires and indexes the usable files.
     bool open(std::string& err) {
         namespace fs = std::filesystem;
+        close();
         if (!strata::core::ensure_secure_cache_dir(dir, err)) return false;
         std::error_code ec;
         std::vector<fs::path> files;
@@ -630,7 +785,8 @@ struct ConversationFolder {
                 fs::remove(p, e);
             else if (p.extension() == strata::core::kConversationPlainExtension) files.push_back(p);
         }
-        expire();
+        std::lock_guard<std::mutex> lk(mu_);
+        expire_locked();
         std::vector<std::pair<fs::file_time_type, Entry>> found;
         for (const fs::path& p : files) {
             std::error_code e;
@@ -647,10 +803,235 @@ struct ConversationFolder {
         for (auto& f : found) entries.push_back(std::move(f.second));
         return true;
     }
+    bool can_enqueue(size_t need, int64_t tokens, std::string* why = nullptr) const {
+        if (!on()) return false;
+        if (min_tokens > 0 && tokens < min_tokens) {
+            if (why) *why = "shorter than conversation-save-min-tokens";
+            return false;
+        }
+        if (need > ((size_t) budget_mib << 20)) {
+            if (why) *why = "exceeds the folder's budget";
+            return false;
+        }
+        if (queue_mib > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!strata::core::conversation_queue_takes(queued_bytes_, need, (uint64_t) queue_mib << 20)) {
+                if (why) *why = "async disk queue full";
+                return false;
+            }
+        }
+        std::string rerr;
+        if (!strata::core::conversation_folder_room(dir, need, (uint64_t) min_free_mib << 20, rerr)) {
+            if (why) *why = std::move(rerr);
+            return false;
+        }
+        return true;
+    }
+    bool enqueue(std::vector<int32_t>&& ids, strata::core::PlainModel::Snapshot&& snap,
+                 std::vector<Checkpoint>&& all_checks, const char* why, std::string& err, bool flush_if_full = false) {
+        if (!on() || ids.empty()) return true;
+        if (min_tokens > 0 && (int64_t) ids.size() < min_tokens) {
+            err = "shorter than conversation-save-min-tokens (" + std::to_string(ids.size()) + " < " +
+                  std::to_string(min_tokens) + ")";
+            return false;
+        }
+        std::vector<Checkpoint> checks = all_checks;
+        std::sort(checks.begin(), checks.end(), [](const Checkpoint& a, const Checkpoint& b) {
+            return a.root != b.root ? a.root : a.len > b.len;
+        });
+        checks.resize(std::min(checks.size(), (size_t) checkpoints));
+        size_t need = snap.bytes() + ids.size() * 4 + id.size() + 64;
+        for (const Checkpoint& c : checks) need += c.snap->bytes() + 64;
+        if (need > ((size_t) budget_mib << 20)) {
+            err = "the conversation (" + std::to_string(need >> 20) + " MiB) exceeds the folder's budget";
+            return false;
+        }
+        auto run_sync = [&]() {
+            const auto t0 = std::chrono::steady_clock::now();
+            size_t written = 0;
+            const bool ok = save_impl(ids, snap, checks, /*background=*/false, written, nullptr, err);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (ok && on_async_done) on_async_done(ids.size(), why ? why : "", written, ms, {});
+            return ok;
+        };
+        if (queue_mib <= 0) return run_sync();
+        if (!strata::core::conversation_folder_room(dir, need, (uint64_t) min_free_mib << 20, err)) return false;
+        bool sync_fallback = false;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            // Drop earlier turns or duplicates still waiting in the queue before enforcing queue_mib.
+            for (auto it = queue_.begin(); it != queue_.end();) {
+                const auto& m = it->meta;
+                if (m.ids.size() <= ids.size() && std::equal(m.ids.begin(), m.ids.end(), ids.begin())) {
+                    queued_bytes_ = queued_bytes_ >= m.bytes ? queued_bytes_ - m.bytes : 0;
+                    it = queue_.erase(it);
+                    continue;
+                }
+                ++it;
+            }
+            const uint64_t cap = (uint64_t) queue_mib << 20;
+            if (!strata::core::conversation_queue_takes(queued_bytes_, need, cap)) {
+                if (!flush_if_full) {
+                    err = "async disk queue full (" + std::to_string(queued_bytes_ >> 20) + " / " +
+                          std::to_string(queue_mib) + " MiB)";
+                    return false;
+                }
+                cv_.wait(lk, [&] { return queue_.empty() && !in_flight_.has_value(); });
+                if (!strata::core::conversation_queue_takes(queued_bytes_, need, cap)) sync_fallback = true;
+            }
+            if (!sync_fallback) {
+                PendingJob job;
+                job.meta.job_id = next_job_id_++;
+                job.meta.ids = ids;
+                job.meta.checks.reserve(checks.size());
+                for (const Checkpoint& c : checks) {
+                    Checkpoint meta_c = c;
+                    meta_c.snap.reset();
+                    job.meta.checks.push_back(std::move(meta_c));
+                }
+                job.meta.bytes = need;
+                job.ids = std::move(ids);
+                job.snap = std::move(snap);
+                job.checks = std::move(checks);
+                job.why = why ? why : "";
+                queued_bytes_ += need;
+                queue_.push_back(std::move(job));
+                if (!writer_.joinable() && !stop_) writer_ = std::thread([this] { writer_loop(); });
+            }
+        }
+        if (sync_fallback) return run_sync();
+        cv_.notify_one();
+        return true;
+    }
     // Writes the conversation `ids` with its state, then deletes the files of its earlier turns (whose tokens it
     // starts with) and the oldest over the budget.  `bytes`: the file's.
     bool save(const std::vector<int32_t>& ids, const strata::core::PlainModel::Snapshot& snap,
               const std::vector<Checkpoint>& all_checks, size_t& bytes, std::string& err) {
+        return save_impl(ids, snap, all_checks, /*background=*/false, bytes, nullptr, err);
+    }
+    // Reads entry i back; a file that fails is deleted.  A file used starts its age again and becomes the newest.
+    bool load(size_t i, std::vector<int32_t>& ids, strata::core::PlainModel::Snapshot& snap,
+              std::vector<Checkpoint>& checks, std::string& err) {
+        std::filesystem::path path;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            path = entries.at(i).path;
+        }
+        return load_path(path, ids, snap, checks, err);
+    }
+    template<class TakesFn>
+    Match best_match(int64_t best_r, const std::optional<uint64_t>& avail, int64_t min_free, TakesFn&& takes_at) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        Match best;
+        best.tokens = best_r;
+        for (const Entry& e : entries) {
+            if (!avail || (int64_t) *avail - (int64_t) e.bytes <= min_free) continue;
+            int ck = -1;
+            const int64_t r = takes_at(e.ids, e.checks, ck);
+            if (r > best.tokens && (r == (int64_t) e.ids.size() || ck >= 0))
+                best = {r, ck, e.path, false, 0};
+        }
+        if (in_flight_.has_value() && avail && (int64_t) *avail - (int64_t) in_flight_->bytes > min_free) {
+            int ck = -1;
+            const int64_t r = takes_at(in_flight_->ids, in_flight_->checks, ck);
+            if ((r > best.tokens || (r > best_r && r == best.tokens)) &&
+                (r == (int64_t) in_flight_->ids.size() || ck >= 0))
+                best = {r, ck, {}, true, in_flight_->job_id};
+        }
+        // Pending queue jobs can be reclaimed directly from RAM with 0 additional host allocation.
+        for (const PendingJob& job : queue_) {
+            int ck = -1;
+            const int64_t r = takes_at(job.meta.ids, job.meta.checks, ck);
+            if ((r > best.tokens || (r > best_r && r == best.tokens)) &&
+                (r == (int64_t) job.meta.ids.size() || ck >= 0))
+                best = {r, ck, {}, true, job.meta.job_id};
+        }
+        return best;
+    }
+    bool load_match(const Match& m, std::vector<int32_t>& ids, strata::core::PlainModel::Snapshot& snap,
+                    std::vector<Checkpoint>& checks, std::filesystem::path& source_out, bool& from_queue_out,
+                    std::string& err) {
+        from_queue_out = false;
+        source_out.clear();
+        if (!m.queued) {
+            if (!load_path(m.path, ids, snap, checks, err)) return false;
+            source_out = m.path;
+            return true;
+        }
+        std::filesystem::path published;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+                if (it->meta.job_id == m.job_id) {
+                    ids = std::move(it->ids);
+                    snap = std::move(it->snap);
+                    checks = std::move(it->checks);
+                    const size_t bytes = it->meta.bytes;
+                    queue_.erase(it);
+                    queued_bytes_ = queued_bytes_ >= bytes ? queued_bytes_ - bytes : 0;
+                    from_queue_out = true;
+                    cv_.notify_all();
+                    return true;
+                }
+            }
+            if (in_flight_.has_value() && in_flight_->job_id == m.job_id) {
+                cv_.wait(lk, [&] { return !in_flight_.has_value() || in_flight_->job_id != m.job_id; });
+            }
+            for (const auto& [jid, p] : finished_paths_) {
+                if (jid == m.job_id && !p.empty()) {
+                    published = p;
+                    break;
+                }
+            }
+        }
+        if (published.empty()) {
+            err = "queued conversation is no longer available";
+            return false;
+        }
+        if (!load_path(published, ids, snap, checks, err)) return false;
+        source_out = published;
+        return true;
+    }
+
+private:
+    struct PendingMeta {
+        uint64_t job_id = 0;
+        std::vector<int32_t> ids;
+        std::vector<Checkpoint> checks;
+        size_t bytes = 0;
+    };
+    struct PendingJob {
+        PendingMeta meta;
+        std::vector<int32_t> ids;
+        strata::core::PlainModel::Snapshot snap;
+        std::vector<Checkpoint> checks;
+        std::string why;
+    };
+
+    bool load_path(const std::filesystem::path& path, std::vector<int32_t>& ids,
+                   strata::core::PlainModel::Snapshot& snap, std::vector<Checkpoint>& checks, std::string& err) {
+        size_t bytes = 0;
+        bool used_direct = false;
+        std::error_code ec;
+        if (!session_read(path.string(), id, ids, &snap, checks, bytes, err, &used_direct)) {
+            std::filesystem::remove(path, ec);
+            forget(path);
+            return false;
+        }
+        last_io_direct.store(used_direct, std::memory_order_release);
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = std::find_if(entries.begin(), entries.end(), [&](const Entry& e) { return e.path == path; });
+        if (it != entries.end()) {
+            Entry e = std::move(*it);
+            entries.erase(it);
+            entries.push_back(std::move(e));
+        }
+        return true;
+    }
+    bool save_impl(const std::vector<int32_t>& ids, const strata::core::PlainModel::Snapshot& snap,
+                   const std::vector<Checkpoint>& all_checks, bool background, size_t& bytes,
+                   std::filesystem::path* published_path, std::string& err) {
         namespace fs = std::filesystem;
         std::vector<Checkpoint> checks = all_checks;
         // the system prompt's first (the next new chat of the client after a restart starts there), then the longest
@@ -670,7 +1051,13 @@ struct ConversationFolder {
         char name[32];
         std::snprintf(name, sizeof name, "%016llx", (unsigned long long) h);
         const fs::path path = dir / (std::string(name) + strata::core::kConversationPlainExtension);
-        if (!session_write(path.string(), id, ids, snap, checks, bytes, err, compress, &last_io_direct)) return false;
+        bool used_direct = false;
+        if (!session_write(path.string(), id, ids, snap, checks, bytes, err, compress, &used_direct, background))
+            return false;
+        last_io_direct.store(used_direct, std::memory_order_release);
+        if (published_path != nullptr) *published_path = path;
+        for (Checkpoint& c : checks) c.snap.reset();
+        std::lock_guard<std::mutex> lk(mu_);
         for (size_t i = 0; i < entries.size();) {
             const Entry& e = entries[i];
             if (e.path != path && e.ids.size() < ids.size() && std::equal(e.ids.begin(), e.ids.end(), ids.begin())) {
@@ -681,28 +1068,60 @@ struct ConversationFolder {
             }
             ++i;
         }
-        forget(path);
-        for (Checkpoint& c : checks) c.snap.reset();
+        forget_locked(path);
         entries.push_back({path, ids, std::move(checks), bytes});
-        expire();
+        expire_locked();
         return true;
     }
-    // Reads entry i back; a file that fails is deleted.  A file used starts its age again and becomes the newest.
-    bool load(size_t i, std::vector<int32_t>& ids, strata::core::PlainModel::Snapshot& snap,
-              std::vector<Checkpoint>& checks, std::string& err) {
-        const Entry e = entries.at(i);
-        size_t bytes = 0;
-        std::error_code ec;
-        if (!session_read(e.path.string(), id, ids, &snap, checks, bytes, err, &last_io_direct)) {
-            std::filesystem::remove(e.path, ec);
-            forget(e.path);
-            return false;
+    void writer_loop() {
+        strata::platform::name_this_thread("xestrata-disk");
+        for (;;) {
+            PendingJob job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) break;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+                in_flight_ = job.meta;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            size_t bytes = 0;
+            std::filesystem::path published;
+            std::string ferr;
+            const bool ok = save_impl(job.ids, job.snap, job.checks, /*background=*/true, bytes, &published, ferr);
+            const size_t tokens = job.meta.ids.size();
+            const size_t qbytes = job.meta.bytes;
+            const uint64_t jid = job.meta.job_id;
+            std::string why = std::move(job.why);
+            // Release host buffers before marking done so flush() guarantees RAM is back.
+            job.ids.clear();
+            job.snap = {};
+            job.checks.clear();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                in_flight_.reset();
+                queued_bytes_ = queued_bytes_ >= qbytes ? queued_bytes_ - qbytes : 0;
+                if (ok) {
+                    finished_paths_.push_back({jid, std::move(published)});
+                    if (finished_paths_.size() > 64) finished_paths_.pop_front();
+                }
+            }
+            cv_.notify_all();
+            if (on_async_done) on_async_done(tokens, why, bytes, ms, ok ? std::string{} : ferr);
         }
-        std::filesystem::last_write_time(e.path, std::filesystem::file_time_type::clock::now(), ec);
-        entries.erase(entries.begin() + (std::ptrdiff_t) i);
-        entries.push_back(e);
-        return true;
     }
+
+    mutable std::mutex mu_;
+    mutable std::condition_variable cv_;
+    std::deque<PendingJob> queue_;
+    std::optional<PendingMeta> in_flight_;
+    std::deque<std::pair<uint64_t, std::filesystem::path>> finished_paths_;
+    uint64_t next_job_id_ = 1;
+    uint64_t queued_bytes_ = 0;
+    bool stop_ = false;
+    std::thread writer_;
 };
 
 // --control-vector-scaled FILE:SCALE[,...] (and --control-vector FILE), --control-vector-layer-range A B, --cvec-mode,
@@ -722,11 +1141,13 @@ bool load_control_vectors(ControlVectors& cv, int64_t L, int64_t N, const std::s
                                             "xestrata (" + arch + ")", false, t, err))
         return false;
     cv.digest = fnv1a(t.dir.data(), t.dir.size() * sizeof(float),
-                      fnv1a(t.scale.data(), t.scale.size() * sizeof(float))) | (uint64_t) cv.mode;
+                      fnv1a(t.scale.data(), t.scale.size() * sizeof(float))) |
+                ((uint64_t) t.rank << 8) | ((uint64_t) t.subblocks << 16) | (uint64_t) cv.mode;
     cv.summary = t.summary;
     const char* mname = cv.mode == 0 ? "project" : cv.mode == 2 ? "block-project" : "add";
-    std::fprintf(stderr, "xestrata (%s): control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n", arch.c_str(),
-                 mname, t.single >= 0 ? "single" : "per-layer", t.first, t.last, t.steered);
+    std::fprintf(stderr, "xestrata (%s): control vector mode = %s, dir = %s, layers %d..%d (%d steered, rank = %d%s)\n",
+                 arch.c_str(), mname, t.single >= 0 ? "single" : "per-layer", t.first, t.last, t.steered, t.rank,
+                 t.subblocks > 1 ? ", split attn/ffn" : "");
     return true;
 }
 
@@ -878,6 +1299,24 @@ struct PlainDrafters {
         else if (is_bdraft) bdraft.note_rows(ids, n, pos);
         else df2.note_rows(ids, n, pos);
     }
+    void set_draft_sampling(const strata::kernels::SamplerParams& sp, bool coupled) {
+        if (is_rad_df2) rad_df2.set_draft_sampling(sp, coupled);
+        else if (is_bdraft) bdraft.set_draft_sampling(sp, coupled);
+        else df2.set_draft_sampling(sp, coupled);
+    }
+    const strata::spec::DraftDist* draft_dists() const {
+        if (is_rad_df2) return rad_df2.draft_dists();
+        return is_bdraft ? bdraft.draft_dists() : df2.draft_dists();
+    }
+    int n_draft_dists() const {
+        if (is_rad_df2) return rad_df2.n_draft_dists();
+        return is_bdraft ? bdraft.n_draft_dists() : df2.n_draft_dists();
+    }
+    void clear_draft_dists() {
+        if (is_rad_df2) rad_df2.clear_draft_dists();
+        else if (is_bdraft) bdraft.clear_draft_dists();
+        else df2.clear_draft_dists();
+    }
     /// Released from VRAM and RAM, the model's taps off and its windows' extra copies freed (as without the pack)
     void release(strata::core::PlainModel& model) {
         df2.release();
@@ -902,7 +1341,9 @@ struct PlainDrafters {
 static int plain_serve(strata::core::PlainModel& model, const strata::core::PlainOptions& opt, const std::string& arch,
                        const std::vector<int32_t>& eos, const std::string& profile_save, double save_min,
                        ConversationCache& cache, ConversationFolder& folder, const ControlVectors& cvecs,
-                       PlainDrafters& dr, const strata::spec::WideCalibResult& wide_calib) {
+                       PlainDrafters& dr, const strata::spec::WideCalibResult& wide_calib,
+                       const strata::program::PhaseSampling& base_phase_sampling,
+                       const strata::kernels::SamplerParams& cli_sp_defaults) {
     // the reader thread outlives this function (it is detached and ends with the process), so what it shares is
     // owned by both (strata/core/stdin_lines.hpp, the three engines' one reader)
     strata::core::StdinLines in;
@@ -1181,8 +1622,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         live.clear();
         live_prompt = 0;
         checks.clear();
-        cache.parked.clear();
-        cache.head.reset();
+        cache.clear_all();
         std::fprintf(stderr, "xestrata (%s): non-finite logits: repairing L1 and clearing conversation state\n",
                      arch.c_str());
         std::fflush(stdout);
@@ -1193,7 +1633,29 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const Checkpoint& c) { return c.len > upto; }),
                      checks.end());
     };
-    std::vector<float> img_rows;
+    std::vector<strata::program::MediaBlock> req_media_blocks;
+    strata::core::Vision vision_dyn;
+    bool vision_dyn_ready = false;
+    strata::program::MediaCache media_cache;
+    if (opt.vision && !opt.vision_path.empty()) {
+        std::string verr;
+        const auto vt0 = Clock::now();
+        if (!vision_dyn.open_staged(opt.vision_path, verr)) {
+            std::fprintf(stderr, "xestrata (%s): dynamic vision encoder unavailable (%s): falling back to sidecar\n",
+                         arch.c_str(), verr.c_str());
+        } else if (vision_dyn.dim() != N) {
+            std::fprintf(stderr,
+                         "xestrata (%s): dynamic vision projection_dim %lld != model n_embd %lld: disabled\n",
+                         arch.c_str(), (long long) vision_dyn.dim(), (long long) N);
+        } else {
+            vision_dyn_ready = true;
+            std::fprintf(stderr,
+                         "xestrata (%s): dynamic vision encoder staged in host RAM (%.2f GiB weights, 0 MiB VRAM "
+                         "idle) in %.1f s\n",
+                         arch.c_str(), (double) vision_dyn.weight_bytes() / 1073741824.0,
+                         std::chrono::duration<double>(Clock::now() - vt0).count());
+        }
+    }
     std::vector<const float*> row_ptr;
     std::vector<int32_t> pos3;
     bool pos3_identity = true;
@@ -1216,41 +1678,56 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     " cvec=" + std::to_string((unsigned long long) cvecs.digest) +
                     " split=";
         for (const int64_t k : model.split_points()) folder.id += std::to_string((long long) k) + ",";
+        folder.on_async_done = [arch](size_t tokens, const std::string& why, size_t bytes, double ms,
+                                      const std::string& ferr) {
+            if (ferr.empty())
+                std::fprintf(stderr, "xestrata (%s): conversation save: wrote %zu tokens (%s, %zu MiB) in %.1f ms\n",
+                             arch.c_str(), tokens, why.c_str(), bytes >> 20, ms);
+            else
+                std::fprintf(stderr, "xestrata (%s): conversation save: %s\n", arch.c_str(), ferr.c_str());
+        };
         std::string ferr;
         if (folder.open(ferr))
-            std::fprintf(stderr, "xestrata (%s): conversation save: %s holds %zu usable conversations%s\n", arch.c_str(),
-                         folder.dir.string().c_str(), folder.entries.size(), folder.compress ? "; writing compressed" : "");
+            std::fprintf(stderr, "xestrata (%s): conversation save: %s holds %zu usable conversations (queue=%lld MiB)%s\n",
+                         arch.c_str(), folder.dir.string().c_str(), folder.entry_count(), (long long) folder.queue_mib,
+                         folder.compress ? "; writing compressed" : "");
         else {
             std::fprintf(stderr, "xestrata (%s): conversation save: %s; not saving conversations\n", arch.c_str(),
                          ferr.c_str());
             folder.dir.clear();
         }
     }
-    // a conversation the RAM cache lets go, to the folder (when it has one): failures are said and the request goes on
-    auto to_folder = [&](const std::vector<int32_t>& ids, const strata::core::PlainModel::Snapshot& snap,
-                         const std::vector<Checkpoint>& cks, const char* why) {
+    // a conversation the RAM cache lets go, to the folder (when it has one): queued asynchronously so serve stays non-blocking
+    auto to_folder = [&](std::vector<int32_t>&& fids, strata::core::PlainModel::Snapshot&& snap,
+                         std::vector<Checkpoint>&& cks, const char* why, bool flush_if_full = false) {
         // (the files hold states made with a loaded control vector on, the start's setting)
-        if (!folder.on() || ids.empty() || (strata::kernels::cvec().loaded() && !strata::kernels::cvec_enabled())) return;
-        const auto t0 = Clock::now();
-        size_t bytes = 0;
+        if (!folder.on() || fids.empty() || (strata::kernels::cvec().loaded() && !strata::kernels::cvec_enabled())) return;
         std::string ferr;
-        if (folder.save(ids, snap, cks, bytes, ferr))
-            std::fprintf(stderr, "xestrata (%s): conversation save: wrote %zu tokens (%s, %zu MiB) in %.1f ms\n",
-                         arch.c_str(), ids.size(), why, bytes >> 20,
-                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-        else
+        if (!folder.enqueue(std::move(fids), std::move(snap), std::move(cks), why, ferr, flush_if_full))
             std::fprintf(stderr, "xestrata (%s): conversation save: %s\n", arch.c_str(), ferr.c_str());
     };
-    // the live conversation itself to the folder, when the RAM cache cannot take it (its copy is freed after)
-    auto live_to_folder = [&](const char* why) {
+    // the live conversation itself to the folder, when the RAM cache cannot take it (queued asynchronously)
+    auto live_to_folder = [&](const char* why, bool flush_if_full = false) {
         if (!folder.on() || live.empty()) return;
-        const int64_t need = (int64_t) model.state_bytes((int64_t) live.size());
-        const auto avail = strata::core::available_host_bytes();
+        int64_t need = (int64_t) model.state_bytes((int64_t) live.size());
+        for (const Checkpoint& c : checks) need += (int64_t) c.snap->bytes();
+        if (!flush_if_full && !folder.can_enqueue((size_t) need, (int64_t) live.size())) return;
+        auto avail = strata::core::available_host_bytes();
+        if ((!avail || (int64_t) *avail - need <= cache.min_free) && folder.queued_bytes() > 0) {
+            folder.flush();
+            strata::core::release_free_heap();
+            avail = strata::core::available_host_bytes();
+        }
         if (!avail || (int64_t) *avail - need <= cache.min_free) return;
         strata::core::PlainModel::Snapshot snap;
         std::string serr;
-        if (model.save_state((int64_t) live.size(), snap, serr)) to_folder(live, snap, checks, why);
-        else std::fprintf(stderr, "xestrata (%s): conversation save: %s\n", arch.c_str(), serr.c_str());
+        if (model.save_state((int64_t) live.size(), snap, serr)) {
+            std::vector<int32_t> fids = live;
+            std::vector<Checkpoint> fcks = checks;
+            to_folder(std::move(fids), std::move(snap), std::move(fcks), why, flush_if_full);
+        } else {
+            std::fprintf(stderr, "xestrata (%s): conversation save: %s\n", arch.c_str(), serr.c_str());
+        }
     };
     auto folder_expired_at = Clock::now();
     std::vector<int32_t> out((size_t) std::max(opt.max_t, strata::spec::kWideCopyMaxTokens) + 2);
@@ -1310,8 +1787,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 .add("igc_workaround", igc.empty() ? "none" : igc.c_str())
                 .add("svm_workaround", svm.empty() ? "none" : svm)
                 .add("grammar", strata::core::grammar_built() ? 1 : 0)
-                .add("script_table", 1)
-                .add("cvec", cvecs.summary);
+                .add("script_table", 2)
+                .add("cvec", cvecs.summary)
+                .add("vision_dynamic", vision_dyn_ready ? 1 : 0)
+                .add("media_cache", opt.vision ? 1 : 0);
             if (model.has_qsa()) info.add("qsa", 1);
             if (model.is_loop()) {
                 const char* dr_name = model.has_dspark() ? "dspark"
@@ -1399,6 +1878,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         drafting_off = keep == strata::spec::Drafter::None;
         if (keep == strata::spec::Drafter::Mtp && v.spec > 0) model.set_mtp_drafts(v.spec - 1);
+        model.draft_policy() = strata::spec::DraftPolicy(model.draft_policy().top_size());
         drafter_policy = strata::spec::DrafterPolicy();
         copy_hybrid_policy = strata::spec::DrafterPolicy::make_copy_hybrid_policy();
         hybrid_ctrl.reset_request();
@@ -1488,7 +1968,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         if (probe_arms.size() >= 2 && !strata::artifact::is_strata_file(opt.gguf) &&
             !strata::artifact::is_yskn_text_file(opt.gguf)) {
             try {
-                if (strata::rad::RadReader::probe(opt.gguf)) {
+                if (strata::rad::RadReader::probe(opt.gguf) || strata::rad::RadReader::probe_mix(opt.gguf)) {
                     strata::rad::RadReader rd;
                     std::string rerr;
                     if (rd.open(opt.gguf, rerr) && rd.vocab()) {
@@ -1511,6 +1991,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::string ids;
             for (size_t i = 0; i < prompt.size(); ++i) ids += (i ? "," : "") + std::to_string(prompt[i]);
             const std::vector<int> plan = strata::spec::DraftProbe::plan((int) probe_arms.size());
+            // Warm up any secondary block drafter before timed runs so kernel auto-tuning and wider verify graph
+            // capture never skew the first counted run.
+            for (size_t ai = 1; ai < probe_arms.size(); ++ai) {
+                const strata::spec::ProbeArm& a = probe_arms[ai];
+                if (a.drafter != strata::spec::Drafter::Df2) continue;
+                probe_lines.push_back("GEN " + std::to_string(strata::spec::kProbeWarmTokens) + " ckpt=0 draft=" +
+                                      strata::spec::drafter_name(a.drafter) + " spec=" + std::to_string(a.spec) +
+                                      " probe=" + std::to_string(-(3 + (int) ai)) + " " + ids);
+                break;
+            }
             for (int k : plan) {
                 const strata::spec::ProbeArm& a = probe_arms[(size_t) std::max(k, 0)];
                 probe_lines.push_back("GEN " + std::to_string(k < 0 ? strata::spec::kProbeWarmTokens
@@ -1666,7 +2156,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     if (cache.save_reclaim)
                         strata::core::session_reclaim_until(short_of, [] { return false; }, [&] {
                             if (cache.parked.empty()) return false;
-                            cache.parked.pop_back();
+                            cache.pop_parked_back();
+                            ++cache.evictions;
                             return true;
                         }, [] { return false; });
                     if (short_of()) {
@@ -1767,6 +2258,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::fflush(stdout);
             continue;
         }
+        if (strata::program::is_enc_command(line)) {
+            strata::program::handle_enc_command(
+                line, vision_dyn, vision_dyn_ready, opt.vision_max_tokens, opt.vision_min_tokens, N, media_cache,
+                [&](const std::vector<uint64_t>& block_sizes,
+                    std::vector<std::pair<uint8_t*, uint64_t>>& spans, void*& stream, std::string& berr) {
+                    return model.vision_borrow(block_sizes, spans, stream, berr);
+                },
+                [&](std::string& rerr) { return model.vision_return(rerr); });
+            continue;
+        }
         const bool geni = line.rfind("GENI ", 0) == 0;
         if (!geni && line.rfind("GEN ", 0) != 0) {
             const std::string head = line.substr(0, line.find(' '));
@@ -1792,10 +2293,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // log-probability and the K likeliest, from the logits before the sampler), allowed= (those ids instead of
         // the K), grammar=<base64 JSON> (the reply follows it, src/core/grammar.cpp), logit_bias=, the penalties,
         // spec_min_p= (the drafts' floor).  route_prior=0 asks for exact routing, which these models always do.
-        // script_table=, script_allow=, script_pending=: the script guard's (src/core/script_guard.cpp)
+        // script_table=, script_allow=, script_pending=, script_code=: the script guard's (src/core/script_guard.cpp)
         int req_logprobs = -1;
         std::vector<int32_t> req_allowed;
         std::string req_grammar, req_bias_text, req_script, req_script_allow, req_script_pending;
+        bool req_script_code = false;
         bool req_bias = false;
         double req_spec_min_p = -1.0, req_pcie_frac = -1.0;
         std::string req_draft;   // draft=mtp|dflash2|off: this request's drafter (both kept: else the learned choice)
@@ -1809,6 +2311,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         sp.greedy = true;
         sp.temperature = 0.0f;
         sp.top_p = 1.0f;
+        sp.edt = cli_sp_defaults.edt;
+        sp.edt_min = cli_sp_defaults.edt_min;
+        sp.edt_max = cli_sp_defaults.edt_max;
+        sp.edt_kref = cli_sp_defaults.edt_kref;
+        strata::program::PhaseSampling req_ps = base_phase_sampling;
+        int req_no_repeat_ngram = 0;
         int64_t req_pen_from = -1;   // pen_from=N: the request continues one whose reply began at token N
         std::string emb_path;   // GENI: the embeddings file, the first word after the keys (the shared reader)
         {   // the sampling keys between max_new and the ids (strata/program/gen_keys.hpp, the two engines' one)
@@ -1832,11 +2340,25 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             kf.penalty_repeat = &sp.penalty_repeat; kf.penalty_freq = &sp.penalty_freq;
             kf.penalty_present = &sp.penalty_present;
             kf.penalty_last_n = &sp.penalty_last_n; kf.penalty_last_n_clamp0 = true;
+            kf.no_repeat_ngram_size = &req_no_repeat_ngram;
+            kf.think_temperature = &req_ps.think_temperature;
+            kf.think_top_p = &req_ps.think_top_p;
+            kf.think_penalty_present = &req_ps.think_penalty_present;
+            kf.tool_temperature = &req_ps.tool_temperature;
+            kf.phase_think_ids = &req_ps.phase_think_ids;
+            kf.phase_ans_ids = &req_ps.phase_ans_ids;
+            kf.phase_tool_ids = &req_ps.phase_tool_ids;
+            kf.phase_end_ids = &req_ps.phase_end_ids;
+            kf.edt = &sp.edt;
+            kf.edt_min = &sp.edt_min;
+            kf.edt_max = &sp.edt_max;
+            kf.edt_kref = &sp.edt_kref;
             kf.pen_from = &req_pen_from;
             kf.ckpt_bool = &req_ckpt; kf.prefill = &req_prefill; kf.pin = &req_pin;
             kf.logprobs = &req_logprobs; kf.grammar = &req_grammar;
             kf.logit_bias = &req_bias_text; kf.logit_bias_present = &req_bias;
             kf.script_table = &req_script; kf.script_allow = &req_script_allow; kf.script_pending = &req_script_pending;
+            kf.script_code = &req_script_code;
             kf.cvec_bool = &req_cvec; kf.aux_cpus_immediate = true;
             kf.pcie_frac = &req_pcie_frac; kf.spec_min_p = &req_spec_min_p;
             kf.draft = &req_draft;
@@ -1892,15 +2414,18 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         if (intra_hybrid_on) intra_switch.reset(req_df2, model.spec().n_expert > 0);
         bool cur_df2 = req_df2;
         double last_d2_ms = 0.0;
-        if (dr.loaded && dr.is_bdraft && probe_running && req_probe >= -1) {
-            const auto& arm = probe_arms[(size_t) std::max(req_probe, 0)];
+        const int probe_arm_i = req_probe <= -3 ? -(req_probe + 3) : std::max(req_probe, 0);
+        const bool probe_has_arm = probe_running && req_probe != -2 && probe_arm_i >= 0 &&
+                                   (size_t) probe_arm_i < probe_arms.size();
+        if (dr.loaded && dr.is_bdraft && probe_has_arm) {
+            const auto& arm = probe_arms[(size_t) probe_arm_i];
             if (arm.drafter == strata::spec::Drafter::Bdraft2) dr.bdraft.set_probe_shead(arm.shead);
         }
         const int64_t df2_short0 = dr.df2.rounds_short, df2_wide0 = dr.df2.rounds_wide;
-        const bool req_static = req_df2 && !dr.is_block_drafter() && (probe_running && req_probe >= -1
-            ? probe_arms[(size_t) std::max(req_probe, 0)].static_table : static_selected);
-        const int req_block = probe_running && req_probe >= -1
-            ? probe_arms[(size_t) std::max(req_probe, 0)].block : block_selected;
+        const bool req_static = req_df2 && !dr.is_block_drafter() && (probe_has_arm
+            ? probe_arms[(size_t) probe_arm_i].static_table : static_selected);
+        const int req_block = probe_has_arm
+            ? probe_arms[(size_t) probe_arm_i].block : block_selected;
         // The same speed learner that chooses a drafter also compares the two DFlash2 block shapes per round.
         strata::spec::DrafterPolicy block_policy(1.01, 1);
         Clock::time_point d2_started;
@@ -1950,8 +2475,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             strata::kernels::cvec_set_enabled(req_cvec);
             live.clear();
             checks.clear();
-            cache.parked.clear();
-            cache.head.reset();
+            cache.clear_all();
             for (BSlot& b : bs) b.held = false;
         }
         // the picks' constraints of this request (constrain, below): its bias, its grammar, its penalties' history
@@ -1980,15 +2504,29 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         static strata::core::ScriptGuard script;   // one request at a time, as the grammar
         script.stop();
+        std::vector<float> user_bias;
         if (!req_script.empty()) {
-            if (!script.start(req_script, req_script_allow, req_script_pending, (int) V, cerr)) {
+            if (!script.start(req_script, req_script_allow, req_script_pending, (int) V, cerr, req_script_code)) {
                 std::printf("ERR %s\n", cerr.c_str());
                 std::fflush(stdout);
                 continue;
             }
+            user_bias = bias;
             script.apply_bans(bias, (int) V);
             grammar_row.resize(std::max(grammar_row.size(), (size_t) script.words()));
         }
+        strata::core::NoRepeatNgram no_repeat;
+        no_repeat.reset(req_no_repeat_ngram, (int) V);
+        if (no_repeat.active()) {
+            no_repeat.ingest(ids.data(), ids.size());
+            grammar_row.resize(std::max(grammar_row.size(), (size_t) no_repeat.words()));
+        }
+        auto refresh_script_bias = [&](std::string& e) -> bool {
+            if (!script.consume_code_toggle()) return true;
+            bias = user_bias;
+            script.apply_bans(bias, (int) V);
+            return model.set_logit_bias(bias, e);
+        };
         if (!model.set_logit_bias(bias, cerr) || !model.set_allowed(nullptr, cerr) || !model.set_history(nullptr, 0, cerr)) {
             std::printf("ERR %s\n", cerr.c_str());
             std::fflush(stdout);
@@ -1996,11 +2534,15 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         model.set_spec_min_p(req_spec_min_p);
         model.set_pcie_frac(req_pcie_frac);
-        const bool penalties = sp.penalty_last_n > 0 &&
-                               (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        const strata::kernels::SamplerParams base_sp = sp;
+        const int max_pen_n = strata::program::max_phase_penalty_last_n(base_sp, req_ps);
+        const bool penalties = max_pen_n > 0;
+        strata::program::SamplingPhase cur_phase =
+            strata::program::phase_after_tokens(req_ps, ids.data(), ids.size());
+        sp = strata::program::resolve_phase_sampling(base_sp, req_ps, cur_phase, grammar.active(), max_pen_n);
         // a request with any of them decodes a token a window (each pick its own mask, history and logits)
         // (a bias is the same for every row of a spec window, and the script guard sets each window's masks)
-        const bool constrained = grammar.active() || penalties || req_logprobs >= 0;
+        const bool constrained = grammar.active() || no_repeat.active() || penalties || req_logprobs >= 0;
         std::vector<int32_t> seen(ids.begin(), ids.end());   // the session's tokens: the prompt, then the reply
         // #4590: the penalties count the reply's tokens (the last prompt token, which the first pick follows, stays
         // in); XESTRATA_PENALTY_PROMPT=1 counts the prompt's last tokens too, unset is this build's default (see
@@ -2013,9 +2555,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         std::vector<float> lrow(req_logprobs >= 0 ? (size_t) V : 0);   // the logits the next pick comes from
         // before a pick after the window that reads `fed`
         auto constrain = [&](int32_t fed) -> bool {
-            if (penalties) {
+            if (sp.penalty_last_n > 0) {
                 const size_t k = std::min(seen.size() - pen_from, (size_t) sp.penalty_last_n);
                 if (!model.set_history(seen.data() + seen.size() - k, (int) k, cerr)) return false;
+            } else if (penalties) {
+                if (!model.set_history(nullptr, 0, cerr)) return false;
             }
             bool masked = false;
             if (grammar.active()) {
@@ -2027,18 +2571,24 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
             }
             if (script.active()) masked = script.fill(&fed, 1, grammar_row.data(), masked) || masked;
+            if (no_repeat.active()) masked = no_repeat.fill_after_history(grammar_row.data(), masked) || masked;
             return model.set_allowed(masked ? grammar_row.data() : nullptr, cerr);
         };
         // after it: the grammar takes the token
         auto picked = [&](int32_t y) -> bool {
             seen.push_back(y);
+            no_repeat.append(y);
             script.commit(&y, 1);
+            if (!refresh_script_bias(cerr)) return false;
             if (grammar.active() && !grammar.commit(&y, 1)) {
                 std::fprintf(stderr, "xestrata (%s): the grammar refused a token its mask allowed: the rest of this reply "
                                      "is not constrained\n", arch.c_str());
                 grammar.stop();
-                return model.set_allowed(nullptr, cerr);
+                if (!model.set_allowed(nullptr, cerr)) return false;
             }
+            cur_phase = strata::program::step_phase(req_ps, cur_phase, y);
+            sp = strata::program::resolve_phase_sampling(base_sp, req_ps, cur_phase, grammar.active(), max_pen_n);
+            model.set_phase_sampling(base_sp, req_ps, cur_phase, grammar.active(), max_pen_n);
             return true;
         };
         // logprobs=K: the LP line of the token just sent, from lrow (as generate.cpp prints it)
@@ -2071,6 +2621,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // (else its rows) and its other cells -1, so that a conversation is taken up again only as far as its pictures
         // are the same ones; and with pictures, their rows and every cell's position
         std::vector<int32_t> keys = ids;
+        struct PlainImgPos { int64_t start = 0; };
+        std::vector<PlainImgPos> req_img_pos;
         if (geni || !pos3_identity) {
             std::string ve;
             pos3.resize((size_t) ctx * 3);
@@ -2080,53 +2632,36 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 pos3[(size_t) c * 3 + 1] = (int32_t) h;
                 pos3[(size_t) c * 3 + 2] = (int32_t) w;
             };
-            struct Img { int64_t n, nx, ny; size_t off; };
-            std::vector<Img> imgs;
-            img_rows.clear();
-            if (geni) {   // strata-vision's records: int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats
-                std::FILE* f = std::fopen(emb_path.c_str(), "rb");
-                if (f == nullptr) ve = "cannot open " + emb_path;
-                while (f != nullptr && ve.empty()) {
-                    int32_t hdr[5];
-                    const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-                    if (got == 0) break;
-                    if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
-                        (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) N) {
-                        ve = "bad embeddings file (expected xestrata-vision records of width " + std::to_string((long long) N) + ")";
-                        break;
-                    }
-                    const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-                    img_rows.resize(off + cnt);
-                    if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-                    imgs.push_back({hdr[1], hdr[2], hdr[3], off});
-                }
-                if (f != nullptr) std::fclose(f);
+            req_media_blocks.clear();
+            if (geni) {
+                (void) strata::program::read_geni_media_file(emb_path, N, media_cache, req_media_blocks, ve);
             }
             // mtmd's positions: a picture's cells t = p, h = p + y, w = p + x; the text after it at p + max(nx, ny)
             int64_t p = 0, i = 0;
             size_t k = 0;
             while (ve.empty() && i < n) {
                 if (!geni || ids[(size_t) i] != image_pad) { put(i++, p, p, p); ++p; continue; }
-                if (k >= imgs.size()) { ve = "the prompt has more pictures than the embeddings file"; break; }
-                const Img& im = imgs[k++];
-                const int64_t grid[3] = {im.n, im.nx, im.ny};
+                if (k >= req_media_blocks.size()) { ve = "the prompt has more pictures than the embeddings file"; break; }
+                const strata::program::MediaBlock& im = req_media_blocks[k++];
+                req_img_pos.push_back({i});
+                const int64_t grid[3] = {im.n_rows, im.nx, im.ny};
                 uint64_t h = fnv1a(grid, sizeof grid);
-                h = img_keys.size() == imgs.size()
+                h = img_keys.size() == req_media_blocks.size()
                         ? fnv1a(&img_keys[k - 1], sizeof(uint64_t), h)
-                        : fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) N * sizeof(float), h);
-                for (int64_t j = 0; j < im.n && ve.empty(); ++j)
+                        : fnv1a(im.rows->data(), im.rows->size() * sizeof(float), h);
+                for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j)
                     if (i + j >= n || ids[(size_t) (i + j)] != image_pad)
-                        ve = "picture " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+                        ve = "picture " + std::to_string(k) + " has " + std::to_string((long long) im.n_rows) +
                              " rows but fewer <|image_pad|> tokens";
-                for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
+                for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j) {
                     put(i + j, p, p + j / im.nx, p + j % im.nx);
-                    row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) N;
+                    row_ptr[(size_t) (i + j)] = im.rows->data() + (size_t) j * (size_t) N;
                     keys[(size_t) (i + j)] = j == 0 ? -1 - (int32_t) (h & 0x3fffffff) : -1;
                 }
-                i += im.n;
+                i += im.n_rows;
                 p += std::max(im.nx, im.ny);
             }
-            if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more pictures than the prompt";
+            if (ve.empty() && k != req_media_blocks.size()) ve = "the embeddings file has more pictures than the prompt";
             for (int64_t c = n; ve.empty() && c < ctx; ++c, ++p) put(c, p, p, p);   // the answer's cells
             if (ve.empty() && !model.set_positions(pos3.data(), ctx, err)) ve = err;
             if (!ve.empty()) {
@@ -2163,9 +2698,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         };
         drop_failed_checks(checks);
         for (auto& b : bs) drop_failed_checks(b.checks);
-        for (auto& e : cache.parked) drop_failed_checks(e.checks);
-        std::erase_if(cache.parked, [](const auto& e) { return !e.snap.usable(); });
-        if (cache.head && !cache.head->snap.usable()) cache.head.reset();
+        for (auto it = cache.parked.begin(); it != cache.parked.end();) {
+            drop_failed_checks(it->checks);
+            if (!it->snap.usable()) it = cache.erase_parked(it);
+            else ++it;
+        }
+        if (cache.head && !cache.head->snap.usable()) cache.clear_head();
+        cache.lock_ready();
         int live_ck = -1;
         int64_t resume = takes_at(live, checks, live_ck);
         // the checkpoint the request starts from, put back once the live conversation is parked (below)
@@ -2193,14 +2732,19 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         for (const Checkpoint& c : it->checks)
                             if (std::none_of(checks.begin(), checks.end(), [&](const Checkpoint& d) { return d.len == c.len; }))
                                 carried.push_back(c);
-                        it = cache.parked.erase(it);
+                        it = cache.erase_parked(it);
                     } else {
                         ++it;
                     }
             }
             int64_t need = (int64_t) model.state_bytes((int64_t) live.size());
             for (const Checkpoint& c : checks) need += (int64_t) c.snap->bytes();
-            const auto avail = strata::core::available_host_bytes();
+            auto avail = strata::core::available_host_bytes();
+            if ((!avail || (int64_t) *avail - need <= cache.min_free) && folder.queued_bytes() > 0) {
+                folder.flush();
+                strata::core::release_free_heap();
+                avail = strata::core::available_host_bytes();
+            }
             if (need > cache.budget || !avail || (int64_t) *avail - need <= cache.min_free) {
                 live_to_folder("too large for the RAM cache");
                 return;
@@ -2209,8 +2753,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             while (!cache.parked.empty() &&
                    ((int) cache.parked.size() >= cache.slots || cache.used() + need > cache.budget)) {
                 if (std::prev(cache.parked.end()) == keep) break;
-                to_folder(cache.parked.back().ids, cache.parked.back().snap, cache.parked.back().checks, "evicted");
-                cache.parked.pop_back();
+                auto ev = cache.take_parked_back();
+                to_folder(std::move(ev.ids), std::move(ev.snap), std::move(ev.checks), "evicted");
+                ++cache.evictions;
                 dropped = true;
             }
             // upstream 8c71c492 (#5697): the next admission reads MemAvailable, and a dropped image's memory may sit in
@@ -2220,13 +2765,21 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 live_to_folder("no room in the RAM cache");
                 return;
             }
+            const auto tpark = Clock::now();
             ConversationCache::Entry e;
             if (!model.freeze_state((int64_t) live.size(), false, e.snap, err)) return;
             e.ids = live;
             e.disk_origin = live_origin;
             e.checks = checks;
             e.checks.insert(e.checks.end(), carried.begin(), carried.end());
-            cache.parked.push_front(std::move(e));
+            const size_t snap_bytes = static_cast<size_t>(ConversationCache::entry_bytes(e));
+            const size_t park_tokens = e.ids.size();
+            cache.push_parked(std::move(e));
+            std::fprintf(stderr, "xestrata (%s): conversation cache: parked %zu tokens in %.1f ms; parked=%zu "
+                                 "bytes=%lld evictions=%zu snapshot_bytes=%zu locked_bytes=%zu\n",
+                         arch.c_str(), park_tokens,
+                         std::chrono::duration<double, std::milli>(Clock::now() - tpark).count(),
+                         cache.parked.size(), (long long) cache.used(), cache.evictions, snap_bytes, cache.locked);
         };
         // --batch: slot b's conversation set aside in the RAM cache before an admission overwrites it, unless the
         // request goes on from it (as park_live)
@@ -2237,23 +2790,37 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 return;
             int64_t need = (int64_t) model.state_bytes((int64_t) sl.ids.size());
             for (const Checkpoint& c : sl.checks) need += (int64_t) c.snap->bytes();
-            const auto avail = strata::core::available_host_bytes();
+            auto avail = strata::core::available_host_bytes();
+            if ((!avail || (int64_t) *avail - need <= cache.min_free) && folder.queued_bytes() > 0) {
+                folder.flush();
+                strata::core::release_free_heap();
+                avail = strata::core::available_host_bytes();
+            }
             if (need > cache.budget || !avail || (int64_t) *avail - need <= cache.min_free) return;
             bool dropped = false;
             while (!cache.parked.empty() &&
                    ((int) cache.parked.size() >= cache.slots || cache.used() + need > cache.budget)) {
-                to_folder(cache.parked.back().ids, cache.parked.back().snap, cache.parked.back().checks, "evicted");
-                cache.parked.pop_back();
+                auto ev = cache.take_parked_back();
+                to_folder(std::move(ev.ids), std::move(ev.snap), std::move(ev.checks), "evicted");
+                ++cache.evictions;
                 dropped = true;
             }
             if (dropped) strata::core::release_free_heap();
+            const auto tpark = Clock::now();
             ConversationCache::Entry e;
             std::string perr;
             if (!model.freeze_state((int64_t) sl.ids.size(), false, e.snap, perr, b)) return;
             e.ids = sl.ids;
             e.disk_origin = sl.disk_origin;
             e.checks = sl.checks;
-            cache.parked.push_front(std::move(e));
+            const size_t snap_bytes = static_cast<size_t>(ConversationCache::entry_bytes(e));
+            const size_t park_tokens = e.ids.size();
+            cache.push_parked(std::move(e));
+            std::fprintf(stderr, "xestrata (%s): conversation cache: parked %zu tokens (slot %d) in %.1f ms; "
+                                 "parked=%zu bytes=%lld evictions=%zu snapshot_bytes=%zu locked_bytes=%zu\n",
+                         arch.c_str(), park_tokens, b,
+                         std::chrono::duration<double, std::milli>(Clock::now() - tpark).count(),
+                         cache.parked.size(), (long long) cache.used(), cache.evictions, snap_bytes, cache.locked);
         };
         auto rejected_snapshot = [&]() {
             std::fprintf(stderr, "xestrata (%s): snapshot rejected: %s; reading from token 0\n", arch.c_str(), err.c_str());
@@ -2328,50 +2895,52 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     best_ck = ck;
                 }
             }
-            // --conversation-save: a file that serves more of it than the live state and every parked one, as far as
-            // the RAM it is read into leaves the floor free
-            size_t from_file = folder.entries.size();
-            int file_ck = -1;
+            // --conversation-save: a file (or pending async-write entry) that serves more of it than the live state
+            // and every parked one, as far as the RAM it is read into leaves the floor free
             const auto avail = strata::core::available_host_bytes();
             const bool files_ok = !strata::kernels::cvec().loaded() || strata::kernels::cvec_enabled();
-            for (size_t i = 0; avail && files_ok && i < folder.entries.size(); ++i) {
-                const auto& e = folder.entries[i];
-                if ((int64_t) *avail - (int64_t) e.bytes <= cache.min_free) continue;
-                int ck = -1;
-                const int64_t r = takes_at(e.ids, e.checks, ck);
-                if (r > best_r && (r == (int64_t) e.ids.size() || ck >= 0)) {
-                    from_file = i;
-                    file_ck = ck;
-                    best_r = r;
+            ConversationFolder::Match file_match;
+            if (folder.on() && files_ok) {
+                file_match = folder.best_match(best_r, avail, cache.min_free, takes_at);
+                if (file_match.tokens > best_r) {
+                    best_r = file_match.tokens;
                     best = cache.parked.end();
                     from_head = false;
                     best_ck = -1;
+                } else {
+                    file_match = {};
                 }
             }
-            if (from_file < folder.entries.size()) {
+            if (file_match.tokens > 0) {
                 const auto f0 = Clock::now();
                 std::vector<int32_t> fids;
                 strata::core::PlainModel::Snapshot snap;
                 std::vector<Checkpoint> fchecks;
+                std::filesystem::path source;
+                bool from_queue = false;
                 std::string ferr;
-                if (folder.load(from_file, fids, snap, fchecks, ferr) &&
-                    (file_ck < 0 || (size_t) file_ck < fchecks.size())) {
-                    const auto& source = folder.entries.back().path;
-                    std::error_code ec;
-                    const auto modified = std::filesystem::last_write_time(source, ec);
-                    const auto origin = ec ? nullptr : std::make_shared<strata::core::ConversationDiskOrigin>(
-                        strata::core::ConversationDiskOrigin{source, modified});
+                if (folder.load_match(file_match, fids, snap, fchecks, source, from_queue, ferr) &&
+                    (file_match.ck < 0 || (size_t) file_match.ck < fchecks.size())) {
+                    std::shared_ptr<const strata::core::ConversationDiskOrigin> origin;
+                    if (!source.empty()) {
+                        std::error_code ec;
+                        const auto modified = std::filesystem::last_write_time(source, ec);
+                        if (!ec)
+                            origin = std::make_shared<strata::core::ConversationDiskOrigin>(
+                                strata::core::ConversationDiskOrigin{source, modified});
+                    }
                     park_live(cache.parked.end());   // the live conversation first
                     if (!model.restore_state(snap, err) ||
-                        (file_ck >= 0 && !model.restore_recurrent(*fchecks[(size_t) file_ck].snap, err))) {
+                        (file_match.ck >= 0 && !model.restore_recurrent(*fchecks[(size_t) file_match.ck].snap, err))) {
                         std::printf("FATAL %s\n", err.c_str());
                         std::fflush(stdout);
                         return 1;
                     }
-                    std::fprintf(stderr, "xestrata (%s): conversation save: read %zu tokens (%zu MiB) in %.1f ms%s\n",
-                                 arch.c_str(), fids.size(), snap.bytes() >> 20,
+                    std::fprintf(stderr, "xestrata (%s): conversation save: %s %zu tokens (%zu MiB) in %.1f ms%s\n",
+                                 arch.c_str(), from_queue ? "reclaimed queued" : "read", fids.size(),
+                                 snap.bytes() >> 20,
                                  std::chrono::duration<double, std::milli>(Clock::now() - f0).count(),
-                                 file_ck >= 0 ? ", from its checkpoint" : "");
+                                 file_match.ck >= 0 ? ", from its checkpoint" : "");
                     live_origin = origin;
                     live = std::move(fids);
                     checks = std::move(fchecks);
@@ -2386,7 +2955,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 park_live(cache.parked.end());
                 if (!model.restore_state(cache.head->snap, err) ||
                     (best_ck >= 0 && !model.restore_recurrent(*cache.head->checks[(size_t) best_ck].snap, err))) {
-                    cache.head.reset();
+                    cache.clear_head();
                     rejected_snapshot();
                 } else {
                     from_check.reset();
@@ -2401,7 +2970,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 park_live(best);
                 if (!model.restore_state(best->snap, err) ||
                     (best_ck >= 0 && !model.restore_recurrent(*best->checks[(size_t) best_ck].snap, err))) {
-                    cache.parked.erase(best);
+                    cache.erase_parked(best);
                     rejected_snapshot();
                 } else {
                     from_check.reset();
@@ -2416,7 +2985,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         live = std::move(best->ids);
                         live_origin = best->disk_origin;
                         checks = std::move(best->checks);
-                        cache.parked.erase(best);
+                        cache.erase_parked(best);
                     }
                     resume = best_r;
                 }
@@ -2465,7 +3034,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         live_prompt = n;
         std::printf("RESUME %lld\n", (long long) resume);
         std::fflush(stdout);
-        model.set_sampler(sp);
+        model.set_phase_sampling(base_sp, req_ps, cur_phase, grammar.active(), max_pen_n);
         if (model.has_qsa()) {
             const bool qsa_def = opt.qsa_default_set ? opt.qsa_default : (arch != "inkling2_loop");
             // multimodal_policy: dense for Qwen3.8-27B QSA when image embeddings are active
@@ -2527,7 +3096,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             const int64_t every = cache.every > 0 ? (cache.every + chunk - 1) / chunk * chunk : 0;
             for (int64_t p = resume + every; req_ckpt && every > 0 && p < (turn_at > 0 ? turn_at : n - 1); p += every)
                 cuts.push_back({p, false, false});
-            for (const int64_t p : {root_at, pin_at, turn_at})
+            int64_t media_prefix_at = -1;
+            int64_t media_at = -1;
+            if (req_ckpt && !req_img_pos.empty()) {
+                const int64_t mfloor = std::max(resume, root_at);
+                const int64_t mbelow = turn_at > 0 ? turn_at : n - 1;
+                media_prefix_at = strata::program::media_prefix_boundary(req_img_pos, mfloor, mbelow);
+                const int64_t mend = strata::program::media_end_boundary(req_img_pos, ids, image_pad, -1);
+                if (mend > mfloor && mend < mbelow) media_at = mend;
+            }
+            for (const int64_t p : {root_at, media_prefix_at, media_at, pin_at, turn_at})
                 if (p > resume) cuts.push_back({p, p == root_at, p == pin_at});
             // --prompt-cache-tail: one more at the last chunk boundary short of the prompt's end, the first to leave
             if (cache.tail && req_ckpt && every > 0) {
@@ -2558,11 +3136,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (!model.freeze_state(L, false, he.snap, herr)) return;
             he.disk_origin = live_origin;
             he.ids.assign(keys.begin(), keys.begin() + (std::ptrdiff_t) L);
-            if (cache.put_head(std::move(he), [&](const ConversationCache::Entry& ev) {
-                    to_folder(ev.ids, ev.snap, ev.checks, "evicted");
+            if (cache.put_head(std::move(he), [&](ConversationCache::Entry&& ev) {
+                    to_folder(std::move(ev.ids), std::move(ev.snap), std::move(ev.checks), "evicted");
                 })) {
-                std::fprintf(stderr, "xestrata (%s): protected head snapshot at %lld tokens (%zu MiB)\n", arch.c_str(),
-                             (long long) L, cache.head ? cache.head->snap.bytes() >> 20 : 0u);
+                std::fprintf(stderr, "xestrata (%s): protected head snapshot at %lld tokens (%zu MiB, locked_bytes=%zu)\n",
+                             arch.c_str(), (long long) L, cache.head ? cache.head->snap.bytes() >> 20 : 0u, cache.locked);
             }
         };
         if (want_head && req_head == resume) save_head_at(req_head);
@@ -2800,6 +3378,22 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         if (strata::env_auto("STATE_HASH") == 1) model.log_state_hash(n_end);
         const char* finish = "length";
         long long produced = 0;
+        // Early Prefill Token #1 emit: validate and flush the first token immediately before CPU drafter
+        // prompt ingestion and GPU spec_start() drafting, minimizing TTFT while preventing double emission.
+        bool first_emitted = false;
+        if (ok && !req_prefill && !model.nonfinite_logits()) {
+            if (!picked(next)) {
+                err = cerr;
+                ok = false;
+            } else {
+                std::printf("T %d\n", next);
+                lp_line(next);
+                std::fflush(stdout);
+                first_emitted = true;
+            }
+        }
+        const bool done_after_first =
+            first_emitted && (max_new <= 1 || std::find(eos.begin(), eos.end(), next) != eos.end());
         // with drafts: a window emits the accepted drafts and the token after them, sent one by one; the state holds
         // every one of them but the last, as `live` does.  Under sampling too: a window's row t draws with the counter
         // of its position, as a token a window would, and keeps a draft only where it equals that pick, so the text
@@ -2833,43 +3427,43 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         const double d2_conf = opt.draft_conf > 0.0
                                    ? opt.draft_conf
                                    : (model.spec().n_expert == 0 ? 0.0 : strata::spec::df2_default_conf(model.slots()));
-        if (spec && sfx_active) {
+        if (spec && !done_after_first && sfx_active) {
             sfx.reset();
             sfx.append(ids.data(), ids.size());
             sfx.append(next);
         }
-        if (spec && ngram_on) {
+        if (spec && !done_after_first && ngram_on) {
             ngram_chain.reset();
             ngram_chain.ingest(ids.data(), (int64_t) ids.size());
             ngram_chain.append(next);
         }
-        if (spec && copy_edit_on) {
+        if (spec && !done_after_first && copy_edit_on) {
             copy_edit.reset(ids.data(), ids.size(), (int) std::min<int64_t>(max_new + 64, ctx));
             copy_edit.append(next);
         }
-        if (spec && strata::spec::OmegaTreeBuilder::enabled()) {
+        if (spec && !done_after_first && strata::spec::OmegaTreeBuilder::enabled()) {
             omega.reset(ids.data(), ids.size());
             omega.observe_committed(next);
         }
-        if (spec && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2 || model.drafts() == 0)) ok = false;
+        if (spec && !done_after_first && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2 || model.drafts() == 0)) ok = false;
         std::vector<int32_t> pend;
         size_t at = 0;
         std::vector<uint32_t> script_rows;   // the script guard's masks for a spec window's rows
-        if (spec && script.active())
+        if (spec && !done_after_first && script.active())
             model.set_window_masks([&](const int32_t* win, int T, std::string& e) {
                 script_rows.resize(std::max(script_rows.size(), (size_t) T * (size_t) script.words()));
                 return model.set_allowed_rows(script.fill(win, T, script_rows.data(), false) ? script_rows.data()
                                                                                               : nullptr, T, e);
             });
         int64_t reply_ck = (int64_t) live.size();   // --reply-checkpoint-every: where the last one was taken
-        if (ok && !req_prefill && !picked(next)) {
-            err = cerr;
-            ok = false;
-        }
         while (ok && !req_prefill && !model.nonfinite_logits()) {
-            std::printf("T %d\n", next);
-            lp_line(next);
-            std::fflush(stdout);
+            if (!first_emitted) {
+                std::printf("T %d\n", next);
+                lp_line(next);
+                std::fflush(stdout);
+            } else {
+                first_emitted = false;
+            }
             ++produced;
             strata::core::progress_at("decoding", (int64_t) produced);
             strata::core::progress_beat();
@@ -2884,6 +3478,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             // Bdraft2's first proposal is part of the first verification window, not the first token.
             if (produced == 1 && spec && req_df2 && dr.is_block_drafter() && dr.loaded &&
                 (int64_t) live.size() + 1 < opt.max_cells) {
+                dr.set_draft_sampling(model.sampler(), opt.coupled_draft);
                 d2_started = Clock::now();
                 if (!dr.draft_after_prompt(next, (int64_t) live.size(), d2, d2p, err)) { ok = false; break; }
                 d2_have = true;
@@ -2906,7 +3501,23 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 if (d2_have) {
                     while (valid_d2 < df2_cap - 1 && d2[valid_d2] >= 0) ++valid_d2;
                 }
-                int n_ext = d2_have ? strata::spec::df2_window(d2p, valid_d2 + 1, d2_conf) - 1 : 0;
+                model.draft_policy().set_context(static_cast<int64_t>(live.size()));
+                int n_ext = 0;
+                if (d2_have) {
+                    const bool minp_d2 = req_spec_min_p >= 0.0 || opt.spec_window == "min-p";
+                    if (opt.draft_conf > 0.0 || (probe_running && !minp_d2)) {
+                        n_ext = strata::spec::df2_window(d2p, valid_d2 + 1, d2_conf) - 1;
+                    } else if (minp_d2) {
+                        const double floor_p = req_spec_min_p >= 0.0 ? req_spec_min_p : opt.spec_min_p;
+                        if (floor_p > 0.0) {
+                            while (n_ext < valid_d2 && d2p[n_ext] >= static_cast<float>(floor_p)) ++n_ext;
+                        } else {
+                            n_ext = valid_d2;
+                        }
+                    } else {
+                        n_ext = model.draft_policy().block_window(d2p, valid_d2 + 1, d2_conf) - 1;
+                    }
+                }
                 const int32_t* candidate = d2;
                 bool static_window = false;
                 strata::spec::CopyEditDrafter::Proposal ce;
@@ -2944,7 +3555,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         if (d2_have && n_ext > 0) {
                             double en = 1.0, pc = 1.0;
                             for (int i = 0; i < n_ext; ++i) {
-                                pc *= std::clamp((double) d2p[i], 0.0, 1.0);
+                                pc *= model.draft_policy().df2_draft_q_at(d2p[i], i);
                                 en += pc;
                             }
                             hreq.neural_expected_toks = en;
@@ -2974,16 +3585,20 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
                 const int64_t p0 = model.pending_pos();
                 const int32_t pending = next;
+                const strata::kernels::SamplerParams& cur_sp = model.sampler();
+                const bool use_ext_trav = !cur_sp.greedy && cur_sp.temperature > 0.0f && opt.coupled_draft &&
+                                          strata::core::draft_verify_traversal_active() && d2_have && !static_window &&
+                                          !used_ce && !used_hybrid_copy && dr.n_draft_dists() > 0;
+                strata::spec::SpecTree tree;
+                strata::spec::SpecTree::WalkResult walk;
                 bool ran_tree = false;
-                if (sp.greedy && !script.active() && !used_hybrid_copy && strata::spec::OmegaTreeBuilder::enabled() &&
-                    model.tree_verify_supported() && room_rows > 1) {
+                if (cur_sp.greedy && !script.active() && !used_hybrid_copy &&
+                    strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() && room_rows > 1) {
                     const int32_t* alt = (!used_ce && !ce.tokens.empty()) ? ce.tokens.data() : nullptr;
                     const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), df2_cap - 1) : 0;
-                    strata::spec::SpecTree tree;
                     omega.build(tree, next, candidate, n_ext, used_ce ? nullptr : d2p, alt, n_alt,
                                 df2_cap, room_rows - 1);
                     if (tree.has_branches()) {
-                        strata::spec::SpecTree::WalkResult walk;
                         if (!model.spec_step_tree(tree, eos, max_new - produced, out.data(), n_emit, walk, err, true)) {
                             ok = false;
                             break;
@@ -2991,12 +3606,65 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
                         ran_tree = true;
                     }
+                } else if (use_ext_trav && !script.active() && !model.phase_active() &&
+                           strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() &&
+                           room_rows > 1 && n_ext >= 1 && df2_cap >= 3 &&
+                           strata::spec::draft_dist_binds(dr.draft_dists()[0], cur_sp.seed, (uint64_t) p0, d2[0], V) &&
+                           dr.draft_dists()[0].count >= 2) {
+                    strata::spec::DraftDist node_states[strata::spec::SpecTree::kMaxNodes] = {};
+                    const int nd_dist = std::min(n_ext, dr.n_draft_dists());
+                    const int tree_cap = std::min(df2_cap, room_rows);
+                    const int room_d = room_rows - 1;
+                    if (nd_dist >= 1 && tree_cap >= 3 && room_d >= 1) {
+                        tree.reset(next);
+                        node_states[0] = dr.draft_dists()[0];
+                        const int max_kids = strata::spec::OmegaTreeBuilder::mode() >= 3 ? 4 : 3;
+                        const int want0 = std::min({max_kids, node_states[0].count, tree_cap - 1});
+                        const uint64_t node_key = (uint64_t) p0 ^ 0x9e3779b97f4a7c15ull;
+                        if (want0 >= 2 &&
+                            tree.add_sampled_siblings(0, node_states[0], node_key, want0, tree_cap, room_d) >= 2) {
+                            int cur = -1;
+                            for (int c = 1; c < tree.n_nodes; ++c) {
+                                if (tree.parent[c] == 0 && tree.token[c] == d2[0]) {
+                                    cur = c;
+                                    break;
+                                }
+                            }
+                            if (cur >= 0) {
+                                for (int d = 1; d < nd_dist && tree.n_nodes < tree_cap && tree.depth[cur] < room_d;
+                                     ++d) {
+                                    if (!strata::spec::draft_dist_binds(dr.draft_dists()[d], cur_sp.seed,
+                                                                        (uint64_t) (p0 + d), d2[d], V))
+                                        break;
+                                    node_states[cur] = dr.draft_dists()[d];
+                                    node_states[cur].nkids = 1;
+                                    node_states[cur].scheme = 0;
+                                    const int nxt = tree.add_node(cur, d2[d]);
+                                    if (nxt < 0) break;
+                                    cur = nxt;
+                                }
+                            }
+                            if (tree.has_branches()) {
+                                if (!model.spec_step_tree(tree, eos, max_new - produced, out.data(), n_emit, walk, err,
+                                                          true, node_states)) {
+                                    ok = false;
+                                    break;
+                                }
+                                omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
+                                ran_tree = true;
+                            }
+                        }
+                    }
                 }
-                if (!ran_tree &&
-                    !model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr, candidate,
-                                     n_ext, used_ce ? ce.match_len : (used_hybrid_copy ? copy_prop.match_len : 0), true)) {
-                    ok = false;
-                    break;
+                if (!ran_tree) {
+                    if (use_ext_trav) model.set_ext_draft_dists(dr.draft_dists(), dr.n_draft_dists());
+                    else model.set_ext_draft_dists(nullptr, 0);
+                    if (!model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr, candidate,
+                                         n_ext, used_ce ? ce.match_len : (used_hybrid_copy ? copy_prop.match_len : 0),
+                                         true)) {
+                        ok = false;
+                        break;
+                    }
                 }
                 // Wide 64-row Copy (D0) burst beside DFlash2 / BDraft2: keep the drafter ring synced per sub-window
                 // via the fast context-only path while skipping block+head drafting across the entire burst.
@@ -3061,8 +3729,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                                 ? strata::spec::DrafterPolicy::Df2 : strata::spec::DrafterPolicy::Mtp,
                                          n_emit, ms);
                 }
+                const int tested_t = std::min(n_ext + 1, std::max(1, room_rows));
+                const int trunk_t = ran_tree ? tree.trunk_len : tested_t;
                 if (d2_have && !static_window) {
                     d2_acc_ema = d2_acc_ema > 0.0 ? (0.75 * d2_acc_ema + 0.25 * (double) n_emit) : (double) n_emit;
+                    if (!probe_running && trunk_t > 1) {
+                        const int acc_d2 = ran_tree
+                            ? std::min(trunk_t - 1, std::max(0, walk.trunk_matched))
+                            : std::min(trunk_t - 1, std::max(0, n_emit - 1));
+                        model.draft_policy().observe_df2_drafts(d2p, trunk_t, acc_d2);
+                    }
                 }
                 if (used_hybrid_copy && n_emit == n_ext + 1) ++d2_copy_full_streak;
                 else d2_copy_full_streak = 0;
@@ -3108,6 +3784,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
                     d2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
                     if (!dr.is_block_drafter()) dr.df2.set_block_rows(d2_width);
+                    dr.set_draft_sampling(model.sampler(), opt.coupled_draft);
                     d2_started = Clock::now();
                     if (!dr.draft(model.tap_dev(), last_sub_emit, last_sub_p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
                         ok = false;
@@ -3117,15 +3794,22 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     d2_have = true;
                 }
                 dr.note_rows(last_sub_rows, last_sub_emit, last_sub_p0);
-                if (req_copy_hybrid && !ends) {
+                if (!ends && !probe_running) {
                     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round_t0).count();
-                    hdec.use_copy = used_hybrid_copy;
-                    hdec.window_rows = hybrid_total_rows;
-                    hybrid_ctrl.observe(model.draft_policy(), hdec, std::max(0, n_emit - 1),
-                                        used_hybrid_copy ? copy_prop.match_len : 0, round_ms,
-                                        d2_have ? last_d2_ms : 0.0);
+                    const int round_steps = d2_have ? 1 : 0;
+                    if (req_copy_hybrid && (!ran_tree || used_hybrid_copy)) {
+                        hdec.use_copy = used_hybrid_copy;
+                        hdec.window_rows = hybrid_total_rows;
+                        hybrid_ctrl.observe(model.draft_policy(), hdec, std::max(0, n_emit - 1),
+                                            used_hybrid_copy ? copy_prop.match_len : 0, round_ms,
+                                            d2_have ? last_d2_ms : 0.0, round_steps);
+                    } else if (!req_copy_hybrid && !ran_tree) {
+                        model.draft_policy().observe(static_window, tested_t, std::max(0, n_emit - 1),
+                                                     used_ce ? ce.match_len : 0, round_ms, round_steps);
+                    }
                 }
                 script.commit(out.data(), n_emit);
+                if (!refresh_script_bias(err)) { ok = false; break; }
                 live.push_back(next);
                 pend.assign(out.begin(), out.begin() + n_emit);
                 at = 0;
@@ -3244,8 +3928,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         ext_cnt = n_ext;
                         ext_ptr = ext.data();
                     }
-                    if (sp.greedy && !script.active() && !used_hybrid_copy && strata::spec::OmegaTreeBuilder::enabled() &&
-                        model.tree_verify_supported() && room_rows > 1) {
+                    if (model.sampler().greedy && !script.active() && !used_hybrid_copy &&
+                        strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported() && room_rows > 1) {
                         const std::vector<int32_t>& mtp_d = model.pending_drafts();
                         const int32_t* prim = !mtp_d.empty() ? mtp_d.data() : ext_ptr;
                         const int n_prim = !mtp_d.empty() ? std::min((int) mtp_d.size(), wd) : ext_cnt;
@@ -3314,6 +3998,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                             (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
                         d2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
                         if (!dr.is_block_drafter()) dr.df2.set_block_rows(d2_width);
+                        dr.set_draft_sampling(model.sampler(), opt.coupled_draft);
                         d2_started = Clock::now();
                         if (!dr.draft(model.tap_dev(), n_emit, p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
                             ok = false;
@@ -3329,6 +4014,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     dr.note_rows(rows, n_emit, p0);
                 }
                 script.commit(out.data(), n_emit);
+                if (!refresh_script_bias(err)) { ok = false; break; }
                 live.push_back(next);
                 pend.assign(out.begin(), out.begin() + n_emit);
                 at = 0;
@@ -3354,7 +4040,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         model.set_window_masks({});   // (it holds this request's locals)
         // --pipeline-windows 2: a guessed window ahead of the reply is given back before the state is used again
-        if (ok && spec && !model.spec_end(err)) ok = false;
+        if (ok && spec && !done_after_first && !model.spec_end(err)) ok = false;
         if (model.nonfinite_logits()) {
             if (!recover_nonfinite(true, err)) {
                 std::printf("FATAL expert L1 repair failed: %s\n", err.c_str());
@@ -3462,17 +4148,23 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
     }
     // --conversation-save: the parked conversations, the least recently used first, and the live one, for the next
-    // start
+    // start; drain the background writer before exiting
     if (folder.on()) {
-        for (auto it = cache.parked.rbegin(); it != cache.parked.rend(); ++it)
-            to_folder(it->ids, it->snap, it->checks, "at the end");
+        while (!cache.parked.empty()) {
+            auto ev = cache.take_parked_back();
+            to_folder(std::move(ev.ids), std::move(ev.snap), std::move(ev.checks), "at the end", /*flush_if_full=*/true);
+        }
         for (size_t b = 0; b < bs.size(); ++b) {   // the slots' conversations as well
             strata::core::PlainModel::Snapshot snap;
             std::string serr;
-            if ((bs[b].held || bs[b].active) && model.save_slot((int) b, (int64_t) bs[b].ids.size(), snap, serr))
-                to_folder(bs[b].ids, snap, bs[b].checks, "at the end");
+            if ((bs[b].held || bs[b].active) && model.save_slot((int) b, (int64_t) bs[b].ids.size(), snap, serr)) {
+                std::vector<int32_t> fids = bs[b].ids;
+                std::vector<Checkpoint> fcks = bs[b].checks;
+                to_folder(std::move(fids), std::move(snap), std::move(fcks), "at the end", /*flush_if_full=*/true);
+            }
         }
-        live_to_folder("at the end");
+        live_to_folder("at the end", /*flush_if_full=*/true);
+        folder.flush();
     }
     if (const std::string ca = model.idle_arena_report(); !ca.empty())
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), ca.c_str());
@@ -3658,12 +4350,19 @@ static void plain_usage(const std::string& arch) {
                  "                       (default 2)\n"
                  "  --conversation-save-compress  --serve: compress the files' floating-point parts (c-blosc2 ZSTD;\n"
                  "                       only in a build that found libblosc2)\n"
+                 "  --conversation-save-queue-mib N  --serve: RAM budget in MiB for the background disk writer queue\n"
+                 "                       (default 4096; 0 = write synchronously on the serve thread)\n"
+                 "  --conversation-save-min-tokens N  --serve: only persist conversations at least N tokens long\n"
+                 "                       (default 0 = no floor)\n"
                  "  --session-min-free-mib N  --serve: disk space a saved conversation must leave free (default 4096;\n"
                  "                       0 = no check)\n"
                  "  --ram-reserve-mib N  leave N MiB of RAM free for other programs (setup's --ram-reserve-gib): the\n"
                  "                       experts' RAM copy keeps at least it beside it, and it is the least\n"
                  "                       --conversation-cache-min-free-mib (also XESTRATA_RAM_RESERVE_MIB; 0 = none)\n"
                  "  --vision             --serve takes pictures too (GENI; qwen35, qwen35moe and sensenova_loop, the rows from xestrata-vision)\n"
+                 "  --vision-mmproj FILE stage mmproj in host RAM for in-engine Dynamic Vision Loan (0 idle VRAM)\n"
+                 "  --vision-max-tokens N  max image tokens per picture for Dynamic Vision Loan (0: unlimited)\n"
+                 "  --vision-min-tokens N  min image tokens per picture for Dynamic Vision Loan\n"
                  "  --gpu PCI            the GPU (its PCI address)\n"
                  "  --device cpu|gpu     where the forward runs (default gpu; the dense Qwen3.5 models, qwen35, run on\n"
                  "                       the CPU as well, and take it when no GPU is there)\n"
@@ -3697,8 +4396,6 @@ int plain_main(int argc, char** argv) {
 
     strata::core::PlainOptions opt;
     opt.kv_prefer_rot = true;   // LLM CLI/server default: i6r (i4r on tight VRAM) where supported; --kv overrides
-    // The official Q4_K_M MTP accepted 52.8% of 123 drafts on the B70; keep it available with --spec.
-    if (arch == "sensenova_loop") opt.spec = 0;
     if (arch == "inkling2_loop") { opt.spec = 0; opt.draft = "off"; }
     if (arch == "nemotron_h_moe" || arch == "nemotron_h") { opt.spec = 0; opt.draft = "off"; opt.max_t = 1; }
     opt.coupled_draft = strata::core::coupled_draft_default();   // ON for temperature sampling; SPEC_COUPLED=0 off
@@ -3713,6 +4410,8 @@ int plain_main(int argc, char** argv) {
     std::vector<int32_t> prompt;
     int64_t n_new = 16;
     strata::kernels::SamplerParams sp;   // greedy unless --seed
+    strata::program::PhaseSampling cli_ps;
+    int cli_no_repeat_ngram = 0;
     sp.greedy = true;
     bool stop_eos = false, serve = false, device_given = false, max_t_given = false;
     bool print_info = false, verify_hash = false, selfcheck = false;
@@ -3746,6 +4445,16 @@ int plain_main(int argc, char** argv) {
     shared.top_p = &sp.top_p;
     shared.seed = &sp.seed;
     shared.greedy = &sp.greedy;
+    shared.think_temperature = &cli_ps.think_temperature;
+    shared.tool_temperature = &cli_ps.tool_temperature;
+    shared.phase_think_ids = &cli_ps.phase_think_ids;
+    shared.phase_ans_ids = &cli_ps.phase_ans_ids;
+    shared.phase_tool_ids = &cli_ps.phase_tool_ids;
+    shared.phase_end_ids = &cli_ps.phase_end_ids;
+    shared.edt = &sp.edt;
+    shared.edt_min = &sp.edt_min;
+    shared.edt_max = &sp.edt_max;
+    shared.edt_kref = &sp.edt_kref;
     shared.spec = &opt.spec;
     shared.spec_auto = &opt.spec_auto;
     shared.spec_auto_default = 3;
@@ -3770,11 +4479,15 @@ int plain_main(int argc, char** argv) {
     // the rest of the common options (the ranges are plain's own; the conversation group's values are
     // parsed into these and converted to plain's units below)
     int64_t conv_mib = 0, conv_min_free = 0, conv_min_tokens = 0, conv_park_gain = 0, conv_save_mib = 0,
-            conv_hours = 0, conv_session_min_free = 0, conv_memory_limit = 0, conv_ram_reserve = 0;
+            conv_hours = 0, conv_save_queue_mib = 4096, conv_save_min_tokens = 0, conv_session_min_free = 0,
+            conv_memory_limit = 0, conv_ram_reserve = 0;
     int conv_slots = 0, conv_checkpoints = 0;
     const std::string pool_tasks_msg = who + ": --pool-tasks takes 0..4096";
     shared.serve = &serve;
     shared.vision = &opt.vision;
+    shared.vision_mmproj = &opt.vision_path;
+    shared.vision_max_tokens = &opt.vision_max_tokens;
+    shared.vision_min_tokens = &opt.vision_min_tokens;
     shared.stop_eos = &stop_eos;
     shared.session_save_reclaim = &cache.save_reclaim;
     shared.prompt_cache_tail = &cache.tail;
@@ -3855,6 +4568,8 @@ int plain_main(int argc, char** argv) {
     shared.conversation_save_checkpoints = &conv_checkpoints;
     shared.conversation_save_mib = &conv_save_mib;
     shared.conversation_save_hours = &conv_hours;
+    shared.conversation_save_queue_mib = &conv_save_queue_mib;
+    shared.conversation_save_min_tokens = &conv_save_min_tokens;
     shared.session_min_free_mib = &conv_session_min_free;
     shared.memory_limit_mib = &conv_memory_limit;
     shared.ram_reserve_mib = &conv_ram_reserve;
@@ -3888,6 +4603,8 @@ int plain_main(int argc, char** argv) {
             else if (a == "--conversation-save-checkpoints") folder.checkpoints = conv_checkpoints;
             else if (a == "--conversation-save-mib") folder.budget_mib = conv_save_mib;
             else if (a == "--conversation-save-hours") folder.hours = conv_hours;
+            else if (a == "--conversation-save-queue-mib") folder.queue_mib = conv_save_queue_mib;
+            else if (a == "--conversation-save-min-tokens") folder.min_tokens = conv_save_min_tokens;
             else if (a == "--session-min-free-mib") folder.min_free_mib = conv_session_min_free;
             else if (a == "--memory-limit-mib") memory_limit_mib = conv_memory_limit;
             else if (a == "--ram-reserve-mib")
@@ -3969,6 +4686,7 @@ int plain_main(int argc, char** argv) {
         else if (a == "--penalty-freq") sp.penalty_freq = std::strtof(next("--penalty-freq"), nullptr);
         else if (a == "--penalty-present") sp.penalty_present = std::strtof(next("--penalty-present"), nullptr);
         else if (a == "--penalty-last-n") sp.penalty_last_n = std::max(0, (int) std::strtol(next("--penalty-last-n"), nullptr, 10));
+        else if (a == "--no-repeat-ngram-size") cli_no_repeat_ngram = std::max(0, (int) std::strtol(next("--no-repeat-ngram-size"), nullptr, 10));
         else if (a == "--vram-experts-gb") opt.vram_experts_gb = std::strtod(next("--vram-experts-gb"), nullptr);
         else if (a == "--ram-experts-gb") opt.ram_experts_gb = std::strtod(next("--ram-experts-gb"), nullptr);
         else if (a == "--threads") opt.pool_workers = std::max(0, (int) std::strtol(next("--threads"), nullptr, 10));
@@ -4162,14 +4880,15 @@ int plain_main(int argc, char** argv) {
     if (!max_t_given)
         opt.max_t = strata::core::window_rows_for(wants_wide_window(opt, serve) ||
                                                   opt.batch_slots > (int) strata::kernels::kVerifyNarrowT);
-    // the last window's drafts and the MTP layer's cells reach a window past the last token
-    if ((int64_t) prompt.size() + n_new + opt.max_t > opt.max_cells)
+    // the last window's drafts and the MTP layer's cells reach a window past the last token (skipped for auto=0)
+    if (opt.max_cells > 0 && (int64_t) prompt.size() + n_new + opt.max_t > opt.max_cells)
         opt.max_cells = (int64_t) prompt.size() + n_new + opt.max_t;
 
     if (sp.greedy) sp.temperature = 0.0f;
     if (stop_eos && eos.empty()) {
         eos = eos_tokens(gguf);
         if (eos.empty() && is_ernie_arch(arch)) eos = {2, 8};
+    if (eos.empty() && arch == "suzume") eos = eos_tokens(gguf);
     }
     if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" && arch != "inkling2_loop") {
         std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop and inkling2_loop\n", arch.c_str());
@@ -4227,7 +4946,11 @@ int plain_main(int argc, char** argv) {
                              "mode\n", arch.c_str());
         return 2;
     }
-    if (!serve) opt.kv_grow = 0;   // it grows between requests
+    {
+        const char* ev_kvg = strata::env_get("KV_GROW");
+        const bool kvg_forced = opt.kv_grow > 0 || (ev_kvg != nullptr && ev_kvg[0] != '\0' && ev_kvg[0] != '0');
+        if (!serve && opt.max_cells != 0 && !kvg_forced) opt.kv_grow = 0;   // grows between requests unless auto/forced
+    }
     if (opt.vram_elastic && !serve) {   // the VRAM command comes between requests
         std::fprintf(stderr, "xestrata (%s): --vram-elastic is off: it works between requests of --serve\n", arch.c_str());
         opt.vram_elastic = false;
@@ -4302,6 +5025,11 @@ int plain_main(int argc, char** argv) {
                 : (strata::core::RadDflash2Runner::has_drafter(opt.gguf) ? opt.gguf : std::string());
         const bool is_ink2_drafter =
             !draft_path.empty() && strata::yskn::probe_kind(draft_path) == strata::yskn::ModelKind::Inkling2Drafter;
+        if (opt.draft == "dfly2" || strata::core::Dfly2Drafter::is_dfly2_pack(draft_path)) {
+            std::fprintf(stderr, "xestrata (%s): DFly2-KV (DFY2) drafters are supported only on qwen4exp models\n",
+                         arch.c_str());
+            return 2;
+        }
         const bool want = !is_ernie_arch(arch) && !is_ink2_drafter && (opt.draft == "dflash2" || opt.draft == "auto") &&
                           !draft_path.empty() && opt.split_at.empty() && !opt.split_auto &&
                           opt.batch_slots == 0 && !opt.cpu;
@@ -4311,7 +5039,8 @@ int plain_main(int argc, char** argv) {
             return 2;
         }
         dr.is_bdraft = want && std::filesystem::path(draft_path).extension() == ".yskn";
-        dr.is_rad_df2 = want && !dr.is_bdraft && strata::rad::RadReader::probe(draft_path) &&
+        dr.is_rad_df2 = want && !dr.is_bdraft &&
+                        (strata::rad::RadReader::probe(draft_path) || strata::rad::RadReader::probe_mix(draft_path)) &&
                         strata::core::RadDflash2Runner::has_drafter(draft_path);
         bool shape_ok = true;
         if (want && dr.is_rad_df2) {
@@ -4414,6 +5143,13 @@ int plain_main(int argc, char** argv) {
     }
     if (!model.load(opt, err) || (serve && !model.enable_logit_guard(err)) || !model.prompt_warm(err))
         return start_failed(err);
+    opt.max_cells = model.max_cells();
+    if (!serve && !selfcheck && !spill_scan && (int64_t) prompt.size() + n_new + opt.max_t > opt.max_cells) {
+        return start_failed("plain model: prompt + --max-new (" +
+                            std::to_string((long long) prompt.size() + n_new + opt.max_t) +
+                            " tokens) exceeds the resolved context ceiling (" +
+                            std::to_string((long long) opt.max_cells) + " tokens)");
+    }
     if (selfcheck) {
         if (!model.loop_selfcheck(err)) {
             std::fprintf(stderr, "xestrata (%s): selfcheck failed: %s\n", arch.c_str(), err.c_str());
@@ -4517,7 +5253,9 @@ int plain_main(int argc, char** argv) {
     if (serve) {
         std::vector<int32_t> serve_eos = eos.empty() ? eos_tokens(gguf) : eos;
         if (serve_eos.empty() && is_ernie_arch(arch)) serve_eos = {2, 8};
-        return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr, wide_calib);
+        if (serve_eos.empty() && model.is_suzume()) serve_eos = model.suzume_eos_tokens();
+        return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr, wide_calib,
+                           cli_ps, sp);
     }
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> dump_file(nullptr, &std::fclose);
@@ -4534,10 +5272,14 @@ int plain_main(int argc, char** argv) {
     std::vector<int32_t> out((size_t) std::max(T, strata::spec::kWideCopyMaxTokens) + 2);
     std::vector<float> logits((size_t) T * (size_t) V);
     std::vector<int32_t> produced;
+    bool cli_spec_active = false;
+    std::function<void(int32_t)> cli_note_token;
     auto emit = [&](int row) -> bool {
         // --spec-follow: produced[i] is the continuation's token i, whatever the model picked
         const size_t at = produced.size();
-        produced.push_back(at < follow.size() ? follow[at] : out[(size_t) row]);
+        const int32_t picked_tok = at < follow.size() ? follow[at] : out[(size_t) row];
+        produced.push_back(picked_tok);
+        if (cli_note_token && !cli_spec_active) cli_note_token(picked_tok);
         if (dump != nullptr &&
             std::fwrite(logits.data() + (size_t) row * (size_t) V, sizeof(float), (size_t) V, dump) != (size_t) V) {
             std::fprintf(stderr, "cannot write the logits\n");
@@ -4548,6 +5290,10 @@ int plain_main(int argc, char** argv) {
     float* lg = dump != nullptr ? logits.data() : nullptr;
     if (model.has_qsa() && (opt.qsa_default_set || arch == "inkling2_loop"))
         model.set_qsa_enabled(opt.qsa_default);
+    if (!model.kv_grow_to((int64_t) prompt.size() + n_new + opt.max_t, err)) {
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+        return 1;
+    }
     const Clock::time_point t1 = Clock::now();
     int64_t pos = 0;
     // Persistent Exact Prefix Cache (--prefix-cache DIR / XESTRATA_PREFIX_CACHE_DIR) across restarts:
@@ -4590,6 +5336,41 @@ int plain_main(int argc, char** argv) {
         } else {
             std::fprintf(stderr, "xestrata (%s): prefix cache unavailable: %s\n", arch.c_str(), pc_err.c_str());
         }
+    }
+    const strata::kernels::SamplerParams cli_base_sp = sp;
+    const int cli_max_pen_n = strata::program::max_phase_penalty_last_n(cli_base_sp, cli_ps);
+    const bool cli_penalties = cli_max_pen_n > 0;
+    strata::program::SamplingPhase cli_phase =
+        strata::program::phase_after_tokens(cli_ps, prompt.data(), prompt.size());
+    sp = strata::program::resolve_phase_sampling(cli_base_sp, cli_ps, cli_phase, false, cli_max_pen_n);
+    model.set_phase_sampling(cli_base_sp, cli_ps, cli_phase, false, cli_max_pen_n);
+    cli_note_token = [&](int32_t tok_id) {
+        if (!cli_ps.active() && !cli_base_sp.edt) return;
+        cli_phase = strata::program::step_phase(cli_ps, cli_phase, tok_id);
+        sp = strata::program::resolve_phase_sampling(cli_base_sp, cli_ps, cli_phase, false, cli_max_pen_n);
+        model.set_phase_sampling(cli_base_sp, cli_ps, cli_phase, false, cli_max_pen_n);
+    };
+    strata::core::NoRepeatNgram cli_no_repeat;
+    cli_no_repeat.reset(cli_no_repeat_ngram, (int) V);
+    std::vector<uint32_t> cli_mask(cli_no_repeat.active() ? (size_t) cli_no_repeat.words() : 0);
+    std::vector<int32_t> cli_seen(prompt.begin(), prompt.end());
+    if (cli_no_repeat.active()) cli_no_repeat.ingest(prompt.data(), prompt.size());
+    auto cli_apply_constraints = [&]() -> bool {
+        if (sp.penalty_last_n > 0) {
+            const size_t k = std::min(cli_seen.size(), (size_t) sp.penalty_last_n);
+            if (!model.set_history(cli_seen.data() + cli_seen.size() - k, (int) k, err)) return false;
+        } else if (cli_penalties) {
+            if (!model.set_history(nullptr, 0, err)) return false;
+        }
+        if (cli_no_repeat.active()) {
+            const bool m = cli_no_repeat.fill_after_history(cli_mask.data(), false);
+            if (!model.set_allowed(m ? cli_mask.data() : nullptr, err)) return false;
+        }
+        return true;
+    };
+    if ((cli_penalties || cli_no_repeat.active()) && !cli_apply_constraints()) {
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+        return 1;
     }
     const int64_t prefill_end = pc_on ? (int64_t) prompt.size() - 1 : (int64_t) prompt.size();
     // the prompt through the batched products (all but nothing left for the windows), else in windows
@@ -4655,9 +5436,10 @@ int plain_main(int argc, char** argv) {
                                 strata::spec::HybridDraftController::enabled();
     const bool omega_on = !spec_disabled && dump == nullptr && follow.empty() &&
                           strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported();
-    const bool spec = sp.greedy &&
+    const bool spec = sp.greedy && !cli_penalties && !cli_no_repeat.active() &&
                       (model.drafts() > 0 || ngram_on || (copy_edit_on && opt.max_t >= 2) ||
                        (copy_hybrid_on && opt.max_t >= 2) || omega_on);
+    cli_spec_active = spec;
     strata::spec::SuffixDrafter sfx(opt.suffix_draft > 0 ? opt.suffix_draft : 3, 64,
                                     (size_t) opt.max_cells + 4096);
     strata::spec::HybridDraftController hybrid_ctrl;
@@ -4837,6 +5619,14 @@ int plain_main(int argc, char** argv) {
             continue;
         }
         const int32_t x = produced.back();
+        if (cli_penalties || cli_no_repeat.active()) {
+            cli_seen.push_back(x);
+            cli_no_repeat.append(x);
+            if (!cli_apply_constraints()) {
+                std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+                return 1;
+            }
+        }
         if (!model.forward(&x, 1, pos, out.data(), lg, err)) {
             std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
             return 1;

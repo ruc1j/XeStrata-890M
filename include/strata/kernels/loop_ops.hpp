@@ -132,11 +132,37 @@ void loop_cross_pass_mix(const float* m_prev, const float* norm_w, const float* 
                          const float* g_eff, const float* dk_eff, float* x, float* u_scratch, float* rank_scratch,
                          float* delta_scratch, int M, int D, int rank, float eps_norm, void* stream);
 
-/// Looped Qwen3.8-27B pre-folded rank-`rank` LoRA residual addition in FP32:
-///   y[m, j] += ((x[m] @ lora_a^T) @ lora_b_eff^T)[j]
+/// Looped Qwen3.8-27B / Flash-Next low-rank projections in FP32:
+///   loop_lora_proj_a:     rank_scratch[m, r] = (x[m] @ lora_a^T)[r]
+///   loop_lora_proj_b_add: y[m, j] += (rank_scratch[m] @ lora_b_eff^T)[j]
+///   loop_lora_add:        proj_a followed by proj_b_add.
 /// `lora_a` is [rank, n_in] and `lora_b_eff` is [n_out, rank]; `rank_scratch` holds [M, rank].
+void loop_lora_proj_a(const float* x, int64_t ldx, const float* lora_a, float* rank_scratch, int M, int n_in, int rank,
+                      void* stream);
+void loop_lora_proj_b_add(const float* rank_scratch, const float* lora_b_eff, float* y, int64_t ldy, int M, int n_out,
+                          int rank, void* stream);
 void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float* lora_b_eff, float* y, int64_t ldy,
                    float* rank_scratch, int M, int n_in, int n_out, int rank, void* stream);
+
+/// BF16 low-rank projection pair used by LoRA hooks and cross-pass mixers (`flash_loop_adapter` and plain engine).
+/// `lora_a_bf16` is [rank, n_in] BF16 row-major; `lora_b_bf16` is [n_out, rank] BF16 row-major.
+/// `loop_lora_proj_a_bf16` computes `rank_scratch = x @ lora_a^T` and fuses the optional rank-axis epilogue:
+///     if apply_silu: v = silu(v);
+///     if row_flag:   v *= (1 - row_flag[m]) + row_flag[m] * row_flag_cd;
+///     if rank_scale: v *= rank_scale[r]; else v *= scalar_scale;
+/// When `M > 16` and `x_bf16_scratch` + `rank_bf16_out` are provided with `xmx_gemm_ok` shapes, prefill runs on the
+/// device's matrix engines (`xmx_gemm`, BF16 -> FP32).  `loop_lora_proj_b_add_bf16` computes
+///     y[m, j] += (sum_r v[m, r] * lora_b_bf16[j, r]) * (col_scale ? col_scale[j] : 1)
+/// using `xmx_gemm(..., accumulate=true)` for prefill when `col_scale == nullptr`, or `delta_scratch` + vectorized
+/// gated add when `col_scale != nullptr`.
+void loop_lora_proj_a_bf16(const float* x, int64_t ldx, const uint16_t* lora_a_bf16, float* rank_scratch, int M,
+                           int n_in, int rank, void* stream, uint16_t* x_bf16_scratch = nullptr,
+                           bool apply_silu = false, const float* row_flag = nullptr, float row_flag_cd = 1.0f,
+                           const float* rank_scale = nullptr, float scalar_scale = 1.0f,
+                           uint16_t* rank_bf16_out = nullptr);
+void loop_lora_proj_b_add_bf16(const float* rank_scratch, const uint16_t* lora_b_bf16, float* y, int64_t ldy, int M,
+                               int n_out, int rank, void* stream, const float* col_scale = nullptr,
+                               const uint16_t* rank_bf16 = nullptr, float* delta_scratch = nullptr);
 
 /// Looped Qwen3.8-27B LoopCD-Hidden extrapolation in FP32 (`outlier_guarded_loopcd_hidden`):
 ///   h_cd = active ? m_prev + omega * (m_prev - m_ref) : m_prev

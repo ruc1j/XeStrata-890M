@@ -298,8 +298,10 @@ bool qsa_idx_host();
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the
 /// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
-void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
+void qsa_set_kv_elastic(bool enabled, int64_t init_cells, bool force_usm = false);
 bool qsa_kv_elastic();
+bool qsa_kv_elastic_is_usm();
+uint64_t qsa_kv_elastic_unit_bytes();
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells();
 /// Chunks still to map for every elastic state to hold `cells` cells.
@@ -613,7 +615,7 @@ bool ple_issue_token(const PleRun& p, std::string& err);
 bool ple_finish_token(const PleRun& p, void* stream, std::string& err);
 
 /// Internal PLE workspace plus one separate hc_dim normalized row for advancing history.
-uint64_t ple_run_scratch_bytes();
+uint64_t ple_run_scratch_bytes(int n_embd = 0);
 
 /// `ple` is the layer-1 PLE, or null to skip it (which is what every measurement before LEDGER L123 did).
 /// It is applied INSIDE `pre[1]`, before layer 1's own `gr_read`, because the block's output is

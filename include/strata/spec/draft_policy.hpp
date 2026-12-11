@@ -98,14 +98,21 @@ public:
     static constexpr int kCopyMaxRows = 64;                      // maximum verify rows for wide Copy (D0) passes
     static constexpr int kWideTiers = 3;                         // measured wide tiers above kMaxT: 32, 48, 64
     static constexpr int kBuckets = 4;
-    static constexpr int kCtxBuckets = 3;   // STRATA_SPEC_COST: row costs per context length (< 6K, < 24K, longer)
+    static constexpr int kCtxBuckets = 3;   // XESTRATA_SPEC_COST: round costs per context (< 6K, < 24K, longer)
+    // XESTRATA_SPEC_COST=auto (the default, without set_robust): the cost-aware window from this bucket of context
+    // length on, below it the plain window.  Measured again on 2026-11-13 (Qwen3.8 IQ3_XXS and Qwen3.6-35B-A3B through
+    // generate, the text followed, the B70 and the RTX 4070): at 1K it chose narrower windows than the plain rule and
+    // decoded 2.7% slower on the B70; from 4K up it chose the same windows as the plain rule on both GPUs, so the
+    // shallow bucket is where it costs.  (0.2.6 measured the same 1K loss and a 1.3-3.2% gain at 32K.)
+    static constexpr int kCostBucket = 1;
 
     /// `source_costs`: the lookup windows' round times in a table of their own (cost_ms(t, true)), apart from the
     /// MTP windows': a lookup window skips the draft layer, so the two differ in cost at the same size, and one EMA
     /// over both priced each by the other's rounds (htbmixbox/Strata-890M ba96856d1).  The gated path's times
-    /// (defer_cost / apply_costs) stay in the shared table.  XESTRATA_SPEC_COST=1 (or STRATA_SPEC_COST=1) turns set_robust
-    /// on here (opt-in); the engine's callers then set it from spec_cost_default(), which reads the same two names and
-    /// is on by default on the HIP integrated GPU.
+    /// (defer_cost / apply_costs) stay in the shared table.
+    /// XESTRATA_SPEC_COST (or STRATA_SPEC_COST) is read here: 1 turns set_robust on (the engine's callers then set it
+    /// from spec_cost_default(), which reads the same two names and is on by default on the HIP integrated GPU); unset
+    /// or auto, and 0, are the modes of the rule that runs without set_robust (set_context).
     explicit DraftPolicy(int max_t, double margin = 0.03, bool source_costs = false);
 
     // ---- fixed costs (--draft-costs; see the file comment and CostFile)
@@ -152,7 +159,9 @@ public:
     /// `t_mtp`: the MTP's window; `lookup_k`: the lookup proposal's length (0 = none); `match`: its match length.
     Pick choose(int t_mtp, int lookup_k, int match) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
-    void observe(bool lookup, int t, int accepted, int match, double round_ms);
+    /// `draft_steps` (< 0 defaults to `t - 1`) records how many neural draft passes ran in `round_ms`
+    /// (e.g. 0 when neural drafting was skipped/absent, 1 for parallel block drafters `DFlash2` / `BDraft2`).
+    void observe(bool lookup, int t, int accepted, int match, double round_ms, int draft_steps = -1);
     /// Gated proposals, inside one generation: a round's committed outcome only, never its time. `t` is the
     /// lookup window chosen before the draws, or the configured MTP window; both are fixed by the history. A
     /// lookup window counts as a probe of its size, so a size whose cost is still guessed is tried kProbes times,
@@ -178,20 +187,35 @@ public:
     double chain_rate(int match) const;
     double lookup_rate(int match) const;   // current q for a match length
     /// measured or scaled round time of a window of t tokens; `lookup`: a lookup window's, from its own table where
-    /// source_costs is on and the size was measured (else the shared table, as for the MTP's)
+    /// source_costs is on and the size was measured (else the shared table, as for the MTP's).  Without set_robust the
+    /// shared table is read through the monotone cycle-time model once it has a round (mono_model).
     double cost_ms(int t, bool lookup = false) const;
     /// A per-card row-cost table (round ms of the windows of 1..n rows, the draft included) counted as `weight` earlier rounds each:
     /// the start of a process that already knows the card (STRATA_SPEC_COST_TABLE; tuning time), replaced by what it then measures.
     void seed_costs(const double* ms, int n, double weight, int bucket = 0);
-    /// STRATA_SPEC_COST: the context position of the next round; selects the row-cost table of its length (a row of attention costs
-    /// more at 16K than at 1K).  A bucket with no measurement yet starts from the nearest one that has.  A no-op without set_robust(true).
-    void set_context(long long pos);
+    /// XESTRATA_SPEC_COST: the context position of the next round selects its own table of round costs (a row of
+    /// attention costs more at 16K than at 1K; a table with no measurement yet starts from the nearest one that has).
+    /// Call before each round.  Which rule prices and sizes the windows:
+    ///  - set_robust(true) (XeStrata-890M; XESTRATA_SPEC_COST=1, the HIP integrated GPU's default): robust costs and
+    ///    the MTP chain's own rule (keep_draft), a table per context length from the first token on.
+    ///  - otherwise (upstream 687810556 .. b1ebc3d7c): a round far above what is known for its width (the first use of
+    ///    a width captures its graph) counts as a tenth of a sample, the first samples as a running mean; and a draft
+    ///    that does not pay by itself is kept when it and the next one together would.  auto (the default): from
+    ///    kCostBucket on; below, the plain window, where it was measured slower.  0: never.
+    void set_context(int64_t pos);
+    /// The window rule the next round runs: a cost-aware one now (set_robust's, or the auto rule's from kCostBucket
+    /// on), or the plain one.
+    bool cost_aware() const { return robust_ || mode_cost_aware(); }
     /// The measured round cost of every window size seen: "T1:39.8(n=120) T2:..." for the log / the next process's table.
     std::string cost_table_text() const;
-    /// STRATA_SPEC_COST: a width's first three round times count by their least, later ones move its cost down faster than up
-    /// and are cut a quarter above it, and the MTP chain tries a width again whose time has grown old - so one disturbed round
-    /// cannot price a width out of use (draft_policy.cpp).  Off: the cost EMA as it always was.
+    /// XESTRATA_SPEC_COST=1 (XeStrata-890M): a width's first three round times count by their least, later ones move its
+    /// cost down faster than up and are cut a quarter above it, and the MTP chain tries a width again whose time has
+    /// grown old - so one disturbed round cannot price a width out of use (draft_policy.cpp).  With it the costs are
+    /// the measured ones alone: the monotone cycle-time model, the Solo guard and the explore probes (below) do not
+    /// price or size an MTP window; the block drafters' functions work as without it.  Off: the rule of set_context's
+    /// second case.
     void set_robust(bool on) { robust_ = on; }
+    bool robust() const { return robust_; }
 
     /// COST-AWARE MTP WINDOW (STRATA_SPEC_COST=1): the MTP chain is drafted one step at a time; after draft j (probability p_j)
     ///   E_j = 1 + q_0 + .. + q_j,  q_i = prod_{k<=i} a(p_k)   a() = the acceptance measured for MTP drafts of that probability
@@ -220,6 +244,11 @@ public:
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
     /// Expected tokens committed by a neural window of `t` rows (learned EMA, or prior_tokens).
     double expected_neural_tokens(int t) const;
+    /// Expected tokens committed by a 1-pass block-drafter window of `t` rows (separated EMA from MTP).
+    double expected_block_tokens(int t) const;
+    /// Monotone-blended round cost (ms) for a 1-pass parallel block drafter (`DFlash2` / `BDraft2`, `draft_steps = 1`)
+    /// verifying `t` rows (1..kMaxT), step-normalized via `cost_steps_`.
+    double block_cost_ms(int t) const;
     /// Round verify cost (ms) for 1..kCopyMaxRows (64) rows: uses `cost_ms()` up to kMaxT, and interpolates measured
     /// wide tiers (32 / 48 / 64) or marginal per-row verify cost above kMaxT (hardware-independent).
     double wide_cost_ms(int rows) const;
@@ -228,7 +257,7 @@ public:
     /// Whether wide tier for `rows` (> kMaxT) has fewer than kProbes measurements and can be probed on confident runs.
     bool wide_needs_probe(int rows) const;
     /// Observe a wide (up to 64-row) or standard copy/neural verify round.
-    void observe_wide(bool is_copy, int rows, int accepted, int match, double round_ms);
+    void observe_wide(bool is_copy, int rows, int accepted, int match, double round_ms, int draft_steps = -1);
     /// Under the min-p window rule (`true`): a size not measured is scaled from every measured size, as upstream does,
     /// instead of from the nearest one below.  The rule sizes the MTP's window by the drafts' probabilities alone, so
     /// the costs only weigh a lookup window against it, and in the low-RAM file tier, whose small windows' times swing
@@ -250,17 +279,78 @@ public:
     /// After an MTP window of `t` tokens: its drafts' probabilities and the accepted count, which calibrate the
     /// drafts' probabilities against what the model accepts (decayed, as the lookup counts).
     void observe_mtp_drafts(const float* probs, int t, int accepted);
+    /// Per-depth calibrated conditional acceptance for a parallel block drafter (`DFlash2` / `BDraft2`) selector
+    /// probability `p` at 0-based draft slot `depth` (kept strictly separate from MTP's `dq_*` calibration).
+    double df2_draft_q_at(float p, int depth) const;
+    /// Online cost-aware verify window width (1..max_t, up to kMaxT) for `DFlash2` / `BDraft2` block proposals.
+    /// Uses `df2_window(probs, max_t, fallback_conf)` during cold start, then maximizes `E(t) / block_cost_ms(t)`.
+    int block_window(const float* probs, int max_t, double fallback_conf) const;
+    /// After a `DFlash2` / `BDraft2` verify window of `t` rows: updates separated decayed global and per-depth
+    /// selector-probability calibration tables (`df2_dq_*`) on tested draft slots `0 .. min(t - 2, accepted)`.
+    void observe_df2_drafts(const float* probs, int t, int accepted);
+    /// Online Solo non-regression guard: true when recent speculative throughput lags measured Solo (T=1) by > 1%.
+    /// Never under set_robust.
+    bool solo_guarded() const;
+    /// True when the next decode round should skip MTP drafting (either Solo-guarded outside periodic explore probes,
+    /// or probing Solo T=1 to calibrate the Solo reference cost when observed draft acceptance is low).  Never under
+    /// set_robust.
+    bool skip_mtp_draft() const;
+
+    /// True when the monotone parametric cycle-time model and batch allocator are enabled.
+    static bool mono_policy_enabled() noexcept;
+
+    /// Monotone sub-linear verify scaling feature phi(B): phi(1) = 0, phi(2) = 1, strictly increasing for B >= 1.
+    static double verify_phi(int verify_rows) noexcept;
+
+    /// Parametric cycle-time model state for one context bucket:
+    /// T_param(B, d_mtp) = t_base + d_mtp * t_draft + phi(B) * t_verify (all parameters >= 0).
+    struct MonoCycleModel {
+        double t_base = 0.0;
+        double t_draft = 0.0;
+        double t_verify = 0.0;
+        double n = 0.0;
+    };
+
+    /// Current context bucket's parametric cycle-time model parameters.
+    MonoCycleModel mono_model() const { return mono_[(size_t) bk_]; }
+
+    /// Parametric cycle-time prediction (ms) for `verify_rows` and `draft_steps` (< 0 defaults to verify_rows - 1).
+    /// Falls back to `cost_ms` / `wide_cost_ms` when fixed costs are active or uninitialized.
+    double cycle_time_ms(int verify_rows, int draft_steps = -1) const;
+
+    /// Huber-clipped online update of the monotone parametric cycle-time model, followed by EWMA blending and PAVA
+    /// monotonicity enforcement over widths 1..kMaxT.
+    void observe_cycle(int verify_rows, int draft_steps, double round_ms);
+
+    /// Multi-slot speculative draft-length allocation using this policy's learned cycle-time parameters and the MoE
+    /// Coupon-Collector step-time model (delegates to `strata::spec::choose_batch_k`).
+    std::vector<int> choose_batch_k(const std::vector<double>& slot_q, int max_k, int max_total_verify = 0,
+                                    int n_experts = 0, int n_active_experts = 0) const;
 
 private:
+    enum class Mode { kOff, kOn, kAuto };
+    static int ctx_bucket(int64_t pos);
+    /// The cost-aware window of the rule without set_robust (auto from kCostBucket on, or on)
+    bool mode_cost_aware() const {
+        return !robust_ && (mode_ == Mode::kOn || (mode_ == Mode::kAuto && ctx_bucket(pos_) >= kCostBucket));
+    }
     static int bucket(int match);
     double mtp_tokens(int t) const;
     bool stale(int t, bool lookup = false) const;               // a size not measured for a long stretch of rounds
     double draft_q(float p) const;         // a draft's acceptance, from its probability and the calibration
+    double draft_q_at(float p, int depth) const;   // per-depth calibrated acceptance (empirical-Bayes to global)
     double draft_q_mean() const;           // the mean acceptance of a tested draft
+    double draft_q_mean_at(int depth) const;       // per-depth mean conditional acceptance (for mtp_extend)
     bool mtp_step_pays(int t, double held, double q, double expected) const;
+    bool explore_probe() const;            // 0.4% exploration probe to avoid censored-bandit narrow-width lock-in
+    void observe_spec_rate(int t, int accepted, double round_ms);
     /// One round's time into the costs: the table's calibration first (--draft-costs), then the live cost unless a
-    /// fixed table prices the sizes (`lookup` with source_costs: the lookup windows' own table).  The time as counted.
-    double add_cost(int t, double round_ms, bool lookup = false);
+    /// fixed table prices the sizes (`lookup` with source_costs: the lookup windows' own table).  `draft_steps`: the
+    /// neural draft passes in the time.  The time as counted.
+    double add_cost(int t, double round_ms, int draft_steps, bool lookup = false);
+    void update_mono_model(int b, int verify_rows, int draft_steps, double round_ms);
+    void rebuild_mono_table(int b);
+    void compute_block_costs(int max_t, double* out_ms) const;
     // fixed costs: see set_fixed_costs and start_calibration
     void calib_add(int bucket, int t, double ms);
     void apply_table();
@@ -274,10 +364,18 @@ private:
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_{}, cost_n_{};   // round ms by context bucket and window size
     bool source_costs_ = false;                            // the lookup windows' times apart (below), not in cost_
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> lookup_cost_{}, lookup_cost_n_{};
-    int bk_ = 0;                                           // the current context bucket
     bool scale_all_ = false;
+    Mode mode_ = Mode::kAuto;                              // XESTRATA_SPEC_COST, for the rule without set_robust
+    int64_t pos_ = 0;                                      // the context position of the next round
+    int bk_ = 0;                                           // the cost table of the next round (set_context)
+    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> cost_steps_{};        // EWMA neural draft steps in cost_
+    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> mono_cost_{};         // monotone-blended round ms
+    std::array<MonoCycleModel, kCtxBuckets> mono_{};                             // parametric cycle-time model
+    bool mono_policy_ = true;
     std::array<std::array<double, kWideTiers>, kCtxBuckets> wide_cost_{}, wide_n_{};   // 32 / 48 / 64 row verify ms
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
+    std::array<double, kMaxT + 1> df2_tok_{}, df2_n_{};    // tokens committed by block-drafter windows of that size
+    std::array<double, kCtxBuckets> spec_rate_{}, spec_n_{};   // online speculative tok/ms EMA per context bucket
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     double long_ok_ = 0.0, long_bad_ = 0.0;                // 48+ token match continuation counts, decayed
     double contig_ok_ = 0.0, contig_bad_ = 0.0;            // contiguous copy-cursor continuation counts, decayed
@@ -294,6 +392,9 @@ private:
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{};       // MTP drafts reached / accepted by probability bucket (decayed)
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> last_{};   // the round at which each size was last measured
     double dq_ok_ = 0, dq_p_ = 0, dq_n_ = 0;               // MTP drafts tested: accepted, their probabilities, count
+    std::array<double, kMaxT> dq_ok_d_{}, dq_p_d_{}, dq_n_d_{};   // per-slot-depth calibration (decayed when tested)
+    double df2_dq_ok_ = 0.0, df2_dq_p_ = 0.0, df2_dq_n_ = 0.0, df2_rounds_ = 0.0;   // DFlash2 / BDraft2 separated stats
+    std::array<double, kMaxT> df2_dq_ok_d_{}, df2_dq_p_d_{}, df2_dq_n_d_{};         // per-depth DFlash2 / BDraft2 stats
     // Gated proposals (observe_committed / defer_cost / apply_costs); all zero or empty on any other path.
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> tried_{};      // lookup windows of that size run with no time yet
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> delayed_n_{};  // of cost_n_: times applied by apply_costs (not new probes)
@@ -308,7 +409,7 @@ private:
     std::array<unsigned, kCtxBuckets> real_{};
     std::array<std::array<CalAcc, kMaxT + 1>, kCtxBuckets> cal_{};
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> learned_{}, real_cost_{};   // the table as set; real prices
-    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> live_cost_{}, live_n_{};    // the live costs when it was set
+    std::array<std::array<double, kMaxT + 1>, kCtxBuckets> live_cost_{}, live_n_{}, live_steps_{};    // the live costs when it was set
     int reqs_ = 0;
     bool seen_request_ = false;
     std::chrono::steady_clock::time_point busy_since_{}, last_end_{};
@@ -394,7 +495,7 @@ public:
 
     /// Update streak, free-gen cooldown, neural draft latency EMA, and DraftPolicy wide verify cost/acceptance tables.
     void observe(DraftPolicy& policy, const Decision& dec, int accepted, int match, double round_ms,
-                 double neural_draft_ms = 0.0);
+                 double neural_draft_ms = 0.0, int neural_draft_steps = -1);
 
     int copy_streak() const noexcept { return copy_streak_; }
     int current_row_cap() const noexcept { return row_cap_; }
@@ -411,5 +512,29 @@ private:
     int neural_draft_n_ = 0;
     Stats stats_{};
 };
+
+/// Configuration for multi-slot speculative draft-length allocation (`choose_batch_k`) under the MoE
+/// Coupon-Collector step-time model.
+struct BatchSpecConfig {
+    int max_k = 4;                  ///< maximum draft tokens per slot
+    int max_total_verify = 0;       ///< total verify token cap across slots (0 = unlimited)
+    int n_experts = 0;              ///< total MoE experts per layer (0 = dense model)
+    int n_active_experts = 0;       ///< active experts routed per token (top-k)
+    double t_base_ms = 1.0;         ///< fixed per-step overhead (ms)
+    double t_draft_ms = 0.15;       ///< per-draft-step latency (ms)
+    double t_moe_ms = 0.35;         ///< marginal latency per additional active-expert group (ms)
+    double t_attn_ms = 0.05;        ///< marginal per-verify-token attention/KV latency (ms)
+    double harmonic_weight = 0.5;   ///< blend [0..1] between total throughput (0) and harmonic-mean slot rate (1)
+};
+
+/// Step latency (ms) under the MoE Coupon-Collector model:
+/// U(B) = E * (1 - (1 - A / E)^B) unique experts touched by `total_verify` tokens across `max_draft_k` draft steps.
+double moe_coupon_step_ms(int total_verify, int max_draft_k, const BatchSpecConfig& cfg) noexcept;
+
+/// Harmonic-mean multi-slot speculative draft-length allocator: returns `k[i] in [0, cfg.max_k]` for each slot `i`
+/// with expected per-draft acceptance probability `slot_q[i]`, balancing total throughput and harmonic-mean per-slot
+/// rate against `moe_coupon_step_ms`.
+/// when disabled).
+std::vector<int> choose_batch_k(const std::vector<double>& slot_q, const BatchSpecConfig& cfg);
 
 }  // namespace strata::spec

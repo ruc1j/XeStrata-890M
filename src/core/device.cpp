@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/gpu.hpp"
@@ -99,19 +100,23 @@ bool engine_backend(const sycl::device& d) {
 struct ProbeKernel;
 
 // Why a GPU cannot run the engine, from what it reports (empty: it can).  The kernels take 32-wide sub-groups, FP16
-// and device and host USM; nothing is chosen by device ID or name (AGENTS.md).
-std::string unusable(const sycl::device& d) {
+// and device and host USM; nothing is chosen by device ID or name (AGENTS.md).  When `skip_probe` is true, the
+// temporary sycl::context + ProbeKernel JIT is omitted (used only when the same SPIR-V backend has already passed
+// ProbeKernel on a discrete or explicitly selected device, sparing an unused iGPU's JIT on startup).
+std::string unusable(const sycl::device& d, bool skip_probe = false) {
     if (!d.has(sycl::aspect::usm_device_allocations) || !d.has(sycl::aspect::usm_host_allocations))
         return "no device and host USM";
     if (!d.has(sycl::aspect::fp16)) return "no FP16";
     const auto sg = d.get_info<sycl::info::device::sub_group_sizes>();
     if (std::find(sg.begin(), sg.end(), size_t(32)) == sg.end()) return "no 32-wide sub-groups";
-    try {
-        const sycl::context ctx(d);
-        (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(ctx, {d},
-                                                                       {sycl::get_kernel_id<ProbeKernel>()});
-    } catch (const sycl::exception& e) {
-        return std::string("this build has no code for it (") + e.what() + ")";
+    if (!skip_probe) {
+        try {
+            const sycl::context ctx(d);
+            (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(ctx, {d},
+                                                                           {sycl::get_kernel_id<ProbeKernel>()});
+        } catch (const sycl::exception& e) {
+            return std::string("this build has no code for it (") + e.what() + ")";
+        }
     }
     return {};
 }
@@ -212,40 +217,68 @@ std::vector<sycl::device> find_devices() {
                           e.what() + "; set SYCL_UR_TRACE=1 and UR_LOG_CUDA=level:debug (or isolate a backend with "
                           "ONEAPI_DEVICE_SELECTOR=cuda:gpu / level_zero:gpu / hip:gpu) to diagnose the failing adapter");
     }
+    const char* want_env = strata::env_get("GPU_PCI");
+    std::string w = want_env ? want_env : "";
+    for (auto& c : w) c = (char) std::tolower((unsigned char) c);
+    const char* force_probe_env = strata::env_get("FORCE_PROBE_KERNEL");
+    const bool force_probe = force_probe_env != nullptr && force_probe_env[0] == '1' && force_probe_env[1] == '\0';
+    // Probe discrete GPUs and any explicitly selected PCI device first so that if the SPIR-V (Level Zero) backend
+    // is already verified to have executable kernels, non-target integrated GPUs on the same backend skip spawning a
+    // throwaway sycl::context + IGC JIT while remaining discoverable for explicit multi-GPU use.
+    std::vector<sycl::device> engine_gpus;
+    engine_gpus.reserve(gpu_devices.size());
+    for (const auto& d : gpu_devices)
+        if (engine_backend(d)) engine_gpus.push_back(d);
+    std::vector<size_t> probe_order;
+    probe_order.reserve(engine_gpus.size());
+    for (size_t i = 0; i < engine_gpus.size(); ++i) {
+        const bool primary_pass = !integrated(engine_gpus[i]) || (!w.empty() && pci_of(engine_gpus[i]) == w);
+        if (primary_pass) probe_order.push_back(i);
+    }
+    for (size_t i = 0; i < engine_gpus.size(); ++i) {
+        const bool primary_pass = !integrated(engine_gpus[i]) || (!w.empty() && pci_of(engine_gpus[i]) == w);
+        if (!primary_pass) probe_order.push_back(i);
+    }
     std::vector<sycl::device> candidates;
     std::string refused;
-    for (const auto& d : gpu_devices) {
-        if (!engine_backend(d)) continue;
+    bool lz_probe_ok = false;
+    for (const size_t idx : probe_order) {
+        const auto& d = engine_gpus[idx];
+        const std::string pci = pci_of(d);
         try {
-            const std::string pci = pci_of(d);
             if (const auto free = free_before_context_probe(d); pci != "?" && free)
                 g_free_before_probe.emplace(pci, *free);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "xestrata: pre-probe GPU memory unavailable: %s\n", e.what());
         }
-        if (const std::string why = unusable(d); !why.empty()) {
-            refused += "; " + d.get_info<sycl::info::device::name>() + " (" + pci_of(d) + "): " + why;
+        const bool is_non_target_igpu = integrated(d) && (w.empty() || pci != w);
+        const bool skip_probe =
+            !force_probe && is_non_target_igpu && lz_probe_ok &&
+            d.get_backend() == sycl::backend::ext_oneapi_level_zero;
+        if (const std::string why = unusable(d, skip_probe); !why.empty()) {
+            refused += "; ";
+            refused += d.get_info<sycl::info::device::name>();
+            refused += " (";
+            refused += pci;
+            refused += "): ";
+            refused += why;
             continue;
         }
+        if (!skip_probe && d.get_backend() == sycl::backend::ext_oneapi_level_zero) lz_probe_ok = true;
         candidates.push_back(d);
     }
     if (candidates.empty()) throw DeviceError(refused.empty() ? no_gpu_listed() : "no usable GPU" + refused);
     // setup names the card by PCI address: Level Zero's own numbering can include GPUs that setup does not list
-    if (const char* want = strata::env_get("GPU_PCI"); want != nullptr && *want != '\0') {
-        std::string w = want;
-        for (auto& c : w) c = (char) std::tolower((unsigned char) c);
+    if (!w.empty()) {
         std::vector<sycl::device> match;
         for (const auto& d : candidates)
             if (pci_of(d) == w) match.push_back(d);
         if (match.size() != 1)
-            throw DeviceError(std::string("XESTRATA_GPU_PCI=") + want + ": no usable GPU at that PCI address" +
+            throw DeviceError(std::string("XESTRATA_GPU_PCI=") + want_env + ": no usable GPU at that PCI address" +
                               refused);
     }
     // A discrete card before the processor's own graphics, then the most memory, then the most compute units (whose
     // size differs between GPU makers, so they only break a tie); the GPU STRATA_GPU_PCI names goes first.
-    const char* want = strata::env_get("GPU_PCI");
-    std::string w = want ? want : "";
-    for (auto& c : w) c = (char) std::tolower((unsigned char) c);
     std::stable_sort(candidates.begin(), candidates.end(), [&w](const sycl::device& x, const sycl::device& y) {
         if (!w.empty() && (pci_of(x) == w) != (pci_of(y) == w)) return pci_of(x) == w;
         const bool ix = integrated(x), iy = integrated(y);
@@ -1086,10 +1119,34 @@ sycl::queue& Runtime::stream(void* stream) {
 
 void Runtime::preload_kernels() {
     if (preload_.joinable()) return;
+    if (const char* v = strata::env_get("PRELOAD_KERNELS"); v != nullptr && std::strtol(v, nullptr, 10) == 0) return;
     preload_ = std::thread([this] {
         int built = 0, skipped = 0;
         for (const sycl::kernel_id& id : sycl::get_kernel_ids()) {
-            if (preload_stop_.load(std::memory_order_relaxed)) return;
+            const char* name = id.get_name();
+            // Only preload XeStrata's own kernels (Itanium-mangled in SPIR-V/SYCL device code on all platforms):
+            // external libraries (oneMKL, oneDNN) manage their own compilation, and oneMKL device binaries contain
+            // entryless dependency images that crash libsycl's PersistentDeviceCodeCache::getSortedImages() via
+            // strcmp on EntriesBegin (issue #61).
+            if (name == nullptr || std::strstr(name, "6strata") == nullptr) continue;
+            {
+                std::unique_lock<std::mutex> lock(preload_mutex_);
+                preload_cv_.wait(lock, [this] {
+                    return preload_stop_.load(std::memory_order_relaxed) || preload_pause_ == 0;
+                });
+                if (preload_stop_.load(std::memory_order_relaxed)) return;
+                preload_building_ = true;
+            }
+            struct BuildingDone {
+                Runtime& r;
+                ~BuildingDone() {
+                    {
+                        std::lock_guard<std::mutex> lock(r.preload_mutex_);
+                        r.preload_building_ = false;
+                    }
+                    r.preload_cv_.notify_all();
+                }
+            } done{*this};
             try {
                 (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(context_, {device_}, {id});
                 ++built;
@@ -1102,9 +1159,44 @@ void Runtime::preload_kernels() {
     });
 }
 
+void Runtime::pause_preload() {
+    std::unique_lock<std::mutex> lock(preload_mutex_);
+    ++preload_pause_;
+    preload_cv_.wait(lock, [this] { return !preload_building_; });
+}
+
+void Runtime::resume_preload() {
+    {
+        std::lock_guard<std::mutex> lock(preload_mutex_);
+        if (preload_pause_ > 0) --preload_pause_;
+    }
+    preload_cv_.notify_all();
+}
+
+void Runtime::stop_preload() {
+    {
+        std::lock_guard<std::mutex> lock(preload_mutex_);
+        preload_stop_.store(true, std::memory_order_relaxed);
+    }
+    preload_cv_.notify_all();
+    wait_preload();
+}
+
+Runtime::PausePreload::PausePreload() {
+    {
+        std::lock_guard<std::mutex> lock(g_runtimes_mutex);
+        for (auto& r : runtimes())
+            if (r) paused_.push_back(r.get());
+    }
+    for (Runtime* r : paused_) r->pause_preload();
+}
+
+Runtime::PausePreload::~PausePreload() {
+    for (Runtime* r : paused_) r->resume_preload();
+}
+
 Runtime::~Runtime() {
-    preload_stop_.store(true, std::memory_order_relaxed);
-    if (preload_.joinable()) preload_.join();
+    stop_preload();
     try { finish(); }
     catch (const std::exception& e) {
         if (is_device_lost_exception(e)) gpu_fatal(kExitGpuFatal, "device_lost", e.what(), ordinal_);
@@ -1814,8 +1906,14 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison) : capacity_(b
         // in 1 GiB pieces: a single memset past 4 GiB never completes on the B70 (see gpu.cpp)
         if (poison) {
             sycl::event e;
-            for (uint64_t o = 0; o < bytes; o += 1ull << 30)
-                e = runtime.compute().memset((uint8_t*) base_ + o, 0xff, std::min<uint64_t>(1ull << 30, bytes - o));
+            for (uint64_t o = 0; o < bytes; o += 1ull << 30) {
+                const size_t piece = static_cast<size_t>(std::min<uint64_t>(1ull << 30, bytes - o));
+                auto* p = static_cast<uint8_t*>(base_) + o;
+                if ((piece & 15u) == 0u)
+                    e = runtime.compute().fill<uint32_t>(reinterpret_cast<uint32_t*>(p), 0xffffffffu, piece / 4u);
+                else
+                    e = runtime.compute().memset(p, 0xff, piece);
+            }
             runtime.wait(e, "arena poison fill");
         }
     } catch (...) { runtime.free(raw_); raw_ = base_ = nullptr; throw; }

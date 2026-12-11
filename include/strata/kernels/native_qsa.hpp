@@ -55,6 +55,7 @@ void native_qsa_rms_norm_grouped_q8_1(const float* input, const float* gamma, fl
 // Exact output==attn is supported; all other spans must be disjoint.  out16: the output as FP16 there instead
 // (output unused; Qwen3.8-Flash-Next's prompt, whose o-projection reads FP16).
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
-                           int n_head, int head_dim, void* stream, uint16_t* out16 = nullptr);
+                           int n_head, int head_dim, void* stream, uint16_t* out16 = nullptr,
+                           bool gate_bf16 = false);
 
 } // namespace strata::kernels

@@ -1044,7 +1044,7 @@ With the packages, run `xestrata` instead of `./setup.sh`: the same options, and
   at every width and also changes prefill, so keep it the same in both arms.
 1. **KV precision** (above 8K): see [above](#where-the-kv-cache-lives-and-its-precision).
 1. **Images?** (see [Images](#images)).
-1. **The translation model**: auto by default ([below](#translation-optional)).
+1. **The translation model**: auto by default ([TRANSLATE.md](TRANSLATE.md)).
 1. **Refusal-direction removal (`--refusal-removal`)**: ON by default for supported non-abliterated models ([below](#refusal-direction-removal---refusal-removal)).
 
 Then it chooses the SYCL compiler and builds the engine ([BUILD.md](BUILD.md#the-sycl-compiler)),
@@ -1410,7 +1410,7 @@ To switch between it and other model servers behind one address, see [LLAMA_SWAP
 | The same for Prometheus, with vLLM's metric names (`Accept: text/plain` or `?format=prometheus`) | `GET /metrics` |
 | The totals and what is running, for Prometheus with llama-server's metric names | `GET /metrics/prometheus` |
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
-| Translation: DeepL's API ([below](#translation-optional)) | `POST /v2/translate`, `GET /v2/languages` |
+| Translation: DeepL's API ([TRANSLATE.md](TRANSLATE.md)) | `POST /v2/translate`, `GET /v2/languages` |
 | Translation: LibreTranslate's API | `POST /translate`, `POST /detect`, `GET /languages`, `GET /frontend/settings` |
 
 `/models` and `/v1/models` list the model with its context limit and input modalities.
@@ -2390,211 +2390,26 @@ Yes (`--vision yes`) means the GPU encoder on a card of 24 GB and more and the C
 setup downloads the mmproj and adds the picture reader (`xestrata-vision`: XeStrata's own vision encoder, built with the engine, on the GPU, or on the CPU for a small card and when it cannot start on the GPU) to your start script.
 Nothing else changes.
 
-| Encoder on | Speed | Image tokens per picture |
-| --- | --- | --- |
-| **GPU** (recommended) | 30–45× faster than the CPU encoder | 1,024 (small and wide pictures scaled up to 1,024) |
-| CPU | slow | scaled down to about 300 |
-
-With images on, setup passes `--vram-reserve-mib 700` to the engine.
-That is the same value as the text-only default, but the engine then no longer lowers the reserve on a small card
-([XE.md](XE.md#the-vram-reserve-on-a-small-card)).
-The GPU encoder's own VRAM can leave the expert cache smaller and the text a little slower.
-
-**The encoder only while there are pictures** (upstream ca41a6b9): with the expert cache held in pieces (`vram_elastic`), the GPU encoder does not start with the server by default, so the expert cache keeps all of the VRAM. `"elastic": false` in the `"vision"` section starts it with the model, as before.
-The first picture's request makes the cache keep `"elastic_mib"` (default 2048) free on top of the reserve and starts the encoder there (a few seconds).
-If the cache cannot shrink (the resident low-RAM mode, an engine without `--vram-elastic`, a layer split) the encoder starts anyway and the log says why; on a layer split the server says at start that the encoder's VRAM has to be kept free with `--vram-reserve-mib`.
-An encoder that fails to start (out of VRAM) ends the request with a `503`; the next picture tries again.
-After `"elastic_idle_s"` (default 120) without a picture it stops between requests and the cache takes the VRAM back.
-With `"elastic_idle_s": 0`, no idle timer is scheduled: the encoder stops synchronously right after encoding finishes and returns its VRAM to the cache before that same request's prefill and decode (encoded embeddings stay cached on disk, so later turns resending the same picture do not restart the encoder).
-When `"elastic_idle_s"` is omitted or `"auto"`, startup autotuning (`serve/autotune.py`) chooses `0` automatically on tight-VRAM setups (where the encoder's share is large relative to the card's expert cache, or where keeping it loaded leaves little free VRAM headroom beside a dense model).
-A `POST /v1/vram` while the encoder runs stacks the reserve on top of the encoder's share; an unload stops the encoder too.
-With `"vram_elastic": false` the server says so and starts the encoder with the model, as before.
-When the engine says it cannot give pieces back (`vram_elastic` 0, above), the first picture starts the encoder first and loads the model again, and from then on the encoder starts with the model.
-
-The GPU encoder's (XeStrata's own vision encoder) build, its precision, and the order in which the server falls back to the CPU are in [XE.md](XE.md#images).
-The same picture sent again, as chat apps do on every turn, is encoded only once for the same reader and budget.
-
-**Image detail (`--vision-detail`):** `--vision-detail` at setup (the install page's Image detail field) picks the model's default tier from `low`, `high` and `xhigh`.
-
-| Tier | GPU reader (max / min) | CPU reader (max / min) | PDF long side (GPU / CPU) |
-| --- | --- | --- | --- |
-| `low` | 1,024 / 1,024 | 300 / 0 | 1,216 px / 640 px |
-| `high` | 4,096 / 1,024 | 1,024 / 1,024 | 2,432 px / 1,216 px |
-| `xhigh` | 8,192 / 1,024 | 1,024 / 1,024 (capped at `high`) | 3,424 px / 1,216 px |
-
-- With `--vision-detail` omitted, setup picks `high` from 128K context for both GPU and CPU readers, and `low` below 128K.
-- Re-installing an existing model keeps its saved `detail` (or hand-edited `max_tokens` / `min_tokens`); without either, it uses the context default above.
-- If the chosen GPU tier needs significant VRAM for the card, setup warns and keeps your choice. At run time, the elastic room and `READER_NEEDS_MIB` are derived from `max_tokens`, spilling expert cache to RAM while the GPU reader runs and falling back to the CPU reader only if GPU memory is still short.
-- The API (`detail`) and the Web UI selector (hidden when the default is `low`, omitting `xhigh` on CPU) can lower detail per image below the model's default. Images attached in the Web UI keep their concrete tier and send it on every turn, so changing the selector later does not re-encode earlier images. Older saved chats without a stored tier use the model's current default and are re-read if the default changes and the server restarts.
-- Newly encoded images in a single request are capped at `min(32,768, 75% of context)` tokens (cached images are excluded); requests over the cap return 400.
-
-**Exact token cap (`--vision-tokens`):** `--vision-tokens N` at setup (`./setup.sh --setup --vision cpu --vision-tokens 768`) sets the most tokens a picture becomes directly (cannot be combined with `--vision-detail`, and clears `detail`).
-You can also edit `"max_tokens"` and `"min_tokens"` by hand in the `"vision"` section of `xestrata-<model>.json`.
-More tokens keep more detail (small text, charts, screenshots) and take longer to encode and prefill, on the CPU most of all.
-A setup run again keeps hand-edited values for the same encoder place (GPU or CPU).
-
-**A minimum of image tokens** (upstream #767): the encoder scales a small picture up to at least `"min_tokens"` tokens (mtmd's `image_min_tokens`).
-The default is 1,024 on the GPU encoder, and on the CPU encoder no minimum at `low` and 1,024 at `high`.
-With few tokens small text such as a receipt's is misread (an 800x400 receipt at 325 tokens gave a wrong number and total, at 1,024 the right ones; llama.cpp's mtmd recommends at least 1,024 for Qwen-VL models too).
-On the GPU, `low` (1,024) takes at most 1.5 s a picture on the B70.
-On the CPU, `high` (1,024 / 1,024) reads small text accurately too; encoding takes 8.9–9.9 s a picture (a Ryzen 7 5700X, 8 threads; 2.4–2.7 s at `low`, about 300 tokens).
-
-**A Q8_0 encoder** (upstream #625): `"mmproj"` in the `"vision"` section can point to another mmproj file of this model, for example a Q8_0 one (`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0` makes one).
-The file is smaller (590 MiB against 865 MiB for the BF16 one), but the encoder converts the weights when it loads them, to FP16 on the GPU and to BF16 on the CPU, so it takes the same memory and time as with the BF16 file.
-Setup downloads the BF16 file, and a setup run again keeps a file of your own that still exists.
-
-**The CPU encoder's own reader** (upstream 75ee0ea87 and 14 more commits): the CPU build of `strata-vision` reads the picture with XeStrata's own CPU reader (`tools/vision/own`) instead of llama.cpp's mtmd when it supports the mmproj's tower; its start line is `READY <width> own`.
-It picks AVX-512, AVX2, AVX or SSE4.1 from what the CPU reports.
-With Qwen3.8-Flash-Next's mmproj its embeddings' cosine to mtmd's was 0.9996 on average (Ryzen AI 9 HX 370, one photo); upstream measured 0.80-0.95 times mtmd's CPU time.
-A tower with deepstack outputs (Mage-Flow's mmproj, for one) is not supported and is read by mtmd; when the own reader fails to load, the same process goes back to mtmd (`READY <width> mtmd fallback`).
-The Vulkan GPU build and `--gpu` always use mtmd.
-`strata-vision`'s `--tower mtmd|own|auto` (default auto) or the environment variable `STRATA_VISION_TOWER` chooses.
-
-### Sending a picture
-
-**Terminal chat:** type `/image <path to a picture>`, press Enter, then type your question.
-
-```text
-you> /image /home/me/Pictures/receipt.jpg
-(picture attached: receipt.jpg - now type your question)
-you> What is the total on this receipt?
-```
-
-**OpenAI API** (an `image_url` part: a `data:` URL, an `http(s)://` URL or a local file path).
-
-```python
-import base64
-from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8095/v1", api_key="none")
-img = base64.b64encode(open("photo.jpg", "rb").read()).decode()
-r = client.chat.completions.create(model="xestrata", messages=[{"role": "user", "content": [
-    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img}"}},
-    {"type": "text", "text": "What is in this picture?"}]}])
-print(r.choices[0].message.content)
-```
-
-**Anthropic API:** an `image` block with a `base64` (or `url`) source, as usual.
-
-JPEG, PNG, BMP, GIF, WebP, TIFF and AVIF work (the last ones are converted to PNG first; agents such as omp send WebP).
-An `http(s)://` URL that points to the server's own PC or its LAN (a loopback, link-local or private address), or redirects there, is not fetched. To serve pictures from the LAN, start the server with `XESTRATA_IMAGE_URL_PRIVATE=1`.
-Chat apps with image upload work the same way.
-
-**How it works inside:** the encoder turns the picture into rows of the same width as the model's word embeddings.
-XeStrata puts them where the prompt has `<|image_pad|>` tokens and gives each one its 2-D position (row and column in the picture);
-the model uses interleaved M-RoPE.
-
-## Image generation (optional)
-
-How to use it, its options and the API's fields are listed in [IMAGE](IMAGE.md); this section also explains how it works inside.
-
-`./setup.sh --images qwen-image-turbo` sets up image generation with Qwen-Image-2.1-Turbo beside the text model (upstream 0.1.44).
-Images are made by XeStrata's own image engine, `xestrata-image`, which setup builds with the text engine: the same SYCL kernels, on every maker's GPU.
-The image attention runs through oneDNN on Intel GPUs and aotriton on AMD GPUs (both in the packages), through cuDNN on NVIDIA GPUs where it is installed (contrib-llvm; `xestrata --setup` says how), and through XeStrata's own kernel elsewhere. Where the GPU's math library has int8 products (Intel and NVIDIA in the contrib-llvm mode, AMD), the image models' products take int8 weights and activations.
-Setup downloads the image model, its VAE, its text encoder (Qwen3-VL-8B) and, for the edits, its vision encoder (Qwen3-VL's mmproj), and adds an `"images"` section to the config.
-Add `--image-lora-training` to also fetch the non-distilled bases needed to train LoRAs for the selected image models. Files already present are not fetched again. Without it there are no extra training downloads. The interactive setup and launcher offer the same choice ([LORA_TRAIN](LORA_TRAIN.md#browser-workflow-and-api)).
-The image model is Q8_0 by default. The engine streams from RAM the layers that do not fit in VRAM, so the GPU's memory does not decide the size.
-When the RAM has room (8 GiB and the GPU's memory left beside the layer), a streamed layer is copied into page-locked RAM the first time it streams, and copied to the GPU from there after that. A layer the GPU rewrites before use (Qwen-Image's int8, Mage-Flow's FP16) is kept as rewritten, so from the second time it is not rewritten either. Qwen-Image at a 5 GiB budget sampled from the second image in 3.5 s instead of 4.6 on the B70 and 7.4 s instead of 8.1 on the RX 9060 XT, and its text encoder took 0.27 s instead of 0.66 on the B70 (the first image is slower by the time the RAM takes). Where the GPU copies from the file's pages fast (the RX 9060 XT), a layer that is not rewritten is copied from there, not page-locked. When the image engine lets its cache go, it lets this RAM go too. `XESTRATA_RESIDENT_PIN=0` never page-locks it, `1` always does.
-Its text encoder is Q8_0 by default too. The RAM decides both: when the four files (the vision encoder for the edits among them) and the engine's own (about 20.2 GB with both at Q8_0) do not fit the RAM the text model leaves, setup first lowers the text encoder (Q6_K, Q5_K, Q4_K), and only when that does not fit either takes the largest image model that fits (Q6_K, Q4_K_M), with the largest text encoder that fits beside it.
-With `--image-ssd-offload on` it keeps both sizes chosen and reads what does not fit from the SSD (slower).
-With `--images qwen-image-turbo-uncensored` the text encoder is AtomicChat's Qwen3-VL-8B with its refusal direction removed, its size chosen the same way; the image model, the VAE and the vision encoder stay the same. Its authors measured no change in what it can draw, only a small overall shift in the pictures.
-When setup lowers it, setup, the server at start and the web page (the Images tab) say so.
-With the same seed it makes the image stable-diffusion.cpp makes with the model card's command (within an LPIPS of 0.03).
-With `--images qwen-image-base` the images are made by Qwen-Image-2.1, the model Turbo was made from (`qwen-image-base-uncensored` takes AtomicChat's text encoder above). Only the image model is another file: the VAE, the text encoder and the vision encoder are Turbo's.
-It runs 40 steps by default (the default of Qwen's diffusers pipeline, without guidance), about 5 times as long an image as Turbo; a request's `steps` (2 to 100) changes them. The steps' sigmas follow diffusers' scheduler, shifted by the image's size.
-The weights of Qwen-Image-2.1-Turbo and Qwen-Image-2.1 are under the Qwen Research License, not a free software license: read it before any commercial use.
-
-With `--images mage-flow-turbo` the images are made by Microsoft's Mage-Flow-Turbo (4B, 4 steps). `mage-flow` (the model tuned with reinforcement learning, 20 steps) and `mage-flow-base` (the model before it, 30 steps) take CFG (scale 5 by default). `--images magetrail` makes them with RicemanT's MageTrail, Mage-Flow tuned on Danbooru and e621 images (30 steps, CFG 5, no edits).
-setup downloads the image models for generation and for edits (Comfy-Org's bf16 safetensors), the VAE, the text encoder (Qwen3-VL-4B) and the vision encoder for the edits (Qwen3-VL-4B's mmproj). The text encoder's size is chosen as for Qwen-Image-2.1; the image model comes in one size.
-When the image model's blocks all fit in VRAM with the text encoder's layers, the engine times multiplying them 16-bit (FP16) as they are and in 8 bits on the GPU and takes the faster (16-bit on a GPU without int8 products); when they do not, it turns them into 8 bits as it loads them and streams the blocks that do not fit from RAM (`--image-dit-q8 on` always 8 bits, `off` always 16-bit). Where the GPU's math library has int8 products (Intel and NVIDIA in the contrib-llvm mode, AMD), 8 bits are the weights rotated by Hadamard matrices in groups of 256 and made int8 with a scale for each row, and the activations rotated alike and made int8 for each token (the int8_convrot form; the time modulations stay Q8_0); elsewhere Q8_0, turned back into 16 bits for each product.
-With `-uncensored` the text encoder is huihui-ai's Qwen3-VL-4B with its refusal direction removed (noctrex's GGUF).
-The API takes `steps` (each model's count by default), the CFG scale as `true_cfg_scale` or `guidance_scale` (1: no CFG) and `negative_prompt` (one space by default). It has no transparent backgrounds (masks and strength as `/v1/images/edits` below).
-Edits (`POST /v1/images/edits`, the Images tab of the web page, the chat's `edit_image`) are made with the edit image model, which the engine switches to. An edit takes up to 3 reference images (as the edit models were trained), in 4 steps by default with Turbo and 30 with the other two. The image model not in use stays in RAM in 8 bits (`--image-dit-keep off` lets it go and reads it from the file again at each switch); a switch takes a few seconds.
-Mage-Flow's weights are under MIT, but Microsoft's README says the models are for research and not meant for products or services. XeStrata adds no content filter and no watermark for Mage-Flow.
-
-`--images magetrail`'s MageTrail is Mage-Flow's DiT reshaped to 12 blocks and tuned, each block's modulation split into a projection all the blocks share (3072 to 256, once a step) and a small one of the block's own (bluvoll's mageflow-lowrank-modulation-v1). The engine reads this form as it is and keeps the modulation's weights FP32, as the format asks.
-Its VAE is Black Forest Labs' Flux2 VAE, which its author uses. Mage-Flow's latents are in the Flux2 VAE's latent space from the start (Mage-VAE was made to share it), so the DiT's output goes to it as it is. Setup takes the bf16 copy Black Forest Labs puts under Apache 2.0 with FLUX.2-klein-4B (the same VAE in MageTrail's repository is FLUX.2-dev's file, under its non-commercial license).
-The Flux2 VAE works in about 4.3 GB at 1024x1024. Where that does not fit in VRAM, the stages up to the deepest one that fits (the middle's attention among them) run on the whole image and the large ones after them in tiles of the latent overlapping by 4 tokens (64 pixels), blended linearly across the overlap; the tiled stages' group norms take each tile's statistics, so the colors may shift slightly.
-
-With `--images hunyuan-image-3-distil` the images are made by Tencent's HunyuanImage 3.0 Instruct-Distil (an MoE model, 80B, 8 steps, guidance 2.5). It has no text encoder: its DiT reads the prompt's ids itself, so the server builds them with the model's own `tokenizer.json` (a byte-level BPE): `<|startoftext|>`, the system prompt (`en_unified.txt`'s 5,674 characters, which setup reads out of `system_prompt.py`), `User:` and the prompt, `Assistant:` (a space after the colon in both), `<answer>`, `<boi>`, `<img_size_1024>`, `<img_ratio_i>`, `<timestep>`, `<guidance>`, `<timestep_r>`, `<img>` (one for each 16x16 pixels) for the image block, `<eoi>`. The engine reads those ids as they are, so running `xestrata-image` by hand takes the same shape of sequence in `--ids`.
-The size snaps to the model's own 37 resolution buckets (built from 1024, walked 64 pixels a step, every side rounded to 16 pixels): the one whose shape is nearest the one asked for. The table has no square below 1024, so 512x512 becomes 1024x1024.
-With the size `auto`, or none, the model chooses it: the sequence up to the generated image's block's `<boi> <img_size_1024>` goes through the 32 layers as text, and its last row through the final norm and the output rows gives the logits of the 37 aspect-ratio tokens, of which the largest is taken (the reference implementation's `img_ratio`, greedy). Those weights are only in the bf16 shards, so setup takes them out by range requests (311 KB). Against Tencent's own modules run on the CPU in FP32, the engine chose the same bucket for three sequences.
-The guidance is one token given to the time embedding, not two passes as CFG is (the distillation folded CFG into the model); the steps' sigmas the engine builds from the step count (shift 3.0). The way Tencent runs it by default (`bot_task: think_recaption`: the model generates up to 2048 tokens of reasoning and a rewritten prompt before it draws) is not used: it draws from the prompt at once.
-The weights are Tencent's two quantizations (w4a8, 46.9 GB, and int8_convrot, 81.8 GB; Tencent publishes no bf16). w4a8 is a single checkpoint, a step about 2.5 times as fast as int8's, which comes nearer the bf16 weights' images.
-Edits (up to 3 reference images) are the model's own way: a reference is cut to the bucket whose shape is nearest (the same values as PIL's LANCZOS), made a latent by the VAE's encoder (a sample of the posterior with the seed, as the reference implementation draws), and made features by SigLIP2 (the model's own `vision_model`, read from its last bf16 shard; naflex, up to 1024 patches) and the aligner into 4096 dimensions, and stands before the prompt as the reference's block (`<boi> <img_size> <img_ratio> <timestep>`, the VAE grid's `<img>` tokens, `<joint_img_sep>`, 1024 `<img>` tokens, `<eoi>`). Inside the block the attention is full, and the VAE grid and the SigLIP2 grid each have 2D rope positions. These rows do not change between a request's steps, so they are computed once with the text rows. Masks and strength work as the other models', on the latent [32][th][tw] kept on the host (the image through the VAE's encoder at the reference's crop, the posterior's mean).
-The engine keeps the four dense matrices, the VAE and the entry and exit (about 6.7 GB) in VRAM as FP16; the 32 layers' expert banks (1.36 GB a layer in w4a8, 43.6 GB in all) stay quantized, the first layers the budget holds resident and the rest streamed from the RAM through two slots at every step, each expert turned back to FP16 on the device as it is multiplied. The router's softmax and top-k run on the device as well (in FP32, ranking as the reference does), and where the VAE's decode does not fit in the VRAM it is tiled as the reference tiles it.
-On the B70's w4a8 a step of the sampling takes 3.7 s at 256x256 (16x16 tokens) and 6.1 s at 1024x1024 (64x64 tokens). The entry and exit (patch_embed and final_layer) take 0.074 s of a step, moved onto the GPU from the host's FP32, which was 30 s a step at 16x16 tokens.
-Against Tencent's own modules run on the CPU in FP32, from the same initial latent and 8 steps, the B70's w4a8 comes to a PSNR of 35.67 dB (2.83/255 on average) and the RTX 4070's contrib-llvm build to 33.97 dB (3.29/255), XeStrata's bar for that comparison being 30 dB.
-HunyuanImage 3.0's weights are under the Tencent Hunyuan Community License Agreement, which does not apply in the European Union, the United Kingdom or South Korea ([Tencent's license](https://github.com/Tencent-Hunyuan/HunyuanImage-3.0/blob/main/LICENSE)).
-
-Also supported are **P-H3-Image** (PrunaAI/P-Image-OSS pruned 20.15B 50-layer DiT, 8-step Euler, dedicated Qwen3.5-9B Mode C prompt upsampler ON by default, up to 8 edit reference images, up to 8 MP / 2912x2912, tiled 36-layer ViT VAE, built-in skill `p-h3-image`), **Nemotron-Labs-Image-30B-A3B** (NVIDIA 30B-A3B autoregressive Mamba-2/MoE + L24SQ decoder, English prompts only, text-to-image only, NVIDIA non-commercial research license, built-in skill `nemotron-labs-image`), and raster-to-SVG vectorization with **Unlimited-SVG** (MIT, `POST /v1/images/vectorize`, 5th tool `Vectorize (SVG)` in the Tools tab, built-in skill `vectorize-image`, `0.00 MiB` VRAM release after each run plus optional resident session; see [IMAGE](IMAGE.md)). They can also run standalone in **`image-only`** mode with no text model.
-
-The server makes images on `POST /v1/images/generations` (OpenAI's images API, plus `seed` and `steps`), and the web page gets an Images tab.
-The image API is vLLM-Omni compatible (OpenAI compatible), vLLM-Omni's extra fields included: `num_inference_steps` is `steps` (Turbo keeps its 8 steps and ignores a number of steps asked for); `true_cfg_scale` above 1 with a `negative_prompt` puts classifier-free guidance on Qwen-Image-2.1 and Turbo (diffusers' Qwen-Image-2.1 formula; with the prompt's and the negative prompt's both computed, it takes about twice as long at 1024x1024 and 1.5 times at 512x512). Without either, there is no guidance, and `guidance_scale` has no use with Qwen-Image-2.1 and Turbo.
-`output_format` is `png` (the default), `jpeg`, `webp` or `jxl`, with `output_compression` (0 to 100, default 100) the quality jpeg, webp and jxl are written at (jxl's 100 is lossless). `jxl` (JPEG XL) is there only with libjxl's cjxl (BSD-3-Clause), and `/health`'s `image_defaults` lists it in `formats`. The deb and rpm packages recommend it (Ubuntu's libjxl-tools, Fedora's libjxl-utils), and the Podman image and the Windows 7z carry it; run from the source, install that package. Lossless images are written at cjxl's effort 3, the others at its default 7. A JPEG XL input (a reference image, img2img's, a tool's, or a picture a chat's tool made before) is read as PNG by djxl, of the same packages; without djxl, that input alone is refused with the reason.
-`n` goes up to `max_n` (default 16); a number whose time, estimated from the speed the server measured (a step's seconds and the rest's, for each size; above the largest size measured a step's time grows as the pixels to the power 1.5), is over `budget_s` (default 600 seconds) is refused (400) with the estimate. Before the server has made an image, 4 at most. While several images are made, a request waiting for the GPU's turn gets it after each image (not under `unload`). `quality` sets Qwen-Image-2.1's steps (`low` 20, `medium` and `standard` 30, `high`, `hd`, `xhigh`, `max` and `auto` the default 40; `steps`, when given, wins); Turbo keeps its 8, and Mage-Flow does not use it. The answer's `usage` counts the image engine's tokens: the prompt's, and one for each 16x16 pixels of the reference images and of the images made.
-`background` `transparent` wraps the prompt in the form Qwen recommends for it and makes an image with a transparent background (a PNG, webp or jxl with alpha; not with jpeg); `opaque` flattens the alpha on white, and `auto` (the default) keeps what the model made. An edit's reference images reach the image model with their alpha.
-With `stream: true` the answer comes as SSE, as OpenAI's does. `partial_images` (0 to 3, default 0) makes the sampling's predicted result (x0 = x − σ v) into an image with the VAE and sends up to that many of them an image as `image_generation.partial_image` events (`image_edit.partial_image` for an edit; none after the last step, so fewer with few steps). Then each image comes as an `image_generation.completed` event (`b64_json` and `usage`, plus its `seed` and the `xestrata-engine` figures). An event's `size` is the image's, the model's choice for `size: auto` included. A multipart edit's numbers (`n`, `seed`, `steps`, `num_inference_steps`, `output_compression`, `partial_images`, `guidance_scale`, `true_cfg_scale`) and `stream` are read as numbers and a boolean, as a JSON request's are. The noise is drawn once at the start, so the partial images do not change the final one; they add the VAE's time. HunyuanImage 3.0 makes no partial images and sends the final image alone. A request without `stream` ignores `partial_images`. The web page sends `partial_images: 2` with "Show partial images" (off by default).
-`POST /v1/images/edits` (OpenAI's multipart form with `image` or `image[]`, or JSON with `images: [{"image_url": ...}]`) makes an image from reference images (up to 10; PNG, JPEG, GIF and BMP as they are, other formats such as WebP turned into PNG first); with a `mask` (as OpenAI's: a PNG with an alpha channel, the first image's size) only its transparent part is drawn again and the rest stays the first image's pixels (each step puts the latent outside the mask back to the image's, and the end blends in its pixels). Each reference image is read at about 1024x1024 pixels in its own shape, whatever the size made (as diffusers' Qwen-Image-2.1; Mage-Flow's picture reader reads them with the long side at 384 pixels or less, its VAE at the size made). More reference images take longer and more memory (on the B70 at 1024x1024, about 46 s with 3 and 4 minutes with 10): the K and V cache of their tokens (about 2 GB for one at 1024x1024) goes, as far as it does not fit in VRAM, to pinned RAM and is copied in at each step, and an image for which even that leaves the VRAM or the RAM short is refused (400) before it starts. An edit can change them, or take the people and things in them as its subject. `size` `auto` takes the first reference's shape at about 1024x1024 pixels. On the web page, an image attached in the Images tab makes an edit.
-Every model takes a mask and a `strength` (above 0 and at most 1; `src/image/img_start.hpp`). As diffusers' img2img, a strength skips the first floor(n (1 − strength)) of an n-step schedule and starts at the next sigma s from the image's latent z0 and the seed's noise, (1 − s) z0 + s noise (strength 1 is the generation or the edit as before); the server's Python and the engine's C++ count the skipped steps in doubles, so they agree. The image is the first reference image with a model that edits, and the request's one image with a model that does not (MageTrail, Mage-Flow without its edit model: img2img, its strength by default 0.87 (no more than 1 − 1/steps), and 1 with a mask alone), made the posterior's mean latent by the VAE's encoder (the Flux2 VAE's for MageTrail).
-A conversation can make images too: `/v1/chat/completions` with `"xestrata_images": true` (the web page sends it) gives the model the tools `generate_image` and `edit_image`, and when it calls one the server makes the image and shows it there; `edit_image` changes the conversation's last image (one attached or one made in it). With a model that edits, the pictures attached to the user's last message go with it as reference images after the image edited (image 1: they are image 2, 3 and on), so an edit can take from them ("the face from image 2"). With several image models, the tools take a `model` (the installed models' names, with what each is good for), and the model chooses the one the user's words ask for (none: the default; `edit_image` those that edit first, img2img with one that does not, and a `strength` too). `"xestrata_images": {"model": "<name>"}` makes the tools use that model alone; with `"force": true` as well (the web page, while its "Image" switch left of the send button is on), the reply opens a call of one of the image tools (after its thinking, if it thinks; the name kept to the image tools by a grammar where the engine takes one; the request's own `tools` stay available; not together with a `tool_choice`); the web page sets it with "Images" under the message box. With `"edit": {"image": <a data: URL or a /v1/images/files/ link>, "mask": {"image_url": <a data: URL>}}`, `edit_image` changes that image where the mask is transparent and nowhere else (the mask is fitted to the image's size); with `"layout": {"size": "<width>x<height>", "items": [{"label", "caption", "text", "box": [x0, y0, x1, y1]}]}` (`box` in shares of the sides), the boxes become MOSS-Image's layout prompt (its JSON form): with them alone, the tool is `generate_image` alone, which makes a new image by them at that size (the picture they were drawn on is the canvas' background only and does not go into the image); with a mask too, `edit_image` redraws the painted part by them. The image model is a MOSS-Image one whether the choice was auto or another model, and without a MOSS-Image model the request gets a 400. On the web page they are drawn in the preview that a click on an attached picture or an image made in the chat opens ("Mask" and "Boxes"), and "Use in the next message" puts them on the next message. On `/v1/responses`, OpenAI's hosted `image_generation` tool does the same, and the image comes back as an `image_generation_call` item (its `result` the image in base64, with its `size`, `quality`, `background`, `output_format` and `revised_prompt`). The tool's `size`, `quality`, `output_format`, `output_compression` and `background` are used for the images it makes (`size` `auto`: the size the model asks for). Its `model`, when it names one of the installed image models, makes the tool use that one alone (OpenAI's `gpt-image-1` and the like: the default model, or the one the words choose). Its `input_image_mask` (`image_url` a data: or http(s) URL; no `file_id`) is the mask of its edits (the shape of `/v1/images/edits`' `mask`). In a `stream` request, the tool's `partial_images` (1 to 3) sends partial images as `response.image_generation_call.partial_image` events (`partial_image_b64` and `partial_image_index`). `moderation` and `input_fidelity` are accepted and ignored.
-Each side is 256 to 2048 pixels. A size whose sides are not multiples of 16 (1920x1080) is made at the sides rounded up (1920x1088) and its middle cut out; the web page says so.
-The image engine starts with the first image and stays; it is a process apart from the server, stays when the text model is changed, and ends 30 minutes (the config's `daemon_idle_s`) after the last server leaves: its kernels are prepared once, and the same prompt's text states and the layers it holds in VRAM are kept for the next image.
-When the `"images"` section's `"gpu_pci"` (setup's `--image-gpu`) names a GPU that none of the server's text engines takes (the server's GPU, a layer split's, the replicas' and a split serve's cards), the images are made on it. Its jobs take that GPU's turn alone and not the service's queue, so the chat is answered meanwhile and nothing is done to the text model (the policy `separate`); only while MOSS-Image's text encoder runs on the chat's engine does a job take the queue. With a helper GPU (`--expert-cache-device1..3` names it by its device number) or an environment variable that narrows the GPUs (`ONEAPI_DEVICE_SELECTOR`, `ZE_AFFINITY_MASK`, `HIP_VISIBLE_DEVICES`), the text model's GPU is used. When it names the second of the text model's two GPUs, the engine gets `--split-roles helper` and makes that GPU a helper cache or leaves it; a helper is closed with `HELPER off` before each image job and opened again with `HELPER on` after it ([IMAGE](IMAGE.md)).
-Image jobs run one at a time on the GPU. Before a job the engine says what the image needs in VRAM (the least, and the DiT whole with the VAE in one piece), and what the text model does meanwhile is `--image-gpu-policy`: `keep` (stays as it is), `shrink` (gives VRAM back through `--vram-elastic`), `unload` (its conversation saved, unloaded, restored at the next start), or `auto` (the default: `keep` when everything fits, else `shrink` when the engine can, else `keep` with the layers streamed when the least fits, else `unload`).
-Under `unload`, a single engine whose images run on its own GPU gets a shared arena from the server when there is an image model (`--shared-expert-arena`; on Linux a memfd, on Windows a page-file-backed `section:<name>`), and its experts stay there while it is off. When the RAM the image needs (`host_mib`, the image model's files, 2 GiB, `--ram-reserve-mib`) is short even with what the unload frees, the server sends the engine `ARENA DROP <MiB> <file>`, and the engine marks that much of its experts dropped in the arena's header, from the end of the `--expert-profile` ranking. Once the engine has ended the server gives their pages back (a punched hole on Linux, `MEM_RESET` on Windows), and the next start reads those alone. Any other unload gives the whole arena back. It is not given with `--mmap-experts`, the RAM tier or `"keep_arena": false`.
-After a job the image engine keeps its layers only under `keep` or `separate` with VRAM to spare; otherwise it lets go of what it holds (idle, the process alone, about 200 MiB).
-`xestrata images --config <config>` (on Windows `xestrata-cli images`, from the source `tools/image/install.py`) adds it to an existing install.
-
-With several image models installed (`--images qwen-image-turbo,magetrail`), the config's `"images"` is the default model and `"image_models"` the others, chosen by a request's `model` (on the web page, by its choice of model); no name, or an unknown one, is the default model. The chat's image tools use the default model.
-On one GPU, image jobs run one at a time, whichever server they come to: a job holds the GPU's lock file in the temp folder (the GPU the engine's environment names) until it ends, and another server's job waits for it. The job that has the turn reads the list of the GPU's image engines (in the same folder) and ends every one but its own model's first (waiting until it has given its VRAM back); a server whose engine was ended starts it again with its next job. Servers of the same model share one engine. Only the image engines are counted: another server's text engine's VRAM is not.
-The web page's Images tab shows each model's defaults (`/health`'s `image_models`) in its fields, and sends a negative prompt, the steps, the CFG strength, a transparent background, a mask (painted over the first image) and a strength; an image attached is img2img with a model without edits.
-
-### The image engine's LoRA adapters
-
-The image engine not only reads the LoRAs that are distributed but applies them to the DiT's products with each image (`include/strata/image/image_lora.hpp`, `src/image/image_lora.cpp`). Qwen-Image-2.1 (Turbo and the base model), MOSS-Image, Mage-Flow, MageTrail, Anima and P-H3-Image take them. HunyuanImage 3.0 and Nemotron-Labs-Image-30B-A3B have no adapter path and refuse a `LORA:` word.
-
-- **Reading:** only a safetensors' header JSON and a GGUF's metadata and tensor infos are read. A key has its prefix (`model.diffusion_model.`, `diffusion_model.`, `transformer.`, `lora_unet_`, `lycoris_`) and its role's suffix (`.lora_A`, `.lora_B`, `.lora_down`, `.lora_up`, `.lokr_w1`, `.lokr_w1_a`, `.hada_w1_a`, `.oft_blocks`, `.a1`, `.diff`, `.set_weight`, `.w_norm`, `.diff_b`, `.alpha`, `.dora_scale` and the like) taken off, longest first, and is the model's weight's name. sd-scripts' `lora_unet_` and the LyCORIS form's `lycoris_` write that name with every dot an underscore, so neither side rewrites the file's underscores blindly: the listing matches the name against the model's own names (`serve/loras.py`'s `_KOHYA` and `kohya_name`, from the same TARGETS table) and the engine does the same against its target slots (`image_lora.cpp`'s `lora_key_names`). So a name holding underscores of its own - `attn.to_q`, `img_mlp.net.0.proj`, `proj.ffn_up_gate` - reads in both spellings.
-- **Forms:** `kind_of` tells lora, lokr, loha, glora, oft and diff apart from the roles. A file with two forms on one weight is refused when read (a loader that keeps one patch a key would drop one without a word). A file with a text encoder's key (`lora_te_`, `text_encoder.`, `te.`) is refused when bound.
-- **Strength:** alpha is `<key>.alpha`'s tensor, else the metadata's `lora_alpha`, else 1.0; a weight's strength is `the request's strength × alpha / rank`. A file with `use_rslora` is refused (alpha / √rank is another formula). PEFT's `rank_pattern` is not read: alpha alone. A strength of 0 binds nothing, and a set of all zeros runs the path with no adapter (the image is the same byte for byte).
-- **Binding:** a new set binds the DiT's weights again (`QiDit::set_loras`, `MossDit::set_loras`, `MfDit::set_loras`). Each weight `W` has a `LoraLayer` and adds its parts after its product (`product()`: the caller is unchanged).
-- **The forms' paths:**
-   - LoRA, LoCon: A and B in FP16, `B (A x)` computed from `x16` and added; alpha folds into the part's strength.
-   - LoKr: `u = x16 · w2^T`, then the `KronRows` kernel adds w1's rows (a fused weight's row range is cut by that mapping).
-   - DoRA: PEFT's DoRA weight decomposition, `c = dora_scale / (||W + (alpha/rank) BA||'s rows + eps)`, as the base product's rows `1 + s (c − 1)` and the delta's rows `c`. The composed weight is never made: the norm comes from the expansion `|W|² + 2s' Σ B (W Aᵀ) + s'² B (A Aᵀ) Bᵀ` (s' = alpha/rank), taken on the host from the file's weights and only when a DoRA is bound (`dit_dora_norms`; Qwen-Image-2.1's block formats other than Q8_0 are turned back to FP32 first by the GPU's dequantization the products use). An alpha of 0 still applies the base's row factors. The column form is refused.
-   - A whole difference: the difference in FP16, added to the product. `.set_weight` scales the base's rows by `1 − s` and interpolates (at a strength of 1 the same as the difference set as it is).
-   - LoHa: the delta is made on the host when bound (64-row tiles, threads, FP32 sums) and added in FP16. The file holds the factors only, so the delta is not kept in the `LoraFile`.
-   - A bias's delta: added at the place the product adds the weight's own bias (`add_bias`, after the row scale `rs` and a DoRA's `c`); alpha is not applied, only the request's strength. A weight that adds no bias refuses it.
-   - OFT, BOFT: the product's output is turned (`rotate`): `Q = blocks − blocks^T`, `Q`'s Frobenius norm capped by the file's alpha, `r = (I + Q)(I − Q)^−1`. An OFT is kept transposed (the product takes r^T W) and a BOFT crosses rows stage by stage; the strength interpolates once.
-   - GLoRA: `b1 b2` goes through the delta's path as a plain LoRA's pair, and `W (a1 a2 x)` is computed by the weight's product once more (`add_glora`, a band of 128 tokens, `kLoraGloraRows`). The four tensors keep the file's orientation, and a square weight's rows and columns choose between the two readings (`lora_glora_for_weight`); the strength and the row scale fold into the input `v`.
-- **Quantization and the host's copies:** in a W8A8 layer the weight's product stays int8, and `defer` is cut for the products an adapter takes (an int32 sum takes no float). A MOSS-Image block an adapter takes makes its input as 16-bit rows (`rows16`), which the delta's input needs, not by the shortcut that makes the int8 rows alone. Q8_0's weights are as before, and the host's carried weights (`take_host`/`reuse`) are used as they are.
-- **Budget:** A/B, a DoRA's coefficients, a LoHa's delta, an OFT's rotation and a GLoRA's band buffers count in the VRAM's fixed part (`lora_bytes()`, `lora_gpu_bytes()`). `use_loras` binds before `plan()`, and `need()` counts `lora_gpu_bytes(loras, T_act)` since it runs before the bind. An image whose budget they do not fit is refused with the VRAM it needs.
-- **Caches:** a new set makes Qwen-Image-2.1 drop and rebuild the prefix's cache (the text's rows and K and V), and MOSS-Image drop its context (the rows the text embeddings went through); the same set keeps them. Mage-Flow makes its context with each request, so it has none to drop.
-- **The engine's protocol:** the server gives `LORA:<strength>:<path>` on its IMG and NEED lines, repeated (a path with spaces and the like is `%XX`; `xestrata-image` used directly is the same). An adapter's file is read once in the process (`Loras`) and kept through `RELEASE ALL` (only the VRAM is given back, and the next request binds it again from the host's copy). With the same set, `set_loras` does nothing.
-- **serve:** the listing (`serve/loras.py`) writes the DiT's target tables a second time (`TARGETS`, `_BIASED`), lists only the files and forms the model applies, and puts the others in `skipped` with their reasons. `TARGETS` against the C++ `build_lora_targets` is checked name for name on the real Qwen (264 to 264). A request's `lora` field and a prompt's tags resolve their names here; a tag's unknown name is taken out and warned of. A file the engine refuses when binding (rsLoRA, MageTrail's low-rank modulation, a text encoder's weight and the like) fails before an image is made, with the key and the reason. The listing's entries carry `steps` too (the metadata's `ss_steps`, the steps up to the save). Training from the browser (`serve/lora_train.py`, the chat's `train_lora`) is in [LORA_TRAIN](LORA_TRAIN.md#browser-workflow-and-api).
-- **How it was checked:** on a small synthetic model, one step with a LoRA applied against one step of the same model with ΔW baked in gives a cosine of 0.9999 or more (Qwen-Image-2.1 0.9999999, MOSS-Image 0.9999709, Mage-Flow 0.9999955; in 8 bits 0.9999076 or more; the small configuration without XMX comes lower from the delta's FP16 rounding, and is checked by the bytes and the budget). Each form's formula matches the form's weight, built in torch from the file's tensors and applied to the base weight, within rel 2.3e-6 at a strength of 1 (OFT and `set_weight` interpolate once, so between 0 and 1 they differ from scaling the built weight's change). On the real Mage-Flow's two DiTs, each form's random adapter changes the image at a strength of 1, lies between at 0.5, and gives the bytes of no adapter at 0. There are also the bytes of an image with no adapter, the engine's end to end, the API and the web page's tests.
-- **Limits:** text encoder LoRAs are not applied. An OFT on Qwen-Image-2.1's `modulation.1` is refused (the DiT writes that weight `C` rows at a time, and a turn turns a part's rows whole).
-
----
-
-## Translation (optional)
-
-`./setup.sh --translate auto` sets up a translation model apart from the text model (Preferred Networks' PLaMo 3 Translate: the 2B or the 0.8B by the RAM, the 8B with `--translate 8b`).
-The server translates through DeepL's API (`/v2/translate`), LibreTranslate's API (`/translate`, `/detect`) and the OpenAI-compatible API with the translation model's name as `model`, and the web page shows a Translate tab.
-The translation engine starts with the first translation and shares each GPU's VRAM ledger with the image engine (`--translate-gpu` chooses where it runs).
-Choosing a model, where it runs and the APIs' fields: [TRANSLATE.md](TRANSLATE.md).
-
----
+- **Vision detail (`--vision-detail`):** choose `low`, `high`, or `xhigh` (defaults to `high` at 128K+ context, `low`
+  below). Web UI and API requests can lower detail per image below the model's default.
+- **Dynamic Vision Loan (`--vision dynamic`):** keeps vision VRAM at 0 while idle so the text engine can devote all
+  available VRAM to its expert cache. When a request includes images, the engine temporarily borrows RAM-backed tail
+  slots (or split USM pieces) from the expert cache to run the GPU vision encoder and restores the displaced experts
+  from RAM immediately afterward, falling back to the CPU vision encoder when VRAM cannot fit.
+- **Image embedding and visual prefix reuse:** encoded image embeddings are cached across requests (including in-engine
+  handles for `SVM1` manifests), and conversation checkpoints are placed before and after the final image so replacing
+  an image reuses the prefix of earlier images without re-prefilling them.
 
 ## Refusal-direction removal (`--refusal-removal`)
 
-On supported non-abliterated models, a refusal-direction removal control vector (`--refusal-removal on|off|<GGUF>`) is
-**ON by default**.
-The engine projects out one unit direction from the block outputs across the configured layer range
-(`h -= (h . v) v`, `--cvec-mode block-project`).
-Removing refusals weakens safety filtering: you are responsible for checking and using what the model writes.
+For supported non-abliterated models (Qwen3.8-Flash-Next, Edge0, Qwen3.8-27B, Inkling-2-Mini, Qwen4-35B-A3B),
+`xestrata --setup` enables refusal-direction removal by default and fetches the matching control vector (`.gguf`
+`cvec`) from Hugging Face with pinned revisions and SHA-256 verification into `<data>/models/cvec/`.
 
-**Three automatically fetched Hugging Face repositories** (all fetched into `models/cvec/` under the data folder with
-pinned revisions, exact byte sizes and SHA-256 verification; never bundled into the repository or packages):
+- **4-layer guard:** pre-abliterated models (SC117, huihui-ai, Usuzumi, IndrasMirror, etc.) automatically suppress
+  `cvec` via name, family flag, metadata, and runtime checks to prevent double application.
+- **Override:** pass `--refusal-removal off` to disable, or append `:<scale>` to adjust strength (default is `1.3` for
+  Qwen3.8-27B and `1.0` for the other supported models, including Qwen4-35B-A3B's SC117 `P3` rank-2 split vector).
 
 | Control vector | Target models | Default settings |
 | --- | --- | --- |
@@ -2628,90 +2443,25 @@ Switched off, the output is token-for-token the stock model's. On the B70, `cvec
 
 | Symptom | What to do |
 | --- | --- |
-| `no Intel GPU on the xe or i915 driver, no AMD GPU on amdgpu and no NVIDIA GPU on NVIDIA's driver found` | The Intel GPU is not on the xe or i915 driver, the AMD GPU not on amdgpu, and the NVIDIA GPU not on NVIDIA's; check the driver with `lspci -k`. For a discrete card, enable Above 4G Decoding and Re-Size BAR and disable CSM in the BIOS. |
-| `Resizable BAR looks off` or a warning that CPU-visible VRAM is small | Copies to the GPU can be slower. On AMD GPUs, work can also appear stalled for a long time, and LoRA training can fail. Enable Above 4G Decoding and Resizable BAR in the BIOS. In the observed apparent stall, it is not known whether the small window was the cause. |
-| `an NVIDIA GPU needs the contrib build` | `--license free` is chosen. NVIDIA GPUs run in the contrib-llvm build only: run setup again with `--license contrib`. |
-| `NVIDIA's CUDA toolkit is missing` | The CUDA toolkit that makes the NVIDIA GPU's code is not installed. Install it and run setup again (Ubuntu: `sudo apt install nvidia-cuda-toolkit`). |
-| `... hands the Intel GPU's dense matrix products to oneMKL, which is not installed` | The contrib-llvm build hands the Intel GPU's dense matrix products to oneMKL, which is missing. Install it ([BUILD.md](BUILD.md#packages)), or run setup again with `--license free`. |
-| `no access to the GPU` | Your user cannot open `/dev/dri/renderD*`: `sudo usermod -aG render $USER`, then log in again. |
-| `no access to the GPU's compute device (/dev/kfd)` | Your user cannot open `/dev/kfd`, which AMD GPUs compute through: `sudo usermod -aG render $USER`, then log in again. |
-| `DirectFile: ... does not support O_DIRECT (...): reading it through the page cache instead` | That file system (eCryptfs on an encrypted home, ZFS before 2.3, tmpfs on an older kernel, FUSE, ...) refuses `O_DIRECT`. The engine reads the file through the page cache instead and runs, but a cold read is slower and takes page cache (htbmixbox/Strata-890M d3ed6bb4a). |
-| `... the engine needs an RDNA2 or later AMD GPU` | AMD GPUs older than RDNA2 do not run it. |
-| `... rocBLAS ... has no code for gfx...`, `... has no code for gfx...` | The distribution's rocBLAS (in a package, its engine) has no code for that GPU. On Ubuntu 26.04, it may run on Fedora 44 or 45 ([README](../README.md#amd-gpus)). |
-| `building for the AMD GPU needs ROCm's ...` | ROCm's packages that build the AMD GPU's code are missing. Install the ones named and run setup again (see also `./setup.sh --packages`). |
-| `... has no HIP target (AMD GPUs)` | intel/llvm was built before ROCm was installed. Let setup build it again when it asks, or run `python3 tools/intel_llvm_build.py --rebuild`. |
-| `no progress for 60 s ... reading the prompt` on Linux, and the stall report says `threads in uninterruptible sleep (state D): 16 ...` (in `blk_io_schedule` and the like: waits for the drive) | The engine waits for the drive, not a deadlock: the n-gram table is read at random (`--ple-io direct`), which a rotational disk cannot keep up with (upstream #605). The engine warns at start when the table is on one; `--ple-io ram` (it needs RAM for the table; `./setup.sh --ple-io ram`, in the packages `xestrata --ple-io ram`, remembers it) or the model on an SSD fixes it. Setup adds `--ple-io ram` itself on a rotational disk when the RAM holds the table (on Linux on an SSD too, when the RAM holds the model, the table and 16 GB more). |
-| `the SYCL runtime of ... lists no GPU` | The GPU's Level Zero driver (`libze-intel-gpu1`, Intel's compute-runtime) is missing or too old for it; install a newer one ([BUILD.md](BUILD.md#packages)). |
-| `... gives this GPU no XMX` | The compiler gives the GPU no XMX; choose from setup's options. It runs without XMX, with prefill taking about 1.6 times as long ([BUILD.md](BUILD.md#the-sycl-compiler)). |
-| `no SYCL compiler for the engine` | There is no SYCL compiler: install the distribution's DPC++, or pass `--intel-llvm-build`. |
-| `alloc_device: ... refused` at start | A driver state that refuses device allocations while the VRAM is free (Intel's [compute-runtime #916](https://github.com/intel/compute-runtime/issues/916); compute-runtime 26.22 works around an xe kernel bug fixed in Linux 7.1 - on XeStrata's side, [#34](https://github.com/MistVVK/XeStrata/issues/34). On the B70 it happened 3 times in about 120 starts). The engine retries the allocation in pieces and starts with what it gets. While the card is in that state, only a reboot brings it back. On Ubuntu 24.04/26.04, update the driver from the [graphics PPA](BUILD.md#packages) ([XE.md](XE.md#the-output-heads-vram-refusal)). |
-| setup, the server or the web page says "lacks the fix of the xe driver's CVE-2026-68264" | The running kernel's xe driver lacks the fix of CVE-2026-68264 (drm/xe/pt: Reset current_op in xe_pt_update_ops_init()): a GPU memory bind that is retried can write past its array and crash the driver. When an Intel GPU runs on the xe driver, Ubuntu's kernel build is compared with the fixed ones on [Ubuntu's CVE page](https://ubuntu.com/security/CVE-2026-68264) (7.0.0-38.38 and later for 26.04's `linux` and 24.04's `linux-hwe-7.0`), Debian asks `debsecan` and Arch `arch-audit` (other distributions are not checked). Update the kernel and reboot. A container (Podman, incus) runs on the host's kernel, so update the host's. |
-| The start log says `the xe driver's SVM is broken` | Ubuntu 26.04's kernel 7.0.0 from ABI 40 on carries a drm/pagemap bug of the xe driver: when the SVM moves a page, the kernel can crash (Oops) or leak memory silently (Intel Arc GPUs). XeStrata works around nothing here. Switch to Ubuntu 26.04's HWE kernel (`linux-hwe-7.3`), use Fedora 44 or 45 (their 7.2/7.3 kernels carry the whole upstream series), or stay on a kernel without the error (Ubuntu's 7.0.0-38 or earlier), and reboot. A container (Podman, incus) runs on the host's kernel, so it is no escape. |
-| The start log says `IGC's GEP simplification is off` | Intel Graphics Compiler (IGC) 2.27 to 2.30 (Ubuntu 26.04's 2.28.4 among them) miscompile some reads for Xe2 and later GPUs (the Arc B-series, Lunar Lake, Panther Lake): the GPU reads past its buffer and stops, or the answers are wrong. On Linux, when the installed IGC is one of those and there is an Xe2 or later GPU, the engine sets `IGC_EnableGEPSimplification=0` when it starts, which turns that optimization off (on the B70 the decode of a 1K prompt is 5 to 10% slower, 32K the same). A value you set yourself, `IGC_EnableGEPSimplification=1`, is kept. For full speed, use Fedora 44 or 45 (their IGC is 2.32 or later; Fedora 45's is 2.41), or [install with Podman](BUILD.md#podman) (Fedora 44 inside). On Ubuntu 24.04/26.04 there is also the way of moving to the HWE kernel with the [graphics PPA](BUILD.md#packages) (IGC alone cannot be updated: the PPA installs the driver with it, and that driver is for the HWE kernel). |
-| setup says `the IOMMU translates the GPU's memory accesses` | The IOMMU translates the GPU's memory accesses. Each start shows tens of GB of RAM to the GPU, and the kernel then allocates an I/O address for every page: a start soon after the engine stopped can copy to the GPU tens of times slower (`pre-filled ... MB/s` in the start log). Starting Linux with `iommu=pt` avoids it (the PC's own devices reach memory directly; devices passed to a virtual machine keep the IOMMU). Run the commands setup shows and restart the PC. |
-| setup says `memory compaction may move the expert arena under the Intel GPU` | Memory compaction can move pages of the expert arena registered with the Intel GPU, and each time the GPU's driver maps the whole arena again. With the IOMMU translating, the GPU's copies can stall or fail with a copy-engine error (`Engine memory CAT error`, #42). The engine locks the arena in RAM, so with `vm.compact_unevictable_allowed` at 0 compaction leaves it alone. Run the commands setup shows (no restart needed). The memlock limit has to allow the arena too. |
-| Python or the build tools could not be installed | Install what it names, then run it again. Everything already done is kept and skipped. |
-| You want the stack of an engine or picture reader that ggml aborted | The server and setup give their child processes `GGML_NO_BACKTRACE=1`, so that ggml does not start gdb at an abort and hang there or mix gdb's output into the READY line (upstream 38ad0bcbd). Start the server with `STRATA_BACKTRACE=1` when the stack is needed. |
-| `port 8095 is already in use` | XeStrata is already running (look for its window), or another program uses the port: `./setup.sh --port 8081`. |
-| The first start takes minutes | It is reading 23–50 GB into RAM; the second start is faster while the files are in the OS cache. |
-| The PC freezes for a few minutes at the start | Normal, most of all the first time (the server window says when it happens): the engine loads the experts into RAM, registers part of it for the GPU and sizes the expert cache. Wait; don't close the window. Still frozen after 10 minutes: restart the PC, close other programs, try again, or pick a smaller size. |
-| The start takes many minutes while the kernel is busy compacting memory (`kcompactd`) | With transparent huge pages on `madvise`, the engine asks for `MADV_HUGEPAGE` on its arena, and on fragmented RAM every fault can then compact memory (upstream #771). `STRATA_NO_ARENA_THP=1` stops the request (with THP on `always`, and on an integrated GPU on the HIP backend under Linux, the engine does not make it at all; on the latter `STRATA_NO_ARENA_THP=0` makes it). |
-| The start error says `the engine process ended: ...` | The system ended the engine process, and the error says how: `killed by signal 4 (SIGILL, Illegal instruction)` on Linux, `exit code 0xC000001D: illegal instruction` on Windows, and so on. An illegal instruction means the engine ran an instruction the CPU cannot execute; on Linux the error lists which of AVX, AVX2, FMA and F16C the CPU lacks, or says the CPU has them all, which is a bug in the engine. Open an issue with the CPU model. |
-| `the engine stopped unexpectedly (exit code ...)` | The engine process ended mid-answer, usually out of RAM (Linux ends the biggest program: `journalctl -k \| grep -i -E 'killed process\|out of memory'`). The next request starts it again by itself. If it repeats, close other programs or pick a smaller size. The server also warns at start when the model's experts leave less than ~6 GB of RAM for everything else. |
-| On Linux the engine ended with signal 9, but RAM was enough | A real-time CPU limit (RLIMIT_RTTIME) on the desktop session lets the kernel end a program with signal 9 and no message. The audio system (PipeWire) sets it to 0 when rtkit is not installed, and every program started from the desktop inherits it. The server says so when it sees the limit, at start and when the engine ends with signal 9. Check with `ulimit -R`; install rtkit, or start outside the session's limits (`systemd-run --user --collect -p LimitRTTIME=infinity -- xestrata`). |
-| Slow decode, disk light busy | Not enough free RAM: close other programs, or choose Q2_0 / IQ2_XS. |
-| `prompt ... exceeds the context` | The request is longer than the context you chose: run setup again with a bigger `--context`. |
-| An earlier reply that came back empty is gone from the chat history | The server leaves out finished assistant turns that have no text, so the next reply does not copy them (turns with pictures or tool calls and the last message stay). `XESTRATA_KEEP_EMPTY_TURNS=1` in the server's environment keeps them. |
-| Slower than expected | A monitor plugged into the GPU and other GPU programs take VRAM from the expert cache; RAM below its rated speed (check XMP in the BIOS) slows the CPU half. Check setup's `SYCL compiler: ...` line for a build without XMX. |
-| `this server was started without the vision encoder` | The model was set up for text only: run setup again with `--vision gpu`. |
-| A picture is refused or `cannot read the image` | The file is not a picture Pillow can open (JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF work). |
-| Pictures are slow | The encoder runs on the CPU: run setup again with `--vision gpu`. |
-| A request never finishes (`no progress for ... s`) | When the engine stops making progress, the request ends with an error (after 1 minute) and the next request starts the engine again. The log says where it stopped and what every CPU pool thread and the GPU handshake were doing. If you see it, please open an issue with that report. (`XESTRATA_WATCHDOG_S` sets the time in seconds; 0 turns it off.) |
-| `Xe runtime: waiting for ... for ... s`, then `GPU wait exceeded the hang limit` | Work sent to the GPU had not finished after 120 s, and the engine ended itself (the next request starts it again). The xe driver ends a stuck job within 10 s, so on Linux with an Intel GPU this shows only when the GPU stays stuck. To wait longer for a long job on another driver, set `XESTRATA_GPU_WAIT_LIMIT_S` (seconds; 0 turns it off). If you see it, please open an issue with the log. |
-| The engine stopped in the middle of a request (a toast in the web app, "Engine stopped" in the Monitor's state) | An exception such as a kernel launch the GPU runtime refused (device memory or resources short) or a GPU that stopped answering. The engine writes one line with what it was doing (the stage and the prompt chunk), the SYCL and Unified Runtime error codes, the VRAM free and whether the GPU still answers (Level Zero's `zeDeviceGetStatus`), ends, and the next request starts it again (issue #10). On Level Zero `level_zero backend failed with error: 40` stands for device memory and for resources alike. If the GPU is "lost", please open an issue with the xe lines and the PCIe AER lines of `sudo dmesg`. |
-| `the engine said nothing for ... s during the request` | The engine and the server lost step (the engine waits for its next command, the server for the request's end; GPU at 0%, nothing in the log; upstream #481). The server ends the engine after 300 s without a line from it during a request, the request ends with an error and the next request starts the engine again. `"engine_silence_s": 600` in `xestrata-<model>.json` sets the time (0 = wait forever, as before). |
-| `the engine said nothing for ... s and used no CPU or disk in that time (frozen ...)` | A quicker version of the check above (upstream #1317): an engine that prints nothing and uses no CPU or disk for 90 s is taken as stuck, ended, and started again by the next request. One whose GPU is busy (10% or more) or that is silent but working is not ended, only reported once. `XESTRATA_ENGINE_STALL_S` sets the time (0 = off). While a prompt layer reads the file tier again (low RAM), the engine's own watchdog also waits up to 10 times as long (`XESTRATA_WATCHDOG_IO_S`, upstream #1407). |
-| Anything else | Follow the `log` field in the model configuration actually in use. Usually it is in `~/.local/state/xestrata` (for a source installation set up by an earlier setup, possibly in the XeStrata folder). |
-
-The [recovery and diagnosis instructions](DIAGNOSE.md) are for LLM agents that can use your terminal.
-They distinguish source and deb/rpm installations and ask for the cause and evidence whether the agent fixes the problem or gets stuck.
-The report format brings together reproduction steps, logs, code investigation and changes for developers.
-When opening an issue, include the report and necessary log excerpts after removing secrets and personal information.
-
----
+| `IGC's GEP simplification is off` | Works around an Intel Graphics Compiler (IGC) 2.27-2.30 miscompile on Xe2+ GPUs (5-10% slower 1K decode). For full speed, use Fedora 44 / 45, Podman ([INSTALL](INSTALL.md#podman)), or Ubuntu HWE kernel + Intel graphics PPA |
+| `lacks the fix of the xe driver's CVE-2026-68264` | Running kernel's `xe` driver lacks the CVE-2026-68264 fix; update the host kernel and reboot |
+| Crash or leak on Ubuntu 26.04 kernel 7.0.0 ABI 40+ | Kernel `drm/pagemap` bug; switch to Ubuntu HWE (`linux-hwe-7.3`), Fedora 44 / 45, or kernel 7.0.0-38 or earlier |
+| Intel GPU refuses VRAM allocation | `compute-runtime` older than 26.22 (Ubuntu 26.04 ships 26.05); engine retries in pieces, but a reboot or driver update (Fedora 44 / 45, Podman, HWE + PPA) may be needed |
+| `Resizable BAR looks off` | Enable Above 4G Decoding and Resizable BAR in BIOS |
+| `... rocBLAS ... has no code for gfx...` | Installed ROCm lacks code for your GPU; see [AMD GPUs](../README.md#amd-gpus) and use Fedora 44 / 45, Podman (ROCm 10.1), or AMD's `/opt/rocm` |
+| `the engine stopped unexpectedly` | Usually out of RAM; close other apps, pick a smaller quantization, or enable `--low-ram` |
+| Port 8095 already in use | Another XeStrata instance or app holds 8095; pass `xestrata --port 8081` |
 
 ## How it works
 
-![memory tiers](paper/tiers.svg)
-
-- **GPU (VRAM):** attention and DeltaNet mixers, the gated-residual weights, routers, shared experts, the output head, the MTP draft layer,
-  the KV cache (from 64K only its most-read part; the rest streams from RAM),
-  and an **expert cache** that fills the rest of VRAM with the most-used experts.
-  The cache adapts to the conversation while you chat.
-- **RAM:** all 24,576 experts, in one large mapping registered for device copies.
-  The CPU computes the experts that are not on the GPU **in place**, at the same time as the GPU works on the cached ones
-  (AVX-512 / AVX2 kernels, ggml's for the i-quants; on a CPU with AVX-VNNI the Q2_0 and IQ4_NL dots use it,
-  `XESTRATA_NO_AVXVNNI=1` goes back to AVX2).
-- **SSD:** the 28.8 GB n-gram table, read a few rows per token through the OS cache.
-  When the RAM holds the table, the expert arena and 8 GiB more, the engine keeps the table in RAM instead (it chooses `--ple-io ram` itself; an explicit `--ple-io` wins, and `STRATA_PLE_AUTO_RAM=0` turns the rule off).
-- **Speculation:** the model's own MTP layer drafts up to 3 tokens; one pass over all 48 layers checks them.
-  On the B70 a check advances 2.1–3.4 tokens on average.
-  When the reply repeats the context (code edits, quoted text), **prompt lookup** and 64-row adaptive Copy+Hybrid
-  speculation combine prior context matches with draft chains,
-  only where their measured acceptance and cost say they pay.
-  The drafts are checked like the MTP's, so the output is the same.
-- **Shared kernels and reliability:** both text engines and the image engine share XeFlash shared-KV decode,
-  register-only subgroup Walsh-Hadamard transforms and wave-occupancy-driven `native_mmvq`/`iq_gemv` row selection.
-  Across Intel, AMD and NVIDIA GPUs, `--spill-scan` (`--spill-budget`) inspects real driver register spill bytes and
-  GPU failsafe (Probe-and-Clear / `--clear-hang`) protects against repeated GPU hangs.
-- **Prefill** runs in chunks of up to 32,768 tokens, with the experts streamed to the GPU over PCIe.
-  The matrix products run on XMX on Intel GPUs, on WMMA on AMD GPUs (RDNA3 or later) and on tensor cores on NVIDIA
-  GPUs, and the dense ones go through oneMath: to oneMKL or cuBLAS in the contrib-llvm build, and to
-  rocBLAS and hipBLASLt on AMD GPUs.
-
-Strata's design, measurements and bottlenecks are in upstream's paper, **[docs/paper/Strata-Paper.pdf](paper/Strata-Paper.pdf)** (measured on CUDA).
-
----
+- **Two text engines, shared compute parts:** Qwen3.8-Flash-Next uses `src/program/generate.cpp` and other LLMs use the
+  plain engine (`src/program/plain_generate.cpp` / `src/core/plain_model.cpp`), sharing attention (XeFlash), matrix
+  products (`prefill::Gemm`, `iq_mmq`, `i8_gemm`), row ops, QK norm / RoPE, Walsh-Hadamard transforms, compressed KV,
+  VRAM budgeting, and GPU hang failsafe with the image engine.
+- **Adaptive expert cache:** hot experts stay in VRAM while misses run on CPU (AVX2 / AVX-512) or stream over PCIe;
+  learned placement profiles carry across restarts.
+- **Hardware independence:** execution paths and tile sizes are derived at run time from CPUID and SYCL device queries
+  rather than vendor or product names.
 
 ## Credits and licenses
 

@@ -19,8 +19,8 @@ A catalog of all models managed by `xestrata --setup`, their automatic recommend
    1. **Qwen3.8-27B YASAKANI Loop QSA** (`qwen38-yasakani-loop-qsa`)
    1. **SenseNova-Loop-9B (QSA)**
    1. **Qwen3.5-2B** (also runs CPU-only)
-1. **Manual-selection only (not offered by default):** Signal-2-Flash-Next, ERNIE-5.5, GigaChat 4 37B-A4B, Edge0, and
-   Usuzumi-Inkling-2-Mini-A2.5B (v2).
+1. **Manual-selection only (not offered by default):** Signal-2-Flash-Next, ERNIE-5.5, GigaChat 4 37B-A4B, Edge0,
+   Usuzumi-Inkling-2-Mini-A2.5B (v2), and Suzume-1Bv0 (Original / SFT).
 
 - **Three badges:** setup labels entries with **`[Vision]`**, **`[Text only]`**, or **`[Image only / No LLM]`**. The
   **`image-only`** mode runs image generation, tools, and video without installing a text model.
@@ -111,6 +111,7 @@ default.
 | Model | Parameters | RAM / VRAM guideline | Notes |
 | --- | --- | --- | --- |
 | **SenseNova-Loop-9B (QSA)** | 9B (dense, 32L x 56 passes) | Q5_K_M on 20 GB VRAM | **`[Vision]`**, 512K context, Apache-2.0; #3 default recommendation; official QSA GGUF + Twindex `.twx` |
+| **Qwen4-35B-A3B** | 35B (3B active, 40L, 256 experts) | 16-48 GB RAM (MIX1 `.mix`: 4-16 GB VRAM hybrid up to 32 GB all-resident; 30 GB for `UD-Q4_K_XL`) | **`[Vision]`**, 256K context, Apache-2.0 (`qwen4exp`: PLE + GDN + QSA + HC); [MIX1 `.mix`](https://huggingface.co/MistVVK/Qwen4-35B-A3B-MIX1) (`mix-xs` 10.4 GiB / `mix-s` 12.4 GiB / `mix-m` 15.2 GiB auto-paired with `PLE-IQ4_NL`, `mix-l` 18.9 GiB / `mix-xl` 27.0 GiB auto-paired with `PLE-Q8_0`), [Unsloth GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), and [AtomicChat AD GGUFs](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF) (including `Quality` / `v2`) + dedicated MTP / DFly2-KV + [Twindex `.twx`](https://huggingface.co/MistVVK/Qwen4-35B-A3B-Twindex) + refusal-removal `cvec` ([MistVVK/Qwen4-35B-A3B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen4-35B-A3B-Refusal-Removal), SC117 `P3` rank-2 split, L8–L33, default scale `:1.0`) + [Loop adapter](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata) (`--loop`; MTP on/off is auto-tuned by startup probe and online Solo guard) |
 | **Usuzumi-Inkling-2-Mini-A2.5B (v2)** | MoE (CED-MoE) | 8 GB RAM + VRAM | Manual-only, Apache-2.0, **`[Vision]`**; `CED theta=0.22` + Coda-Preserving LLKV + QSA v3 ON (pre-abliterated, `cvec` skipped) |
 | **ERNIE-5.5** | MoE | 3-tier NVMe streaming | Manual-only; Maya-XS/S/M (Maya-GGUF + DSpark), IndrasMirror (10-shard abliterated GGUF), official MXFP4 safetensors |
 | **Edge0** | 145B / 120B (Latent MoE) | 86-105 GB disk | Manual-only (`--family edge0 --agree-edge0`); **`[Vision]`** + refusal-removal `cvec` ON |
@@ -120,6 +121,7 @@ default.
 | **Qwen3.6-35B-A3B** | 35B (3B active) | 31-46 GB RAM | **`[Vision]`**; thinking model for smaller-RAM PCs |
 | **Qwen3.5-9B** | 9B (dense) | 8 GB RAM + 8-20 GB VRAM | **`[Vision]`**; full weights resident in GPU |
 | **Qwen3.5-2B / 0.8B** | 2B / 0.8B (dense) | 4-8 GB RAM / 2-6 GB VRAM | **`[Vision]`** (text-only on CPU); #4 default recommendation |
+| **Suzume-1Bv0 / Suzume-1Bv0-SFT** | 1.2B (dense, 18L) | ~3 GB VRAM | Manual-only, **`[Text only]`**, MIT; loads official BF16 safetensors from [Suzume-1Bv0](https://huggingface.co/summerAIO/Suzume-1Bv0) or [Suzume-1Bv0-SFT](https://huggingface.co/summerAIO/Suzume-1Bv0-SFT) directly (12 Reservoir + 6 SWA-512 layers + CausalSDAMemory + TokenBinding, Japanese/English bilingual, model-card sampling with `no_repeat_ngram_size=3` by default) |
 | **GLM-5.3-Flash** | 320B (18B active) | 101-165 GB RAM + VRAM | Large thinking model for high-RAM PCs |
 
 ## Qwen4-35B-A3B

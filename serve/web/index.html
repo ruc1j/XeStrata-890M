@@ -918,21 +918,34 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
       <div class="seg" id="s-thinking" role="radiogroup" aria-label="Thinking" data-i18n-label="drawer.thinking"></div>
     </div>
     <div class="st-field">
-      <label class="st-label" for="s-temp"><span data-i18n="drawer.temperature">Temperature</span> <output id="o-temp"></output></label>
-      <input class="st-slider" type="range" id="s-temp" min="0" max="1.5" step="0.05">
-      <span class="muted small" data-i18n="drawer.temperatureNote">0 = always the most likely word (exact, repeatable)</span>
+      <label class="st-label" for="s-sampling"><span data-i18n="drawer.sampling">Sampling</span></label>
+      <div class="seg seg--3" id="s-sampling" role="radiogroup" aria-label="Sampling" data-i18n-label="drawer.sampling">
+        <button type="button" role="radio" data-v="auto" data-i18n="drawer.samplingAuto">Auto</button><button type="button" role="radio" data-v="greedy" data-i18n="drawer.samplingGreedy">Exact (0)</button><button type="button" role="radio" data-v="custom" data-i18n="drawer.samplingCustom">Custom</button>
+      </div>
+      <span class="muted small" id="o-sampling"></span>
     </div>
-    <div class="st-field">
-      <label class="st-label" for="s-topp">Top-p <output id="o-topp"></output></label>
-      <input class="st-slider" type="range" id="s-topp" min="0.05" max="1" step="0.05">
-    </div>
-    <div class="st-field">
-      <label class="st-label" for="s-topk">Top-k <output id="o-topk"></output></label>
-      <input class="st-slider" type="range" id="s-topk" min="1" max="64" step="1">
-    </div>
-    <div class="st-field">
-      <label class="st-label" for="s-minp">Min-p <output data-i18n="drawer.minpNote">empty = the server's default</output></label>
-      <input class="st-input" id="s-minp" type="number" min="0" max="1" step="0.01" placeholder="Server's default" data-i18n-placeholder="drawer.minpDefault">
+    <div class="drawer-sub" id="sampling-custom" hidden>
+      <div class="st-field">
+        <label class="st-label" for="s-temp"><span data-i18n="drawer.temperature">Temperature</span> <output id="o-temp"></output></label>
+        <input class="st-slider" type="range" id="s-temp" min="0" max="1.5" step="0.05">
+        <span class="muted small" data-i18n="drawer.temperatureNote">0 = always the most likely word (exact, repeatable)</span>
+      </div>
+      <div class="st-field">
+        <label class="st-label" for="s-thinktemp"><span data-i18n="drawer.thinkingTemp">Thinking temperature</span> <output data-i18n="drawer.thinkingTempNote">empty = same as temperature</output></label>
+        <input class="st-input" id="s-thinktemp" type="number" min="0" max="2" step="0.05" placeholder="Same as temperature" data-i18n-placeholder="drawer.thinkingTempDefault">
+      </div>
+      <div class="st-field">
+        <label class="st-label" for="s-topp">Top-p <output id="o-topp"></output></label>
+        <input class="st-slider" type="range" id="s-topp" min="0.05" max="1" step="0.05">
+      </div>
+      <div class="st-field">
+        <label class="st-label" for="s-topk">Top-k <output id="o-topk"></output></label>
+        <input class="st-slider" type="range" id="s-topk" min="1" max="64" step="1">
+      </div>
+      <div class="st-field">
+        <label class="st-label" for="s-minp">Min-p <output data-i18n="drawer.minpNote">empty = the server's default</output></label>
+        <input class="st-input" id="s-minp" type="number" min="0" max="1" step="0.01" placeholder="Server's default" data-i18n-placeholder="drawer.minpDefault">
+      </div>
     </div>
     <div class="st-field">
       <label class="st-label" for="s-max"><span data-i18n="drawer.maxTokens">Max tokens</span> <output data-i18n="drawer.maxTokensNote">empty = until done</output></label>
@@ -950,20 +963,29 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
     <div class="st-field">
       <label class="st-label" for="s-script"><span data-i18n="drawer.script">Keep other languages' characters out of answers</span></label>
       <div class="seg seg--3" id="s-script" role="radiogroup" aria-label="Keep other languages' characters out of answers" data-i18n-label="drawer.script">
+        <button type="button" role="radio" class="seg__full" data-v="auto" data-i18n="drawer.scriptAuto">Auto (soft suppression)</button>
         <button type="button" role="radio" data-v="off" data-i18n="drawer.scriptOff">Off</button><button type="button" role="radio" data-v="ja" data-i18n="drawer.scriptJa">Japanese</button><button type="button" role="radio" data-v="en" data-i18n="drawer.scriptEn">English etc. (non-CJKV)</button>
         <button type="button" role="radio" data-v="ko" data-i18n="drawer.scriptKo">Korean</button><button type="button" role="radio" data-v="zh-cn" data-i18n="drawer.scriptZhCn">Chinese (Simplified)</button><button type="button" role="radio" data-v="zh-tw" data-i18n="drawer.scriptZhTw">Chinese (Traditional)</button>
       </div>
-      <span class="muted small" data-i18n="drawer.scriptNote">The answer's language: the characters of the other CJKV languages are kept out (Japanese: Simplified Chinese, Hangul; English etc.: every CJK character; Korean: kana, Han characters Korean does not use; Chinese: kana, Hangul, Japanese-only forms and the other Chinese script), and Vietnamese letters. Turn it off to have the model write another of these languages. Does not affect the thinking.</span>
+      <span class="muted small" data-i18n="drawer.scriptNote">The answer's language: auto detects CJK prose from the opening of the answer and applies soft suppression only (no hard bans; skipped for tools and structured output). Fixed languages ban other CJKV scripts and Vietnamese letters (Japanese: Simplified Chinese, Hangul; English etc.: every CJK character; Korean: kana, non-Korean Han; Chinese: kana, Hangul, Japanese-only forms and the other Chinese script). Does not affect the thinking.</span>
     </div>
     <div class="toggle-row" id="script-ctx-row"><span><span data-i18n="drawer.scriptContext">Allow the characters in the conversation</span><br><span class="muted small"
       data-i18n="drawer.scriptContextNote">Text in another language pasted into the question can be quoted or translated in the answer</span></span>
       <button class="st-toggle" id="s-scriptctx" role="switch" aria-checked="true" aria-label="Allow the characters in the conversation" data-i18n-label="drawer.scriptContext"></button></div>
+    <div class="st-field" id="script-soft-row">
+      <label class="st-label" for="s-scriptsoft"><span data-i18n="drawer.scriptSoft">English-mixing suppression (CJK)</span></label>
+      <div class="seg seg--3" id="s-scriptsoft" role="radiogroup" aria-label="English-mixing suppression (CJK)" data-i18n-label="drawer.scriptSoft">
+        <button type="button" role="radio" data-v="strong-strict-dic" data-ja-only="1" data-i18n="drawer.scriptSoftStrongStrictDic">Strict + dict (ja)</button><button type="button" role="radio" data-v="strong-dic" data-ja-only="1" data-i18n="drawer.scriptSoftStrongDic">Strong + dict (ja)</button><button type="button" role="radio" data-v="strong-strict" data-ja-only="1" data-i18n="drawer.scriptSoftStrongStrict">Strong strict (ja)</button>
+        <button type="button" role="radio" data-v="strong" data-i18n="drawer.scriptSoftStrong">Strong</button><button type="button" role="radio" data-v="mild" data-i18n="drawer.scriptSoftMild">Mild</button><button type="button" role="radio" data-v="off" data-i18n="drawer.scriptSoftOff">Off</button>
+      </div>
+      <span class="muted small" data-i18n="drawer.scriptSoftNote">Reduces English and Chinese-compound mixing in CJK prose (paused inside fenced code blocks): strong-dic (ja default) uses a Japanese kanji dictionary + boost + light penalty, strong-strict-dic/strong-strict drop 2+ kanji boost (ja only), strong (ko/zh default) = boost + light penalty, mild = boost only, off = script bans only.</span>
+    </div>
     <div class="st-field">
       <label class="st-label" for="s-compress"><span data-i18n="drawer.compress">Compress large tool outputs (BETA)</span></label>
-      <div class="seg seg--3" id="s-compress" role="radiogroup" aria-label="Compress large tool outputs (BETA)" data-i18n-label="drawer.compress">
-        <button type="button" role="radio" data-v="off" data-i18n="drawer.compressOff">Off</button><button type="button" role="radio" data-v="lossless" data-i18n="drawer.compressLossless">Lossless (BETA)</button><button type="button" role="radio" data-v="tool" data-i18n="drawer.compressTool">Tool outputs (BETA)</button>
+      <div class="seg seg--4" id="s-compress" role="radiogroup" aria-label="Compress large tool outputs (BETA)" data-i18n-label="drawer.compress">
+        <button type="button" role="radio" data-v="off" data-i18n="drawer.compressOff">Off</button><button type="button" role="radio" data-v="auto" data-i18n="drawer.compressAuto">Auto (BETA)</button><button type="button" role="radio" data-v="lossless" data-i18n="drawer.compressLossless">Lossless (BETA)</button><button type="button" role="radio" data-v="tool" data-i18n="drawer.compressTool">Tool outputs (BETA)</button>
       </div>
-      <span class="muted small" data-i18n="drawer.compressNote">Opt-in BETA: lossless strips ANSI codes, collapses repeated lines and compacts JSON; tool outputs also trims large logs, diffs and long outputs (file read/edit tools stay untouched). Deterministic per tool result so KV-cache prefixes stay reusable.</span>
+      <span class="muted small" data-i18n="drawer.compressNote">Opt-in BETA: auto keeps the first 75% of the context untouched and compresses tool outputs past it; lossless strips ANSI codes, collapses repeated lines and compacts JSON; tool outputs also trims large logs, diffs and long outputs (file read/edit tools stay untouched). Deterministic so KV-cache prefixes stay reusable.</span>
     </div>
     <div class="st-field" id="search-row" hidden>
       <label class="st-label" for="chat-search"><span data-i18n="chatSearch.label">Web search in the chat</span></label>

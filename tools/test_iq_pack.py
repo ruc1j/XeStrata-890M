@@ -750,8 +750,14 @@ class V31HeaderOnlyLayoutTests(unittest.TestCase):
                     m.where[ti.name] = (g, ti, Map, p)
             return iq_pack.expert_layout(m, first)
 
-    def test_gate_and_up_must_agree_ud_iq1_s_is_refused(self):
-        self.assertEqual(self.layout("UD-IQ1_S"), "layer 18: gate and up differ in type")
+    def test_mixed_gate_and_up_ud_iq1_s_uses_xs3(self):
+        # Layer 18 has compatible Q8_K gate/up types (IQ1_M=22, IQ2_XXS=16), which xs3 supports.
+        layout, text, n_expert, _total = self.layout("UD-IQ1_S")
+        self.assertEqual(n_expert, 512)
+        self.assertEqual(len(layout), 48)
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("# xestrata native experts xs3:"))
+        self.assertEqual(lines[19].split()[:2], ["18", "22,16"])
 
     def test_q5_0_downs_are_packed_with_their_type_id(self):
         for set_name, n_q5 in (("UD-IQ4_XS", 33), ("UD-Q3_K_XL", 20), ("UD-IQ2_XS", 1), ("UD-Q2_K_XL", 1),

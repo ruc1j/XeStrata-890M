@@ -737,12 +737,14 @@ void Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems)
     external_ = true;
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
+    iqr_cache_.valid = false;
 }
 
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems) {
     if (scratch_ != nullptr && (scratch_ != scratch || scratch_elems_ != scratch_elems)) core::graph_epoch_bump();
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
+    iqr_cache_.valid = false;
 }
 
 bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
@@ -778,6 +780,7 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
         return false;
     }
     scratch_elems_ = scratch_elems;
+    iqr_cache_.valid = false;
     return true;
 }
 
@@ -823,6 +826,30 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                 bool accumulate) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+    // Skinny BF16 outputs (N <= 64, e.g. ssm_alpha/beta and hc_inject) on Intel GPUs bypass oneMKL / oneDNN and run
+    // on XeStrata's own fixed-order kernels (xmx_gemm when aligned, else gemm_rows): oneMKL's split-K accumulation
+    // varies from launch to launch on these shapes and flips greedy/GDN runs (upstream 0f3ae296b).
+    // XESTRATA_SYCL_BF16_DET / STRATA_SYCL_BF16_DET: 0 = library/auto, 1 = Intel N <= 64 (default), 2 = all GPUs/N.
+    static const int det_mode = [] {
+        const char* v = strata::env_get("SYCL_BF16_DET");
+        return v == nullptr || v[0] == '\0' ? 1 : (int) std::strtol(v, nullptr, 10);
+    }();
+    if (det_mode == 2) {
+        training_gemm("bf16", "own", T, N, K);
+        strata::kernels::gemm_rows(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
+        return;
+    }
+    if (det_mode != 0 && N <= 64) {
+        const auto be = core::Runtime::get().stream(stream_).get_device().get_backend();
+        if (be != sycl::backend::ext_oneapi_cuda && be != sycl::backend::ext_oneapi_hip) {
+            training_gemm("bf16", "own", T, N, K);
+            if (strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy))
+                strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
+            else
+                strata::kernels::gemm_rows(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
+            return;
+        }
+    }
     if (!accumulate && bf16_through_f16(X, W, Y, T, N, K, ldy)) {
         training_gemm("bf16", "converted-f16", T, N, K);
         return;
@@ -874,6 +901,7 @@ bool Gemm::iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, Ac
     const int64_t fit = scratch_elems_ / x.cols;
     const int64_t tile = fit >= y.cols ? y.cols : (fit & ~15LL);
     if (!k::xmx_gemm_ok(in, scratch_, out, tile, x.cols, y.ld_elems) || y.cols % 16 != 0) return false;
+    iqr_cache_.valid = false;
     const float* src = x.as_f32();
     auto& q = core::Runtime::get().stream(stream_);
     k::rows16::saturated(q, x.rows * x.cols, in, [=](int64_t i) { return src[i]; });
@@ -885,6 +913,212 @@ bool Gemm::iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, Ac
     // the side stream's next dequant into scratch_ (XESTRATA_DEQUANT_SIDE) waits for these reads and writes of it
     if (side_scratch_) strata::gpu::event_record(side_free_[0], stream_);
     return true;
+}
+
+bool Gemm::iqr_bf16(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, uint16_t* Y_bf16, int64_t T,
+                    int64_t ldy) {
+    namespace k = strata::kernels;
+    if (T <= 0 || w.rows <= 0 || w.cols <= 0) return true;
+    const int64_t N = w.rows;
+    const int64_t K = w.cols;
+    const int64_t ld = ldy > 0 ? ldy : N;
+    if (!scratch_ || scratch_elems_ / K < 16) return false;
+    const bool mma_kind = (w.form.kind == k::iqr::Kind::TrellisMad && w.form.bits >= 2 && w.form.bits <= 7) ||
+                          w.form.kind == k::iqr::Kind::SignedI8;
+    const bool g256 = (w.form.scale == k::iqr::ScaleKind::U8Group256RowBf16);
+    if (prefill_fp32_ref_enabled() || !mma_kind || T < 2 || (K % k::iqr::kBlockK) != 0 ||
+        (g256 && (K % 256) != 0) || !k::iqr::mma_usable(stream_)) {
+        return false;
+    }
+    const size_t scr_bytes = static_cast<size_t>(scratch_elems_) * sizeof(uint16_t);
+    const int64_t ngrp = K / (g256 ? 256 : k::iqr::kBlockK);
+    const size_t per_row_bytes = static_cast<size_t>(K) + static_cast<size_t>(ngrp) * sizeof(float);
+    if (scr_bytes <= 512u || per_row_bytes == 0u) return false;
+    const int64_t max_rows = std::max<int64_t>(1, static_cast<int64_t>((scr_bytes - 512u) / per_row_bytes));
+    const auto sm = g256 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+    auto* scr_u8 = reinterpret_cast<uint8_t*>(scratch_);
+    if (T <= max_rows) {
+        auto* xq = reinterpret_cast<int8_t*>(scr_u8);
+        const size_t xq_bytes = k::iqr::align256(static_cast<size_t>(T) * static_cast<size_t>(K));
+        auto* xs = reinterpret_cast<float*>(scr_u8 + xq_bytes);
+        const bool hit = iqr_cache_.valid && iqr_cache_.x == X_f16 && iqr_cache_.T == T && iqr_cache_.K == K &&
+                         iqr_cache_.rotated == w.form.rotated && iqr_cache_.g256 == g256 &&
+                         iqr_cache_.xq == xq && iqr_cache_.xs == xs;
+        if (!hit) {
+            k::iqr::had_quant_act_i8_f16(X_f16, K, static_cast<int>(T), static_cast<int>(K), xq, xs, sm,
+                                         stream_, w.form.rotated);
+            iqr_cache_ = {X_f16, T, K, w.form.rotated, g256, xq, xs, true};
+        }
+        k::iqr::gemm_bf16(w, xq, xs, static_cast<int>(T), Y_bf16, ld, stream_);
+        return true;
+    }
+    iqr_cache_.valid = false;
+    for (int64_t t0 = 0; t0 < T; t0 += max_rows) {
+        const int64_t nt = std::min(max_rows, T - t0);
+        auto* xq = reinterpret_cast<int8_t*>(scr_u8);
+        const size_t xq_bytes = k::iqr::align256(static_cast<size_t>(nt) * static_cast<size_t>(K));
+        auto* xs = reinterpret_cast<float*>(scr_u8 + xq_bytes);
+        k::iqr::had_quant_act_i8_f16(X_f16 + t0 * K, K, static_cast<int>(nt), static_cast<int>(K), xq, xs, sm,
+                                     stream_, w.form.rotated);
+        k::iqr::gemm_bf16(w, xq, xs, static_cast<int>(nt), Y_bf16 + t0 * ld, ld, stream_);
+    }
+    return true;
+}
+
+bool Gemm::iqr_pair(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w0,
+                    const strata::kernels::iqr::WeightDev& w1, void* Y0, int64_t ldy0, int out_kind0, void* Y1,
+                    int64_t ldy1, int out_kind1, int64_t T) {
+    namespace k = strata::kernels;
+    if (T <= 0 || w0.rows <= 0 || w1.rows <= 0 || w0.cols <= 0) return true;
+    if (w0.cols != w1.cols || w0.form.rotated != w1.form.rotated ||
+        w0.form.has_256_group() != w1.form.has_256_group() || out_kind0 < 0 || out_kind0 > 2 || out_kind1 < 0 ||
+        out_kind1 > 2 || !Y0 || !Y1) {
+        return false;
+    }
+    const int64_t K = w0.cols;
+    const int64_t ld0 = ldy0 > 0 ? ldy0 : w0.rows;
+    const int64_t ld1 = ldy1 > 0 ? ldy1 : w1.rows;
+    if (!scratch_ || scratch_elems_ / K < 16) return false;
+    auto is_mma_kind = [](const k::iqr::WeightDev& w) noexcept {
+        return (w.form.kind == k::iqr::Kind::TrellisMad && w.form.bits >= 2 && w.form.bits <= 7) ||
+               w.form.kind == k::iqr::Kind::SignedI8;
+    };
+    const bool g256 = w0.form.has_256_group();
+    if (prefill_fp32_ref_enabled() || !is_mma_kind(w0) || !is_mma_kind(w1) || T < 2 || (K % k::iqr::kBlockK) != 0 ||
+        (g256 && (K % 256) != 0) || !k::iqr::mma_usable(stream_)) {
+        return false;
+    }
+    const size_t scr_bytes = static_cast<size_t>(scratch_elems_) * sizeof(uint16_t);
+    const int64_t ngrp = K / (g256 ? 256 : k::iqr::kBlockK);
+    const size_t per_row_bytes = static_cast<size_t>(K) + static_cast<size_t>(ngrp) * sizeof(float);
+    if (scr_bytes <= 512u || per_row_bytes == 0u) return false;
+    const int64_t max_rows = std::max<int64_t>(1, static_cast<int64_t>((scr_bytes - 512u) / per_row_bytes));
+    const auto sm = g256 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+    auto* scr_u8 = reinterpret_cast<uint8_t*>(scratch_);
+    if (T <= max_rows) {
+        auto* xq = reinterpret_cast<int8_t*>(scr_u8);
+        const size_t xq_bytes = k::iqr::align256(static_cast<size_t>(T) * static_cast<size_t>(K));
+        auto* xs = reinterpret_cast<float*>(scr_u8 + xq_bytes);
+        const bool hit = iqr_cache_.valid && iqr_cache_.x == X_f16 && iqr_cache_.T == T && iqr_cache_.K == K &&
+                         iqr_cache_.rotated == w0.form.rotated && iqr_cache_.g256 == g256 &&
+                         iqr_cache_.xq == xq && iqr_cache_.xs == xs;
+        if (!hit) {
+            k::iqr::had_quant_act_i8_f16(X_f16, K, static_cast<int>(T), static_cast<int>(K), xq, xs, sm, stream_,
+                                         w0.form.rotated);
+            iqr_cache_ = {X_f16, T, K, w0.form.rotated, g256, xq, xs, true};
+        }
+        k::iqr::gemm_pair_ex(w0, w1, xq, xs, static_cast<int>(T), Y0, ld0, out_kind0, Y1, ld1, out_kind1, stream_);
+        return true;
+    }
+    iqr_cache_.valid = false;
+    const size_t e0 = (out_kind0 == 0) ? sizeof(float) : sizeof(uint16_t);
+    const size_t e1 = (out_kind1 == 0) ? sizeof(float) : sizeof(uint16_t);
+    for (int64_t t0 = 0; t0 < T; t0 += max_rows) {
+        const int64_t nt = std::min(max_rows, T - t0);
+        auto* xq = reinterpret_cast<int8_t*>(scr_u8);
+        const size_t xq_bytes = k::iqr::align256(static_cast<size_t>(nt) * static_cast<size_t>(K));
+        auto* xs = reinterpret_cast<float*>(scr_u8 + xq_bytes);
+        k::iqr::had_quant_act_i8_f16(X_f16 + t0 * K, K, static_cast<int>(nt), static_cast<int>(K), xq, xs, sm,
+                                     stream_, w0.form.rotated);
+        void* y0_s = static_cast<uint8_t*>(Y0) + static_cast<size_t>(t0) * static_cast<size_t>(ld0) * e0;
+        void* y1_s = static_cast<uint8_t*>(Y1) + static_cast<size_t>(t0) * static_cast<size_t>(ld1) * e1;
+        k::iqr::gemm_pair_ex(w0, w1, xq, xs, static_cast<int>(nt), y0_s, ld0, out_kind0, y1_s, ld1, out_kind1,
+                             stream_);
+    }
+    return true;
+}
+
+void Gemm::iqr(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, float* Y, int64_t T, int64_t ldy) {
+    namespace k = strata::kernels;
+    if (T <= 0 || w.rows <= 0 || w.cols <= 0) return;
+    const int64_t N = w.rows;
+    const int64_t K = w.cols;
+    const int64_t ld = ldy > 0 ? ldy : N;
+    if (!scratch_ || scratch_elems_ / K < 16)
+        throw std::runtime_error("Gemm::iqr: dequant scratch too small for weight width");
+
+    // Fast path: 3-GPU INT8 matrix-engine path (Intel XMX, AMD WMMA, NVIDIA sm_80+ mma_s8) directly on compressed
+    // TrellisMad / SignedI8 weights, skipping FP16 weight dequantization and doubling peak matrix throughput.
+    const bool mma_kind = (w.form.kind == k::iqr::Kind::TrellisMad && w.form.bits >= 2 && w.form.bits <= 7) ||
+                          w.form.kind == k::iqr::Kind::SignedI8;
+    const bool g256 = (w.form.scale == k::iqr::ScaleKind::U8Group256RowBf16);
+    if (!prefill_fp32_ref_enabled() && mma_kind && T >= 2 && (K % k::iqr::kBlockK) == 0 &&
+        (!g256 || (K % 256) == 0) && k::iqr::mma_usable(stream_)) {
+        const size_t scr_bytes = static_cast<size_t>(scratch_elems_) * sizeof(uint16_t);
+        const int64_t ngrp = K / (g256 ? 256 : k::iqr::kBlockK);
+        const size_t per_row_bytes = static_cast<size_t>(K) + static_cast<size_t>(ngrp) * sizeof(float);
+        if (scr_bytes > 512u && per_row_bytes > 0u) {
+            const int64_t max_rows = std::max<int64_t>(1, static_cast<int64_t>((scr_bytes - 512u) / per_row_bytes));
+            const auto sm = g256 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+            auto* scr_u8 = reinterpret_cast<uint8_t*>(scratch_);
+            if (T <= max_rows) {
+                auto* xq = reinterpret_cast<int8_t*>(scr_u8);
+                const size_t xq_bytes = k::iqr::align256(static_cast<size_t>(T) * static_cast<size_t>(K));
+                auto* xs = reinterpret_cast<float*>(scr_u8 + xq_bytes);
+                const bool hit = iqr_cache_.valid && iqr_cache_.x == X_f16 && iqr_cache_.T == T && iqr_cache_.K == K &&
+                                 iqr_cache_.rotated == w.form.rotated && iqr_cache_.g256 == g256 &&
+                                 iqr_cache_.xq == xq && iqr_cache_.xs == xs;
+                if (!hit) {
+                    k::iqr::had_quant_act_i8_f16(X_f16, K, static_cast<int>(T), static_cast<int>(K), xq, xs, sm,
+                                                 stream_, w.form.rotated);
+                    iqr_cache_ = {X_f16, T, K, w.form.rotated, g256, xq, xs, true};
+                }
+                k::iqr::gemm(w, xq, xs, static_cast<int>(T), Y, ld, stream_);
+                return;
+            }
+            iqr_cache_.valid = false;
+            for (int64_t t0 = 0; t0 < T; t0 += max_rows) {
+                const int64_t nt = std::min(max_rows, T - t0);
+                auto* xq = reinterpret_cast<int8_t*>(scr_u8);
+                const size_t xq_bytes = k::iqr::align256(static_cast<size_t>(nt) * static_cast<size_t>(K));
+                auto* xs = reinterpret_cast<float*>(scr_u8 + xq_bytes);
+                k::iqr::had_quant_act_i8_f16(X_f16 + t0 * K, K, static_cast<int>(nt), static_cast<int>(K), xq, xs, sm,
+                                             stream_, w.form.rotated);
+                k::iqr::gemm(w, xq, xs, static_cast<int>(nt), Y + t0 * ld, ld, stream_);
+            }
+            return;
+        }
+    }
+    iqr_cache_.valid = false;
+
+    const bool rotated = w.form.rotated;
+    const int64_t fit = scratch_elems_ / K;
+    const int64_t tile = (w.form.kind == k::iqr::Kind::SignedI8)
+                             ? std::min(N, fit)
+                             : std::min(N, (fit / 16) * 16);
+    if (tile <= 0) throw std::runtime_error("Gemm::iqr: dequant scratch cannot hold one weight tile");
+
+    if (!rotated) {
+        for (int64_t n0 = 0; n0 < N; n0 += tile) {
+            const int64_t nr = std::min(tile, N - n0);
+            k::rad_ops::iqr_dequant_f16(w, n0, nr, scratch_, stream_, /*unrotated=*/true);
+            f16(X_f16, scratch_, Y + n0, T, nr, K, ld);
+        }
+        return;
+    }
+
+    constexpr int64_t kXSliceElems = 16ll << 20;
+    const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
+    const int64_t want_x = x_rows * K;
+    if (tc_x_elems_ < want_x) {
+        if (tc_x_) {
+            strata::gpu::stream_sync(stream_);
+            core::graph_epoch_bump();
+            strata::gpu::free(tc_x_);
+        }
+        tc_x_ = static_cast<uint16_t*>(strata::gpu::alloc_device((size_t) want_x * sizeof(uint16_t)));
+        tc_x_elems_ = tc_x_ ? want_x : 0;
+        if (!tc_x_) throw std::runtime_error("Gemm::iqr: failed to allocate rotated FP16 activation scratch");
+    }
+    for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
+        const int64_t nt = std::min(x_rows, T - t0);
+        k::rad_ops::fwht_f16_from_f16(X_f16 + t0 * K, K, (int) nt, (int) K, tc_x_, stream_);
+        for (int64_t n0 = 0; n0 < N; n0 += tile) {
+            const int64_t nr = std::min(tile, N - n0);
+            k::rad_ops::iqr_dequant_f16(w, n0, nr, scratch_, stream_, /*unrotated=*/false);
+            f16(tc_x_, scratch_, Y + t0 * ld + n0, nt, nr, K, ld);
+        }
+    }
 }
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -1587,18 +1821,25 @@ bool Gemm::llm_fp8(void* stream, bool dense) {
 // products (the shared experts, N 512 and 640) were slower in W8A8 from 4096 rows on the B70 (0.21 -> 0.28 ms at
 // 8192 rows), so native_llm takes only N >= 1024; below 1024 rows the weight's conversion outweighs the product
 // (the B70's attn_qkv at 512 rows: 0.74 native, 0.73 W8A8 with BF16 out, more with FP32's).
-bool Gemm::w8a8(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
-                int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, void* stream) {
+bool Gemm::w8a8_ex(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
+                   int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, bool x_prepared, bool w_prepared,
+                   const int8_t* X_row, const int8_t* W_row, void* stream) {
     if (T <= 0 || N <= 0) return false;
     auto* y16 = static_cast<uint16_t*>(Y);
     auto* y32 = static_cast<int32_t*>(Y);
-    if (bf16_out && w8_fused(stream) && strata::kernels::i8_gemm_bf16(X, sx, W, sw, bias, y16, T, N, K, ldy, stream)) {
+    if (bf16_out && w8_fused(stream) &&
+        strata::kernels::i8_gemm_bf16_ex(X, sx, W, sw, bias, y16, T, N, K, ldy, x_prepared, w_prepared, stream)) {
         training_gemm("w8a8", "fused", T, N, K);
         return true;
     }
     training_gemm("w8a8", "i8-sums", T, N, K);
-    i8(X, W, y32, T, N, K, ldy, stream);
+    i8(X_row != nullptr ? X_row : X, W_row != nullptr ? W_row : W, y32, T, N, K, ldy, stream);
     return false;
+}
+
+bool Gemm::w8a8(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
+                int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, void* stream) {
+    return w8a8_ex(X, sx, W, sw, bias, Y, T, N, K, ldy, bf16_out, false, false, X, W, stream);
 }
 
 bool Gemm::f16_groups(const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y, const int32_t* bounds, int G,
@@ -1733,6 +1974,7 @@ template<class F> void Gemm::with_f16(int ggml_type, const void* W_blocks, int64
         prod(static_cast<const uint16_t*>(W_blocks), 0, N);
         return;
     }
+    iqr_cache_.valid = false;
     uint16_t* buf = scratch_;
     int64_t cap_elems = scratch_elems_;
     if (N * K > cap_elems) {
@@ -1819,6 +2061,7 @@ bool Gemm::native_w8a8(const uint16_t* X, int ggml_type, const void* W_blocks, f
             if (rows <= 0) return false;
             // XESTRATA_DEQUANT_SIDE's side stream may be dequantizing into the scratch: wait for it (the serial form)
             if (side_scratch_) strata::gpu::stream_sync(side_stream_);
+            iqr_cache_.valid = false;
             for (int64_t r0 = 0; r0 < N; r0 += rows) {
                 const int64_t n = std::min(rows, N - r0);
                 strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
@@ -1837,7 +2080,7 @@ bool Gemm::native_w8a8(const uint16_t* X, int ggml_type, const void* W_blocks, f
 bool Gemm::native_w8a8_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y_bf16, int64_t T,
                             int64_t N, int64_t K, int64_t ldy) {
     if (ldy <= 0) ldy = N;
-    const bool try_fused = w8_fused(stream_);
+    const bool try_fused = w8_fused(stream_) && strata::kernels::i8_gemm_takes(T, N, K, ldy, stream_);
     const bool can_fallback = i8_usable(stream_);
     if (!try_fused && !can_fallback) return false;
     // Allocate int32 fallback buffer inside the same AuxW8Fp8Scratch grant only when needed so Y_bf16 is never
@@ -1854,6 +2097,7 @@ bool Gemm::native_w8a8_bf16(const uint16_t* X, int ggml_type, const void* W_bloc
             int64_t rows = std::min(N, K > 0 ? (scratch_elems_ / K / 16 * 16) : 0);
             if (rows <= 0 && K > 0) rows = std::min(N, scratch_elems_ / K);
             if (rows <= 0) return false;
+            iqr_cache_.valid = false;
             for (int64_t r0 = 0; r0 < N; r0 += rows) {
                 const int64_t n = std::min(rows, N - r0);
                 strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
@@ -1916,6 +2160,7 @@ bool Gemm::native_fp8(const uint16_t* X, int ggml_type, const void* W_blocks, vo
         int64_t rows = std::min(N, K > 0 ? (scratch_elems_ / K / 16 * 16) : 0);
         if (rows <= 0 && K > 0) rows = std::min(N, scratch_elems_ / K);
         if (rows <= 0) return false;
+        iqr_cache_.valid = false;
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = std::min(rows, N - r0);
             strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);

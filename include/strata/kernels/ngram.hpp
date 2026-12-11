@@ -31,6 +31,10 @@
 #include <string>
 #include <vector>
 
+namespace strata {
+class GgufFile;
+}
+
 namespace strata::kernels {
 
 // ---- geometry: the model's (the compiled shape's), every other value confirmed against the artifact
@@ -56,13 +60,15 @@ inline constexpr int PLE_ROW_BYTES_FP8 = PLE_HEAD_DIM;                   // 160:
 inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: a Q5_1 row (a Q5_K_M finetune)
 inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;     // 170: a Q8_0 row (UD-Q6_K_XL, Swift-1.5 Q4_K_L)
 inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;             // 320: a BF16 row, two bytes a value
+inline constexpr int PLE_ROW_BYTES_Q2_0_128 = (128 / 64) * 18;           // 36: a 128-value Q2_0 row (Qwen4-35B-A3B)
 inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;             // the widest row any format in `ple_formats()` has
 
 /// THE FORMATS OF THE TABLE, ONE ROW EACH. A table type is one entry here (its GGUF type name, the bytes of one
 /// 160-value row, how to turn a row into floats) and nothing else: `PleTable::open`, `format()`, the reader's row size,
 /// the error string and the buffers' size all read this list, so a new format cannot be in one switch and missing from
-/// another. A row is always `PLE_HEAD_DIM` = 160 values = 5 blocks of 32 for the block formats.
-enum class PleFormat : uint8_t { IQ4_NL, Q5_0, F8_E4M3, Q5_1, Q8_0, Q4_0, BF16 };
+/// another. A row is `PLE_HEAD_DIM` = 160 values (5 blocks of 32) for Flash-Next, or 128 values (4 blocks of 32 / 2
+/// blocks of 64 for Q2_0) for Qwen4-35B-A3B.
+enum class PleFormat : uint8_t { IQ4_NL, Q5_0, F8_E4M3, Q5_1, Q8_0, Q4_0, BF16, Q2_0 };
 
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding): seven entries, kept in reading order
 struct PleFormatInfo {
@@ -99,8 +105,13 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos_token_id = PLE_EOS_TOKEN_ID;
+    int32_t image_token_id = 248056;
 };
 PleConsts ple_artifact_consts();
+/// Reads `qwen4exp.ple.*` constants from a model GGUF; returns false (leaving `out` at `ple_artifact_consts()`)
+/// if the file omits them, or fills `err` on malformed arrays.
+bool ple_consts_from_gguf(const strata::GgufFile& g, PleConsts& out, std::string& err);
 
 /// The hash constants a model file carries in its own metadata (`<arch>.ple.layer_multipliers`, `.head_vocab_sizes`,
 /// `.head_offsets`), checked: NGRAM_SIZE multipliers, PLE_N_HEADS vocabulary sizes (none zero) and offsets, every head's
@@ -201,6 +212,11 @@ public:
     /// the table: scale 0 and code 8 everywhere, which decode to the +0.0f gather_batch writes) for ple_iq4nl_dequant
     /// on the device.  False (nothing written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.
     bool gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
+    /// STRATA_PLE_COMPACT (all formats, Mmap and Direct): whether raw-row gather + device ple_dequant is supported.
+    bool can_gather_raw() const;
+    /// Gather raw quantized bytes (n_tokens x 16 rows of row_bytes()) for ple_dequant on the device. Out-of-range
+    /// row indices receive a format-specific canonical zero block that decodes to +0.0f.
+    bool gather_raw(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err);
     /// Direct mode: one token's 16 rows read ahead while the GPU is busy (the MTP drafts the next window's tokens);
     /// `gather_batch` takes them when its rows are the ones read ahead, in order.  Elsewhere a no-op.
     void prefetch_rows(const uint32_t* rows16);
@@ -223,10 +239,17 @@ public:
     /// RAM counts as available.  False when the table was not locked (upstream 587a47443, #4518).
     bool unlock();
     uint64_t rows() const;
+    /// Values per head row (160 for Flash-Next, 128 for Qwen4-35B-A3B).
+    int head_dim() const;
+    /// Bytes per head row in the open table.
+    uint32_t row_bytes() const;
     /// Bytes of the whole table (rows x row bytes) while open; 0 when closed (the residency policy sizes it).
     uint64_t table_bytes() const;
     /// "IQ4_NL" or "F8_E4M3" (a GGUF from tools/ple_fp8_pack.py: type I8, strata.ple.format = f8_e4m3).
     const char* format() const;
+    PleFormat format_id() const;
+    /// Table-wide scale for F8_E4M3 (1.0f for all other formats).
+    float fp8_scale() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
     /// occupy `out[h*160, (h+1)*160)`, which is what `ggml_get_rows` does and what makes the result a plain

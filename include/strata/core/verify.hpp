@@ -63,6 +63,7 @@ struct VerifyHits {
 };
 
 class Verifier;
+class MixLoader;
 
 /// LAYER SPLIT: what a stage asks of the stage after it.  Everything that crosses a stage boundary of the windows
 /// goes through here: the split point's rows, the requests' control (windows, commits, sampling settings) and the
@@ -87,19 +88,13 @@ public:
     virtual bool commit_slot_prefixes(const int* keep, std::string& err) = 0;
     virtual bool wait_commit(std::string& err) = 0;
     virtual void set_sampling(const strata::kernels::SamplerParams& sp) = 0;
+    virtual void set_bonus_sampling(const strata::kernels::SamplerParams* sp) { (void) sp; }
     virtual void set_draft_dists(const strata::spec::DraftDist* dists, int n) { (void) dists; (void) n; }
     virtual void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) = 0;
     /// A slot's reply tail for its penalty window and its own logit bias (same process: the pointer is copied).
     virtual void set_slot_history(int slot, const int32_t* tail, int64_t n) = 0;
     virtual bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) = 0;
     virtual void set_head_sampling(bool on) = 0;
-    /// Verifier::set_loop_request and set_loop_cd_in_thinking of the next stage (a stage that is not in this process
-    /// keeps the adapter's start-up values)
-    virtual bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) {
-        (void) passes; (void) cd_omega; (void) cd_thinking; (void) in_thinking; (void) err;
-        return true;
-    }
-    virtual void set_loop_cd_in_thinking(bool in_thinking) { (void) in_thinking; }
     virtual bool set_logit_bias(const std::vector<float>& bias, std::string& err) = 0;
     virtual bool set_stop_ids(const std::vector<int32_t>& ids, std::string& err) = 0;
     /// The grammar's allowed tokens for the next window's T rows (host bitmask rows), uploaded on the last stage's
@@ -107,6 +102,9 @@ public:
     virtual bool set_allowed(const uint32_t* rows, int T, std::string& err) = 0;
     /// STRATA_ROUTE_PRIOR on or off for the next windows on every stage (off: the router's exact routing).
     virtual bool set_route_prior(bool on, std::string& err) = 0;
+    /// Per-request Looped adapter configuration (propagated to every stage).
+    virtual bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) = 0;
+    virtual void set_loop_cd_in_thinking(bool in_thinking) = 0;
     /// Same process: the penalty rows the last stage's head reads, a buffer the engine fills before every window.
     virtual void set_history(const int32_t* history, int history_len) = 0;
     /// Same process: the drafter's q rows for the next window (Verifier::set_spec_q).
@@ -146,17 +144,18 @@ public:
     bool commit_slot_prefixes(const int* keep, std::string& err) override;
     bool wait_commit(std::string& err) override;
     void set_sampling(const strata::kernels::SamplerParams& sp) override;
+    void set_bonus_sampling(const strata::kernels::SamplerParams* sp) override;
     void set_draft_dists(const strata::spec::DraftDist* dists, int n) override;
     void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) override;
     void set_slot_history(int slot, const int32_t* tail, int64_t n) override;
     bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) override;
     void set_head_sampling(bool on) override;
-    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) override;
-    void set_loop_cd_in_thinking(bool in_thinking) override;
     bool set_logit_bias(const std::vector<float>& bias, std::string& err) override;
     bool set_stop_ids(const std::vector<int32_t>& ids, std::string& err) override;
     bool set_allowed(const uint32_t* rows, int T, std::string& err) override;
     bool set_route_prior(bool on, std::string& err) override;
+    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) override;
+    void set_loop_cd_in_thinking(bool in_thinking) override;
     void set_history(const int32_t* history, int history_len) override;
     void set_spec_q(const int32_t* q, int n_q) override;
     void set_spec_proposal(const int32_t* q, int n_q) override;
@@ -199,6 +198,9 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Attach a MIX1 loader so verify dispatches dense IQR projections, head, and routed MoE through MixLoader.
+    void set_mix_loader(MixLoader* loader) { mix_loader_ = loader; }
+
     /// Whether this verifier can run parallel ancestor-mask speculative tree verification (omega mode).
     bool tree_verify_supported() const;
     /// Parallel verify of a multi-branch / multi-level speculative tree with ancestor masks; writes argmax per node.
@@ -219,6 +221,10 @@ public:
     bool evict_windows_for(int keep_t, int& evicted_count, std::string& err);
     /// Drop every captured single-request window graph; each size captures again on its next use (#5188).
     bool drop_window_graphs(int& dropped, std::string& err);
+    /// Drop all captured verify/commit/bypass/batch graphs (Tier 3 USM KV pointer reallocation).
+    void drop_all_graphs();
+    /// Syncs updated host slot offsets into `win_`'s `slot_off_d_` without dropping graphs.
+    bool sync_slot_offsets(const uint64_t* host_off, int64_t count);
     void set_no_window_eviction(bool on) { no_window_eviction_ = on; }
     /// Watchdog-safe soft release of this stage's and downstream stages' GPU waits (WINDOW_REDO).
     void release_gpu_waits();
@@ -242,7 +248,21 @@ public:
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         sampling_.allowed = allowed_on_ ? allowed_device_ : nullptr;
         draft_dists_n_ = 0;
+        bonus_sampling_on_ = false;
         if (next_) next_->set_sampling(sp);
+    }
+    /// Separate sampling parameters for the bonus row (row T - 1) when a phase trigger token sits at window[T - 1].
+    /// Consumed by the next verify `run()` / `pl_finish()`, or cleared by `set_sampling()` / `set_bonus_sampling(nullptr)`.
+    void set_bonus_sampling(const strata::kernels::SamplerParams* sp) {
+        if (sp != nullptr) {
+            bonus_sampling_ = *sp;
+            bonus_sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+            bonus_sampling_.allowed = nullptr;
+            bonus_sampling_on_ = true;
+        } else {
+            bonus_sampling_on_ = false;
+        }
+        if (next_) next_->set_bonus_sampling(sp);
     }
     /// Bind top-K draft distributions for the next sampled verify window (Traversal Verification / RRS).
     /// Consumed by the next sampled `run()` / `run_tree()` / `pl_finish()`; pass `(nullptr, 0)` to clear.
@@ -268,6 +288,11 @@ public:
     // STRATA_ROUTE_PRIOR for the next windows (a request's route_prior=0|1): off is the router's exact routing.  The kernel
     // reads lambda from the device, so the captured windows stay as they are.  A no-op without STRATA_ROUTE_PRIOR.
     bool set_route_prior(bool on, std::string& err);
+    /// Per-request Looped adapter configuration (propagated to every stage): `passes == 1` switches to a lazily-captured
+    /// single-pass bypass graph bank; `passes >= 2` runs the looped graphs with live per-token LoopCD / dual-coda flags.
+    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err);
+    /// Update committed `<think>` / sticky-`</think>` tracking state on every stage without changing `passes`.
+    void set_loop_cd_in_thinking(bool in_thinking);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -355,6 +380,26 @@ public:
     const float* tap_dev() const { return tap_dev_; }
     int n_taps() const { return (int) tap_layers_.size(); }
 
+    /// The DFly2-KV drafter's QSA selection taps: selected KV cell indices (`sel_`) of these QSA layers,
+    /// captured for every window row into `[n_layers][max_t][cap]`. Set before `init`.
+    void set_qsa_sel_taps(const std::vector<int>& layers) { qsa_sel_req_ = layers; }
+    void qsa_sel_taps_off();
+    int n_qsa_sel_taps() const { return (int) qsa_sel_layers_.size(); }
+    int64_t qsa_sel_cap() const { return cap_; }
+    const int32_t* qsa_sel_tap_row_dev(int slot, int row) const {
+        if (qsa_sel_tap_ == nullptr || slot < 0 || slot >= (int) qsa_sel_layers_.size() || row < 0 || row >= max_t_)
+            return nullptr;
+        return qsa_sel_tap_ + ((size_t) slot * (size_t) max_t_ + (size_t) row) * (size_t) cap_;
+    }
+    const int32_t* step_row_dev(int row) const {
+        if (step_ == nullptr || row < 0 || row >= max_t_) return nullptr;
+        return step_ + (size_t) row * (size_t) strata::kernels::kStepCount;
+    }
+    const float* head_mixed_row_dev(int row) const {
+        if (head_mixed_ == nullptr || g_ == nullptr || row < 0 || row >= max_t_) return nullptr;
+        return head_mixed_ + (size_t) row * (size_t) g_->n_embd;
+    }
+
     /// The rows the hand-off buffers of `set_stage` hold (0: kVerifyNarrowT, the default).  STRATA_PIPED_MTP's groups write
     /// their slots' token and proposal rows at hbase = group * rows-per-group, past kVerifyNarrowT with enough slots.
     void set_handoff_rows(int rows) { handoff_rows_ = rows; }
@@ -369,15 +414,6 @@ public:
     /// The previous stage in this process wrote rows [row0, row0 + n) of its hand-off `from`: they become this stage's
     /// (copied into its own hand-off when it has one: a stage on another GPU).  InProcessStage::rows.
     void accept_rows(const float* from, int row0, int n);
-
-    /// The Looped adapter's choices for the request that follows (upstream 0703867d1), handed on to every later stage.
-    /// `passes == 1` runs the stock single pass: no extra core passes, no workspace, mixer, LoRA or LoopCD (the window
-    /// and commit graphs captured for the other schedule are dropped and captured again as they are needed).
-    /// `passes >= 2` runs the loaded passes with LoopCD-Hidden's weight per token: `cd_omega`, or with `cd_thinking`
-    /// only inside a <think> span, whose state at the next window's first token is `in_thinking`.
-    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err);
-    /// The <think> state at the next window's first token, on this stage and the later ones.
-    void set_loop_cd_in_thinking(bool in_thinking);
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
@@ -624,6 +660,8 @@ private:
         s.temperature = 0.0f;
         return s;
     }();   ///< greedy by default; per-request via set_sampling
+    strata::kernels::SamplerParams bonus_sampling_{};
+    bool bonus_sampling_on_ = false;
     const int32_t* hist_d_ = nullptr;   ///< penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
     const int32_t* spec_q_ = nullptr;   ///< set_spec_q: the drafter's q rows for the next window (host)
@@ -723,6 +761,9 @@ private:
     std::vector<int> tap_req_, tap_layers_;   ///< set_taps: the DFlash2 drafter's tap layers (this stage's share)
     std::vector<int> tap_slot_;          ///< layer -> its tap index (-1: not tapped)
     float* tap_dev_ = nullptr;           ///< [max_t][ntap][n_embd], the window's taps (null: none)
+    std::vector<int> qsa_sel_req_, qsa_sel_layers_;  ///< set_qsa_sel_taps: DFly2-KV target QSA layers
+    std::vector<int> qsa_sel_slot_;      ///< layer -> its qsa_sel_tap slot (-1: not tapped)
+    int32_t* qsa_sel_tap_ = nullptr;     ///< [n_qsa_sel][max_t][cap], selected KV indices per window row
     int handoff_rows_ = 0;               ///< set_handoff_rows (0: kVerifyNarrowT)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
@@ -730,8 +771,13 @@ private:
     InProcessStage local_next_;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err, bool defer = false);   ///< defer: commit_def_exec_
+    bool record_commit(std::string& err, bool defer = false);
+    void switch_to_eager(const char* stage, const std::string& reason);
     bool record_window(int T, strata::gpu::Stream cs, std::string& err);
     KvSplitDecode kv_split_;
+    bool eager_graph_ = false;
+    bool eager_kv_split_ = false;
+    bool eager_fallback_logged_ = false;
     PoolMultiFn eager_pool_ = nullptr;
     void* eager_user_ = nullptr;
     static constexpr int kProfPer = 33;              // stamps per layer (32 left the hc-read second half's up-stamp
@@ -771,6 +817,7 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
+    MixLoader* mix_loader_ = nullptr;
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
@@ -802,6 +849,31 @@ private:
     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another (#3702)
     std::vector<strata::gpu::Graph*> segs_[strata::kernels::kWindowMaxT + 1];
     std::vector<strata::gpu::Graph*>* seg_out_ = nullptr;   // the segments of the window being captured
+    // Per-request loop_passes == 1 stock single-pass bypass graph bank (swapped in by select_loop_bypass).
+    struct LoopBypassBank {
+        strata::gpu::Graph* exec[strata::kernels::kWindowMaxT + 1] = {};
+        strata::gpu::Graph* exec_res[strata::kernels::kWindowMaxT + 1] = {};
+        int8_t exec_tw[strata::kernels::kWindowMaxT + 1] = {};
+        int8_t exec_res_tw[strata::kernels::kWindowMaxT + 1] = {};
+        std::vector<strata::gpu::Graph*> segs[strata::kernels::kWindowMaxT + 1];
+        int groups[strata::kernels::kWindowMaxT + 1] = {};
+        strata::gpu::Graph* commit_exec = nullptr;
+        LoopBypassBank() {
+            std::fill_n(exec_tw, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+            std::fill_n(exec_res_tw, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+        }
+    };
+    LoopBypassBank bypass_bank_;
+    bool bypass_loaded_ = false;
+    void select_loop_bypass(bool bypass);
+    // Per-request LoopCD-Hidden / dual-coda per-token flag state (read via mapped staging inside captured graphs).
+    bool loop_req_set_ = false;
+    float loop_cd_omega_ = 0.0f;
+    bool loop_cd_thinking_ = false;
+    bool loop_cd_in_thinking_ = false;
+    float* h_cd_omega_ = nullptr;
+    float* m_cd_omega_ = nullptr;
+    void stage_loop_cd_omega(int T, const int32_t* tokens);
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
@@ -809,6 +881,7 @@ private:
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
+    uint32_t* h_ple_flag_ = nullptr; uint32_t* m_ple_flag_ = nullptr;   // MIX1 resident late-PLE signal
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     strata::kernels::SampleCandidates* h_cand_ = nullptr;       // mapped: T filtered candidate rows (traversal)
     strata::kernels::SampleCandidates* m_cand_ = nullptr;
@@ -866,15 +939,7 @@ private:
     float* R_m0_ = nullptr;                                   // T * hc * n_embd: pass-0 core output (LoopCD reference)
     float* ab_alpha_ = nullptr;                               // T * ssm_v_heads: alpha projection + LoRA, pre-gate
     float* ab_beta_ = nullptr;                                // T * ssm_v_heads: beta projection + LoRA, pre-gate
-    float* cd_omega_ = nullptr;                               // T: LoopCD-Hidden's weight of each token of the window
-    float* h_cd_omega_ = nullptr;                             // ... its mapped staging (the host's side)
-    float* m_cd_omega_ = nullptr;                             // ... and the device's view of it
-    bool loop_bypass_ = false;           ///< this request runs the stock single pass (set_loop_request, passes == 1)
-    bool loop_req_set_ = false;          ///< set_loop_request was called: its values, not the adapter's start-up ones
-    float loop_cd_omega_ = 0.0f;
-    bool loop_cd_thinking_ = false;
-    bool loop_cd_in_thinking_ = false;   ///< the <think> state at the next window's first token
-    void stage_cd_omega(int T, const int32_t* tokens);   ///< the window's weights into h_cd_omega_
+    float* cd_omega_ = nullptr;                               // T (padded to 4): per-token LoopCD / dual-coda flag
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr;
     int32_t* ids_ = nullptr;
@@ -887,6 +952,8 @@ private:
     float* ple_key_ = nullptr;   ///< the window rows' PLE key and value projections (ple_batch)
     float* ple_val_ = nullptr;   ///< device 1: a one-token window's n_keep (it commits itself)
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
+    int8_t* iqr_moe_xq_ = nullptr;                            // T * n_embd: MIX1 shared->routed MoE pre-quantized x
+    float* iqr_moe_xs_ = nullptr;                             // T * (n_embd / 128)
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     float* redo_hist_ = nullptr;                              // WINDOW_REDO: PLE history snapshot before launch
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;

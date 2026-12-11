@@ -19,6 +19,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from serve import envvars
+
 REPO = "ruc1j/XeStrata-890M"
 RELEASES = f"https://github.com/{REPO}/releases"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"   # drafts and pre-releases are not "latest"
@@ -106,7 +108,7 @@ def is_newer(latest: dict | None, current: str) -> bool:
 
 
 def enabled() -> bool:
-    return os.environ.get("XESTRATA_UPDATE_CHECK", "1").strip() != "0"
+    return (envvars.get("UPDATE_CHECK", "1") or "1").strip() != "0"
 
 
 def error_text(e: Exception) -> str:

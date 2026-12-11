@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-FileCopyrightText: 2026 hiruhiru2005
@@ -161,15 +162,7 @@ inline int signed_bytes(int g, uint32_t m) {
     return get_int_from_table_16(q4, kvalues_iq4nl);
 #else
     const uint32_t u = (uint32_t) q4;
-    const uint32_t lo = (uint32_t) (uint8_t) kvalues_iq4nl[u & 0xFu] |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 8) & 0xFu] << 8) |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 16) & 0xFu] << 16) |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 24) & 0xFu] << 24);
-    const uint32_t hi = (uint32_t) (uint8_t) kvalues_iq4nl[(u >> 4) & 0xFu] |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 12) & 0xFu] << 8) |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 20) & 0xFu] << 16) |
-                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 28) & 0xFu] << 24);
-    return {(int) lo, (int) hi};
+    return {(int) iq4nl_lut4(u & 0x0F0F0F0Fu), (int) iq4nl_lut4((u >> 4) & 0x0F0F0F0Fu)};
 #endif
 }
 // Scatter 4 high bits (b4 & 0xF) to bit 4 of each byte (0x10101010) using only full-rate shifts/masks (zero 32-bit mul).
@@ -2575,7 +2568,8 @@ void dq_q4_k(const void* vx, int64_t ibs, const Out& o, int tid) {
     const block_q4_K* x = (const block_q4_K*) vx + ibs;
     const int il = tid / 8, ir = tid % 8, is = 2 * il;
     const float dall = (float) x->dm[0], dmin = (float) x->dm[1];
-    const uint8_t* q = x->qs + (size_t) (32 * il + 4 * ir);
+    uint32_t q4;
+    std::memcpy(&q4, x->qs + (size_t) (32 * il + 4 * ir), sizeof(q4));
     uint8_t sc, m;
     get_scale_min_k4(is + 0, x->scales, sc, m);
     const float d1 = dall * (float) sc, m1 = dmin * (float) m;
@@ -2583,8 +2577,9 @@ void dq_q4_k(const void* vx, int64_t ibs, const Out& o, int tid) {
     const float d2 = dall * (float) sc, m2 = dmin * (float) m;
     float lo[4], hi[4];
     for (int l = 0; l < 4; ++l) {
-        lo[l] = d1 * (float) (q[l] & 0xF) - m1;
-        hi[l] = d2 * (float) (q[l] >> 4) - m2;
+        const uint8_t qb = (uint8_t) (q4 >> (8 * l));
+        lo[l] = d1 * (float) (qb & 0xF) - m1;
+        hi[l] = d2 * (float) (qb >> 4) - m2;
     }
     o.template put<4>(64 * il + 4 * ir, lo);
     o.template put<4>(64 * il + 4 * ir + 32, hi);
@@ -2612,7 +2607,28 @@ void dq_q5_k_role(const block_q5_K* x, const Out& o, int tt) {
 }
 template<typename Out>
 void dq_q5_k(const void* vx, int64_t ibs, const Out& o, int tid) {
-    for (int tt = tid; tt < 64; tt += 32) dq_q5_k_role((const block_q5_K*) vx + ibs, o, tt);
+    const block_q5_K* x = (const block_q5_K*) vx + ibs;
+    const int il = tid / 8, ir = tid % 8, is = 2 * il;
+    const float dall = (float) x->dm[0], dmin = (float) x->dm[1];
+    uint32_t ql4, qh4;
+    std::memcpy(&ql4, x->qs + (size_t) (32 * il + 4 * ir), sizeof(ql4));
+    std::memcpy(&qh4, x->qh + (size_t) (4 * ir), sizeof(qh4));
+    uint8_t sc, m;
+    get_scale_min_k4(is + 0, x->scales, sc, m);
+    const float d1 = dall * (float) sc, m1 = dmin * (float) m;
+    get_scale_min_k4(is + 1, x->scales, sc, m);
+    const float d2 = dall * (float) sc, m2 = dmin * (float) m;
+    const uint8_t hm0 = (uint8_t) (1u << (2 * il));
+    const uint8_t hm1 = (uint8_t) (hm0 << 1);
+    float lo[4], hi[4];
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t qlb = (uint8_t) (ql4 >> (8 * l));
+        const uint8_t qhb = (uint8_t) (qh4 >> (8 * l));
+        lo[l] = d1 * (float) ((qlb & 0xF) + ((qhb & hm0) ? 16 : 0)) - m1;
+        hi[l] = d2 * (float) ((qlb >> 4) + ((qhb & hm1) ? 16 : 0)) - m2;
+    }
+    o.template put<4>(64 * il + 4 * ir, lo);
+    o.template put<4>(64 * il + 4 * ir + 32, hi);
 }
 template<typename Out>
 void dq_q5_1(const void* vx, int64_t ibs, const Out& o, int tid) {
@@ -4389,6 +4405,19 @@ void embed_rows(const EmbedTable& tb, const int32_t* ids, int64_t token, int64_t
             const float product = (float) (code + bias) * sc[group];
             out[(size_t) t * n + i] = product + (of ? of[group] : 0.0f);
         });
+    } else if (tb.type == EmbedTable::kIqrI8Bf16G128) {
+        require(tb.group_elems == 128 && n % 128 == 0 && tb.scales != nullptr, "embed_rows");
+        const auto* codes = reinterpret_cast<const int8_t*>(tb.rows);
+        const auto* sc16 = reinterpret_cast<const uint16_t*>(tb.scales);
+        const uint64_t row_groups = (uint64_t) (n / 128);
+        e = queue_for(stream).parallel_for(sycl::range<2>((size_t) n_tok, (size_t) n), [=](sycl::id<2> id) {
+            const int64_t t = (int64_t) id[0], i = (int64_t) id[1];
+            const uint64_t row = (uint64_t) (ids ? (int64_t) ids[t] : token);
+            const uint32_t bits = static_cast<uint32_t>(sc16[row * row_groups + (uint64_t) (i >> 7)]) << 16;
+            const float sc = sycl::bit_cast<float>(bits);
+            out[(size_t) t * (size_t) n + (size_t) i] =
+                static_cast<float>(codes[row * (uint64_t) n + (uint64_t) i]) * sc;
+        });
     } else {
         require(n % 256 == 0 && embed_type_supported(tb.type), "embed_rows");
         const int ty = tb.type;
@@ -4402,8 +4431,10 @@ void embed_rows(const EmbedTable& tb, const int32_t* ids, int64_t token, int64_t
     sync_if_needed(stream, e, "embed_rows");
 }
 
-void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream) {
-    require(n_embd % 256 == 0 && is_iq(t), "iq_dequant_gu_f16");
+void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
+                       int up_type) {
+    const int ut = up_type >= 0 ? up_type : t;
+    require(n_embd % 256 == 0 && is_iq(t) && is_iq(ut), "iq_dequant_gu_f16");
     const int64_t per_row = n_embd / 256;
     auto* y = reinterpret_cast<sycl::half*>(dst);
     const int64_t nsb = n_ff * per_row;   // superblocks per matrix, eight a work-group
@@ -4413,15 +4444,17 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
             if (i >= nsb) return;
             const int parity = (int) it.get_group(0);
             const int64_t r = i / per_row, c = i % per_row;
-            dq_dispatch(t, parity ? up : gate, i, ToGlobal<sycl::half>{y + ((2 * r + parity) * per_row + c) * QK_K},
-                                    (int) (it.get_local_id(1) % 32));
+            dq_dispatch(parity ? ut : t, parity ? up : gate, i,
+                        ToGlobal<sycl::half>{y + ((2 * r + parity) * per_row + c) * QK_K},
+                        (int) (it.get_local_id(1) % 32));
         });
     sync_if_needed(stream, e, "iq_dequant_gu_f16");
 }
 
 void iq_dequant_expert_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
-                           int dt, const void* down, uint16_t* d_dst, void* stream) {
-    require(n_embd % 256 == 0 && is_iq(t) && is_iq(dt), "iq_dequant_expert_f16");
+                           int dt, const void* down, uint16_t* d_dst, void* stream, int up_type) {
+    const int ut = up_type >= 0 ? up_type : t;
+    require(n_embd % 256 == 0 && is_iq(t) && is_iq(ut) && is_iq(dt), "iq_dequant_expert_f16");
     const int64_t per_row = n_embd / 256;
     auto* y = reinterpret_cast<sycl::half*>(gu_dst);
     auto* yd = reinterpret_cast<sycl::half*>(d_dst);
@@ -4437,9 +4470,99 @@ void iq_dequant_expert_f16(int t, const void* gate, const void* up, int64_t n_ff
                 return;
             }
             const int64_t r = i / per_row, c = i % per_row;
-            dq_dispatch(t, part ? up : gate, i, ToGlobal<sycl::half>{y + ((2 * r + part) * per_row + c) * QK_K}, lane);
+            dq_dispatch(part ? ut : t, part ? up : gate, i,
+                        ToGlobal<sycl::half>{y + ((2 * r + part) * per_row + c) * QK_K}, lane);
         });
     sync_if_needed(stream, e, "iq_dequant_expert_f16");
+}
+
+namespace {
+struct IqDequantPtrs {
+    const uint8_t* p[kIqDequantBatchMax];
+};
+
+// Static switch avoids dynamic indexing into a by-value kernel parameter array, which causes PTX (CUDA)
+// to spill the entire 256-byte parameter struct into per-thread local memory (~5x slowdown on sm_89).
+inline const uint8_t* pick_dq_ptr(const IqDequantPtrs& ptrs, int ex) noexcept {
+    static_assert(kIqDequantBatchMax == 32, "update switch when kIqDequantBatchMax changes");
+    switch (ex) {
+    case 0: return ptrs.p[0]; case 1: return ptrs.p[1]; case 2: return ptrs.p[2]; case 3: return ptrs.p[3];
+    case 4: return ptrs.p[4]; case 5: return ptrs.p[5]; case 6: return ptrs.p[6]; case 7: return ptrs.p[7];
+    case 8: return ptrs.p[8]; case 9: return ptrs.p[9]; case 10: return ptrs.p[10]; case 11: return ptrs.p[11];
+    case 12: return ptrs.p[12]; case 13: return ptrs.p[13]; case 14: return ptrs.p[14]; case 15: return ptrs.p[15];
+    case 16: return ptrs.p[16]; case 17: return ptrs.p[17]; case 18: return ptrs.p[18]; case 19: return ptrs.p[19];
+    case 20: return ptrs.p[20]; case 21: return ptrs.p[21]; case 22: return ptrs.p[22]; case 23: return ptrs.p[23];
+    case 24: return ptrs.p[24]; case 25: return ptrs.p[25]; case 26: return ptrs.p[26]; case 27: return ptrs.p[27];
+    case 28: return ptrs.p[28]; case 29: return ptrs.p[29]; case 30: return ptrs.p[30]; case 31: return ptrs.p[31];
+    default: return nullptr;
+    }
+}
+}  // namespace
+
+void iq_dequant_experts_f16_batch(int gu_type, int d_type, const uint8_t* const* wtab, int G, size_t up_off,
+                                  size_t down_off, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst, int64_t gu_stride,
+                                  uint16_t* d_dst, int64_t d_stride, const int32_t* bounds, void* stream) {
+    if (G <= 0) return;
+    require(n_embd % 256 == 0 && is_iq(gu_type) && is_iq(d_type) && wtab != nullptr, "iq_dequant_experts_f16_batch");
+    const int64_t per_row = n_embd / 256;
+    const int64_t nsb = n_ff * per_row;
+    auto* y0 = reinterpret_cast<sycl::half*>(gu_dst);
+    auto* yd0 = reinterpret_cast<sycl::half*>(d_dst);
+    const auto ev = queue_for(stream).parallel_for(
+        sycl::nd_range<2>({(size_t) G * 3, (size_t) (nsb + 7) / 8 * 256}, {1, 256}), [=](sycl::nd_item<2> it) {
+            const int64_t i = (int64_t) (it.get_global_id(1) / 32);
+            if (i >= nsb) return;
+            const int g0 = (int) it.get_group(0);
+            const int ex = g0 / 3, part = g0 % 3;
+            if (bounds != nullptr && bounds[ex + 1] <= bounds[ex]) return;
+            const uint8_t* blob = wtab[ex];
+            if (blob == nullptr) return;
+            const int lane = (int) (it.get_local_id(1) % 32);
+            if (part == 2) {
+                dq_dispatch(d_type, blob + down_off, i, ToGlobal<sycl::half>{yd0 + (int64_t) ex * d_stride + i * QK_K},
+                            lane);
+                return;
+            }
+            const int64_t r = i / per_row, c = i % per_row;
+            dq_dispatch(gu_type, part ? blob + up_off : blob, i,
+                        ToGlobal<sycl::half>{y0 + (int64_t) ex * gu_stride + ((2 * r + part) * per_row + c) * QK_K},
+                        lane);
+        });
+    sync_if_needed(stream, ev, "iq_dequant_experts_f16_batch");
+}
+
+void iq_dequant_experts_f16_batch_host(int gu_type, int d_type, const void* const* blobs, int G, size_t up_off,
+                                       size_t down_off, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
+                                       int64_t gu_stride, uint16_t* d_dst, int64_t d_stride, void* stream) {
+    if (G <= 0) return;
+    require(n_embd % 256 == 0 && is_iq(gu_type) && is_iq(d_type) && blobs != nullptr && G <= kIqDequantBatchMax,
+            "iq_dequant_experts_f16_batch_host");
+    IqDequantPtrs ptrs{};
+    for (int e = 0; e < G; ++e) ptrs.p[e] = static_cast<const uint8_t*>(blobs[e]);
+    const int64_t per_row = n_embd / 256;
+    const int64_t nsb = n_ff * per_row;
+    auto* y0 = reinterpret_cast<sycl::half*>(gu_dst);
+    auto* yd0 = reinterpret_cast<sycl::half*>(d_dst);
+    const auto ev = queue_for(stream).parallel_for(
+        sycl::nd_range<2>({(size_t) G * 3, (size_t) (nsb + 7) / 8 * 256}, {1, 256}), [=](sycl::nd_item<2> it) {
+            const int64_t i = (int64_t) (it.get_global_id(1) / 32);
+            if (i >= nsb) return;
+            const int g0 = (int) it.get_group(0);
+            const int ex = g0 / 3, part = g0 % 3;
+            const uint8_t* blob = pick_dq_ptr(ptrs, ex);
+            if (blob == nullptr) return;
+            const int lane = (int) (it.get_local_id(1) % 32);
+            if (part == 2) {
+                dq_dispatch(d_type, blob + down_off, i, ToGlobal<sycl::half>{yd0 + (int64_t) ex * d_stride + i * QK_K},
+                            lane);
+                return;
+            }
+            const int64_t r = i / per_row, c = i % per_row;
+            dq_dispatch(gu_type, part ? blob + up_off : blob, i,
+                        ToGlobal<sycl::half>{y0 + (int64_t) ex * gu_stride + ((2 * r + part) * per_row + c) * QK_K},
+                        lane);
+        });
+    sync_if_needed(stream, ev, "iq_dequant_experts_f16_batch_host");
 }
 
 bool iq_gemm_k_quant(int t) noexcept { return in_dq8(t); }
@@ -4954,17 +5077,24 @@ void expert_grouped_rows(const NativeExpertLayout& L, const unsigned long long* 
                               : L.gu_type == 16 ? sizeof(iq2xxs_grid)
                               : L.gu_type == 18 ? sizeof(iq3xxs_grid) : L.gu_type == 21 ? sizeof(iq3s_grid) : 0;
     // (IQ1_M: XeStrata-890M's; its codebook stays in device memory, GridOf's N 0)
-    const bool fused_gu = m8 && L.has_gate && L.act != kActRelu2 && (L.up_type < 0 || L.up_type == L.gu_type) &&
-                          (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 ||
+    const bool fused_gu = m8 && L.has_gate && L.act != kActRelu2 && (L.n_ff % 32) == 0 &&
+                          (L.up_type < 0 || L.up_type == L.gu_type) &&
+                          (L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14 ||
+                           L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 ||
                            L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == nvfp4::kType) &&
                           grid_bytes + xbytes + (size_t) kEntriesPass * kM8Rows * sizeof(float) <= local_mem_bytes(q);
     const size_t hbytes = (size_t) kEntriesPass * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-    const bool lds_down = m8 && (L.d_type == 20 || L.d_type == 42 || L.d_type == nvfp4::kType) &&
+    const bool lds_down = m8 &&
+                          (L.d_type == 12 || L.d_type == 13 || L.d_type == 14 ||
+                           L.d_type == 20 || L.d_type == 42 || L.d_type == nvfp4::kType) &&
                           hbytes <= local_mem_bytes(q);
     const bool ws_down = lds_down && down_ws_on(q) && hbytes + (size_t) kM8Rows * L.d_row + 32 <= local_mem_bytes(q);
     if (fused_gu) {
         const size_t cgs = (size_t) cap_groups;
         switch (L.gu_type) {
+            case 12: launch_native_gu_fused<12, gu_lpr<APU>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 13: launch_native_gu_fused<13, gu_lpr<APU>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 14: launch_native_gu_fused<14, gu_lpr<APU>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 16: launch_native_gu_fused<16, gu_lpr<APU>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 17: launch_native_gu_fused<17, gu_lpr<APU>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 18: launch_native_gu_fused<18, gu_lpr<APU>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -5039,10 +5169,16 @@ void expert_grouped_rows(const NativeExpertLayout& L, const unsigned long long* 
     if (lds_down) {
         const size_t cgs = (size_t) cap_groups;
         if (ws_down) {   // (never with the APU rows: down_ws_on is a Pascal card's)
-            if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>(), false, true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            if (L.d_type == 12) e = launch_native_down_lds<12, down_lpr<12>(), false, true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else if (L.d_type == 13) e = launch_native_down_lds<13, down_lpr<13>(), false, true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else if (L.d_type == 14) e = launch_native_down_lds<14, down_lpr<14>(), false, true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>(), false, true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else if (L.d_type == 40) e = launch_native_down_lds<40, down_lpr<40>(), false, true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else e = launch_native_down_lds<42, down_lpr<42>(), false, true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        } else if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        } else if (L.d_type == 12) e = launch_native_down_lds<12, down_lpr<12>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (L.d_type == 13) e = launch_native_down_lds<13, down_lpr<13>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (L.d_type == 14) e = launch_native_down_lds<14, down_lpr<14>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else if (L.d_type == 40) e = launch_native_down_lds<40, down_lpr<40>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else e = launch_native_down_lds<42, down_lpr<42>(), APU>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else

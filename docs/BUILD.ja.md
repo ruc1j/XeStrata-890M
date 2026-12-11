@@ -471,8 +471,9 @@ xe0.1.43.1-1 は `0.1.43.1-1`（rpm は Version が 0.1.43.1、Release が 1 に
 
 | 中身 | 置き場所 |
 | --- | --- |
-| `xestrata` のコマンド（setup.py）、サーバー、Web アプリ、setup が使う道具、llama.cpp の gguf-py、データ、systemd の user unit | `/usr/share/xestrata`、`/usr/bin/xestrata`、`/usr/lib/systemd/user/xestrata.service` |
-| エンジン（`xestrata-engine`）、画像のエンコーダー、intel/llvm の SYCL の実行時（`libsycl.so.9`、UR のローダーと Level Zero と HIP（AMD）のアダプター、cuda の版では CUDA のアダプターも、`libumf`）、oneMath（rocBLAS の後端、cuda の版では oneMKL と cuBLAS の後端も） | `<libdir>/xestrata/engine` |
+| `xestrata`（`setup.py`）、サーバー、Web UI、ツール、データ、systemd user unit | `/usr/share/xestrata`、`/usr/bin/xestrata`、`/usr/lib/systemd/user/xestrata.service` |
+| `xestrata-engine`、`xestrata-image`、`xestrata-vision`、`xestrata-device`、`libsycl.so.9`・UR アダプター・oneMath・AOTriton | `<libdir>/xestrata/engine` |
+| `xestrata-gui`（任意・別パッケージ、ディストリビューションの `dotnet-runtime-10.0` に依存） | `/usr/lib/xestrata/launcher/`、`/usr/share/doc/xestrata-gui/` |
 
 - パッケージは `xestrata-engine` を版つきで提供し、互いに衝突します。一度に 1 つだけ入り、別のものを入れると入れ替わります。
   GUI のパッケージ `xestrata-gui` は提案（Suggests）だけです（[GUI のパッケージ](#gui-のパッケージxestrata-gui)）。

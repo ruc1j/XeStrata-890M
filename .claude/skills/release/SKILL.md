@@ -1,6 +1,6 @@
 ---
 name: release
-description: Make a GitHub release (and OBS free-package update) of XeStrata in stages - the version, main fast-forwarded to dev, the tag (xe and the version, e.g. xe0.1.39); first the four contrib-llvm packages, the xestrata-gui deb and rpms and the Windows 7z published on GitHub Releases alongside OBS xestrata-free / xestrata-gui updates with the notes (English then Japanese) and the older releases marked as old, then speed tables on Intel, NVIDIA and AMD GPUs (upstream Strata on all three; Sync-Strata and YASAKANI on NVIDIA and AMD; ComfyUI for images). Only when the user asks for a release (/release).
+description: Make a GitHub release (and OBS free-package update) of XeStrata in stages - the version, main fast-forwarded to dev, the tag (xe and the version, e.g. xe0.1.39); first the three contrib-llvm packages (Ubuntu 26.04 cuda13.1/cuda12.4, Fedora 45 cuda13.5), the xestrata-gui deb and rpm, and the Windows 7z published on GitHub Releases alongside OBS xestrata-free / xestrata-gui updates with the notes (English then Japanese) and the older releases marked as old, then speed tables on Intel, NVIDIA and AMD GPUs (upstream Strata on all three; Qwen4-35B-A3B MIX1 XeStrata only; ComfyUI for images). Only when the user asks for a release (/release).
 disable-model-invocation: true
 argument-hint: "[VERSION, e.g. 0.1.39 or 0.1.39.1]"
 ---
@@ -9,8 +9,8 @@ argument-hint: "[VERSION, e.g. 0.1.39 or 0.1.39.1]"
 
 A release is the annotated tag `xe<VERSION>` on `main`, pushed to origin, a published GitHub release on it, and an OBS (`home:MistVVKs:xestrata`) update for the free packages, made in two stages:
 
-- the preliminary release (先行報): the four contrib-llvm packages, the `xestrata-gui` deb and rpms, the Windows 7z, `SHA256SUMS` and the notes on GitHub Releases, plus `xestrata-free` and `xestrata-gui` updated on OBS (`home:MistVVKs:xestrata`);
-- the final release (確定報): the speed tables on an Intel, an NVIDIA and an AMD GPU (against upstream Strata on all three, plus Sync-Strata and YASAKANI on NVIDIA and AMD, and ComfyUI for images) added to the notes.
+- the preliminary release (先行報): the three contrib-llvm packages (Ubuntu 26.04 `cuda13.1` / `cuda12.4`, Fedora 45 `cuda13.5`), the `xestrata-gui` deb and rpm (Ubuntu 26.04, Fedora 45), the Windows 7z, `SHA256SUMS` and the notes on GitHub Releases, plus `xestrata-free` and `xestrata-gui` updated on OBS (`home:MistVVKs:xestrata`);
+- the final release (確定報): the speed tables on an Intel, an NVIDIA and an AMD GPU (against upstream Strata on all three, Qwen4-35B-A3B MIX1 XeStrata only, and ComfyUI for images) added to the notes.
 
 Rules for the whole run:
 
@@ -19,7 +19,7 @@ Rules for the whole run:
 - `gh` only as `gh release ...` (the one exception to "git commands only" in the user's global instructions); everything else with git.
   Every `gh release` names `--repo ruc1j/XeStrata-890M`: without it gh takes the `upstream` remote (MistVVK/XeStrata).
   Never print or read gh's token (`gh auth status` shows the account; leave its token lines out).
-- GitHub Releases ships the contrib-llvm packages (the user's decision, 2026-10-09), the Windows 7z, a contrib-llvm build for Windows (the user's decision, 2026-10-14), and the Linux GUI `xestrata-gui` for Ubuntu 26.04 and Fedora 44 and 45 (the user's decision, 2026-11-09; one package for every variant, free included). The free Linux packages (`xestrata-free` across 10 distributions and `xestrata-gui` across the 6 .NET 10 distributions) are published on openSUSE Build Service (`home:MistVVKs:xestrata`), not attached to GitHub Releases unless the user explicitly asks (`build-packages.sh xe<VERSION> free`).
+- GitHub Releases ships the three contrib-llvm deb/rpm packages (`ubuntu26.04` `cuda13.1` and `cuda12.4`, `fedora45` `cuda13.5`; the user's decision, 2026-12-04 — `fedora44` is dropped from GitHub Releases deb/rpm builds), the Windows 7z (a contrib-llvm build for Windows; the user's decision, 2026-10-14), and the Linux GUI `xestrata-gui` for Ubuntu 26.04 and Fedora 45 (one package for every variant, free included). All free Linux packages (`xestrata-free` across 10 distributions and `xestrata-gui` across the 6 .NET 10 distributions) are published on openSUSE Build Service (`home:MistVVKs:xestrata`) only, never built as local `free` deb/rpm packages for GitHub Releases.
 - The check of the packages and the 7z is their build alone (the user's decision, 2026-10-07): no CTest, no incus run, no Windows run, unless the user asks for them.
 - Work and commits are on `dev` (Japanese commit messages, one logical change per commit, `git add` and `git commit` joined with `&&`). `dev` itself is never pushed; `main` is.
 - A tag that has been pushed is never moved or deleted. A mistake after the push is fixed by a new version (the fourth number).
@@ -38,6 +38,16 @@ git tag -l 'xe*' --sort=-v:refname | head -n 1; git ls-remote --tags origin 'xe*
 Stop and report if a tracked file has changes, gh is not logged in, Podman does not answer, or `main` has commits `dev` lacks.
 Untracked files (a record not yet committed, for example) may stay: the packages are built from the tag, and the push takes only commits.
 The newest `xe*` tag is the previous release (none before the first one).
+
+### Pre-release full gate (before tagging)
+
+Ordinary `dev` landings use the lightweight gate (affected targets, touched Windows `.obj` compile checks, affected tests, and diff lints; see `AGENTS.md`). Before creating the release tag in step 3, run the full gate once on the exact `dev` tip commit (skip if already verified on that exact commit):
+
+- Full builds with `-DSTRATA_WERROR=ON`: `build/free`, `build/contrib-llvm`, and `build/windows` cross full link (`free` may be offloaded to the AMD machine's container; see `LOCAL.md`).
+- Full test suites: `ctest -j$(nproc)` (including `slow`) on `free` and `contrib-llvm`, `python -m unittest` for `serve/` and `tools/` (the data folder's venv), `dotnet test launcher/Tests`, and `python tools/launcher_i18n.py`.
+- Full repository license check: `.lint/venv/bin/reuse --no-multiprocessing lint`.
+
+Note: this gate verifies `dev` prior to tagging; the built release packages and Windows 7z themselves still follow the rule above (build check alone, no CTest/incus/Windows run inside the release packages unless asked).
 
 ## 2. The version
 
@@ -65,7 +75,7 @@ Both stay local until step 8.
 setsid nohup .claude/skills/release/scripts/build-packages.sh xe<VERSION> contrib >/dev/null 2>&1 </dev/null &
 ```
 
-It builds the four contrib-llvm variants, the Windows 7z and the window's packages from the tag one after another (ubuntu26.04 cuda13.1 and cuda12.4, fedora44 cuda13.4, fedora45 cuda13.5, windows cuda12.4: the 7z all cross-built in Ubuntu 26.04; ubuntu26.04 gui, fedora44 gui and fedora45 gui: a minute each; docs/BUILD.md), each in a clean container (about two hours a variant, so every variant added lengthens the whole), and gathers them with `SHA256SUMS` in `build/release/xe<VERSION>/`.
+It builds the three contrib-llvm deb/rpm variants, the Windows 7z and the window's packages from the tag one after another (`ubuntu26.04` `cuda13.1` and `cuda12.4`, `fedora45` `cuda13.5`, `windows` `cuda12.4`: the 7z all cross-built in Ubuntu 26.04; `ubuntu26.04` `gui` and `fedora45` `gui`: a minute each; docs/BUILD.md), each in a clean container, and gathers them with `SHA256SUMS` in `build/release/xe<VERSION>/`. Free Linux packages are published via OBS (`home:MistVVKs:xestrata`) only.
 Wait on the PID in `build/release/xe<VERSION>/build-contrib.pid` (`kill -0`) and follow `summary-contrib.txt` (a Monitor that prints its new lines, re-armed every 30 minutes); never wait on `pgrep -f`, which matches the waiting shell.
 On `FAILED`, report the end of the variant's log in `logs/`; the fix is an ordinary change on `dev`, after which delete the local tag (`git tag -d xe<VERSION>`) and go back to step 3 (only while the tag has not been pushed).
 
@@ -78,7 +88,7 @@ Write `build/release/xe<VERSION>/NOTES.md`: the English section first, then the 
 - What changed for users since the previous release tag (`git log --no-merges <previous>..xe<VERSION>`; for the first release, since `origin/main`), grouped by what a user notices, not a list of commits.
 - How to install: aligned with `docs/INSTALL.md` / `docs/INSTALL.ja.md` and README's install section (the user's decision, 2026-12-02), in this three-way order (a change to one goes into the other):
   1. **Linux without an NVIDIA GPU (OBS — `xestrata-free` + optional GUI `xestrata-gui`)**: openSUSE Build Service repository (`https://download.opensuse.org/repositories/home:/MistVVKs:/xestrata/`) for Debian 13, Ubuntu 24.04 / 26.04 / 26.10, Fedora 44 / 45, openSUSE Leap 16.1 / Slowroll / Tumbleweed and Arch Linux. Install `xestrata-free` (and `xestrata-gui` as well when using the GUI: in Japanese, 「GUI も使う場合は `xestrata-gui` を一緒に入れます」 — use "GUI", not 「窓」), then run `xestrata --setup`. Point to `docs/INSTALL.md` / `docs/INSTALL.ja.md` for each distribution's repository registration commands.
-  1. **Linux with an NVIDIA GPU or a distribution not on OBS**: first **Podman** (recommended for NVIDIA GPUs and distributions not on OBS: the Podman commands, `export PODMAN_COMPOSE_PROVIDER=podman-compose` among them, then its podman-compose, GPU and host lines; do not add a note recommending Podman/contrib-llvm for Intel oneMKL), then **apt / dnf (GitHub Releases `contrib-llvm` direct packages)** (the four numbered steps: download from the table with `SHA256SUMS`, `sha256sum -c SHA256SUMS --ignore-missing`, `sudo apt install ./…deb` or `sudo dnf install ./…rpm` with the release's file names, `xestrata --setup`, which shows the GPU makers' packages that are missing and the command that installs them: AGENTS.md, "Packages and versions", the notes do not list them; then the package table: Intel, AMD (RDNA2 or later), NVIDIA (Turing or later): `xestrata-contrib-cuda13.1`, `cuda13.4` on Fedora 44 and `cuda13.5` on Fedora 45; Intel, AMD (RDNA2 or later), NVIDIA Pascal and Volta: `xestrata-contrib-cuda12.4`; then the optional GUI `xestrata-gui`: installed with `sudo apt install ./xestrata-gui_…deb` or `sudo dnf install ./xestrata-gui-…rpm` beside the main package, the distribution's .NET 10 runtime coming with it; `xestrata gui` opens it).
+  1. **Linux with an NVIDIA GPU or a distribution not on OBS**: first **Podman** (recommended for NVIDIA GPUs and distributions not on OBS: the Podman commands, `export PODMAN_COMPOSE_PROVIDER=podman-compose` among them, then its podman-compose, GPU and host lines; do not add a note recommending Podman/contrib-llvm for Intel oneMKL), then **apt / dnf (GitHub Releases `contrib-llvm` direct packages)** (the four numbered steps: download from the table with `SHA256SUMS`, `sha256sum -c SHA256SUMS --ignore-missing`, `sudo apt install ./…deb` or `sudo dnf install ./…rpm` with the release's file names, `xestrata --setup`, which shows the GPU makers' packages that are missing and the command that installs them: AGENTS.md, "Packages and versions", the notes do not list them; then the package table: Intel, AMD (RDNA2 or later), NVIDIA (Turing or later): `xestrata-contrib-cuda13.1` on Ubuntu 26.04 and `xestrata-contrib-cuda13.5` on Fedora 45; Intel, AMD (RDNA2 or later), NVIDIA Pascal and Volta: `xestrata-contrib-cuda12.4` on Ubuntu 26.04; then the optional GUI `xestrata-gui`: installed with `sudo apt install ./xestrata-gui_…deb` or `sudo dnf install ./xestrata-gui-…rpm` beside the main package, the distribution's .NET 10 runtime coming with it; `xestrata gui` opens it).
   1. **Windows**: download `XeStrata-<VERSION>-windows-x64.7z`, start `xestrata.exe`; what it needs, the GPUs, where things go.
 - When the version changed: saved conversations from another version are not read.
 
@@ -117,7 +127,7 @@ Show the notes to the user.
 
 The AMD GPU is in another machine, so its part of the speed table (step 9) is prepared now; its container (step 9, "The container") is made there as soon as the Fedora 45 rpm is in `build/release/xe<VERSION>/` (the packages are built one after another, so it is there before `ALLDONE`), and it measures while the development machine waits for the packages.
 Where the AMD machine is, where its Podman runs, its data folder and a folder with room for the container's work: `LOCAL.md` in the repository root, kept out of git; when it is missing, ask the user and write the answer there.
-Copy over now what the container takes besides the rpm: the tag's tree (`git archive xe<VERSION>`, as a tar), upstream's tree at its newest release tag (`git ls-remote --tags --refs upstream 'v*' | sed 's#.*refs/tags/##' | sort -V | tail -n 1`; not `git tag -l 'v*'`, which also lists other remotes' tags (Project Maya's `upstream-maya` has v1.0.x)), Sync-Strata's engine tree (`hiruhiru2005/sync-strata-engine` at its newest Linux release tag, or the newest Radeon release/tag when AMD fixes are ahead of it), YASAKANI's tree (`yasakani-dev/yasakani` at its newest release tag once it ships a runnable AMD HIP runtime), and the prompts and continuations (step 9).
+Copy over now what the container takes besides the rpm: the tag's tree (`git archive xe<VERSION>`, as a tar), upstream's tree at its newest release tag (`git ls-remote --tags --refs upstream 'v*' | sed 's#.*refs/tags/##' | sort -V | tail -n 1`; not `git tag -l 'v*'`, which also lists other remotes' tags (Project Maya's `upstream-maya` has v1.0.x)), and the prompts and continuations (step 9).
 
 ## 7. Scan what the push would publish
 
@@ -132,7 +142,7 @@ For anything not clearly public, stop and report it with the commit and file; do
 
 ## 8. The preliminary release (先行報)
 
-When `summary-contrib.txt` ends with `ALLDONE`: `build/release/xe<VERSION>/` holds the four contrib-llvm packages (two `.deb`, two `.rpm`, the Fedoras' Release naming its Fedora: fc44, fc45), the three `xestrata-gui` packages (a `.deb`, two `.rpm`), the Windows `.7z` and `SHA256SUMS`, and `(cd build/release/xe<VERSION> && sha256sum -c SHA256SUMS)` passes.
+When `summary-contrib.txt` ends with `ALLDONE`: `build/release/xe<VERSION>/` holds the three contrib-llvm packages (two `.deb` for Ubuntu 26.04 `cuda13.1`/`cuda12.4`, one `.rpm` for Fedora 45 `cuda13.5`), the two `xestrata-gui` packages (a `.deb`, a `.rpm`), the Windows `.7z` and `SHA256SUMS`, and `(cd build/release/xe<VERSION> && sha256sum -c SHA256SUMS)` passes.
 
 ```sh
 git push origin main
@@ -161,7 +171,7 @@ gh release list --repo ruc1j/XeStrata-890M --limit 1000 --json tagName,isLatest 
 
 ### OBS (`xestrata-free` and `xestrata-gui`)
 
-Update the OBS project `home:MistVVKs:xestrata` from the release tag `xe<VERSION>` so all 10 Linux distributions publish the new `xestrata-free` and `xestrata-gui` packages (`xestrata-intel-llvm` and `xestrata-rocm7-stubs` stay untouched unless `tools/intel_llvm_build.py` or `third_party/main/intel-llvm/patches/` changed; both keep `<publish><disable/></publish>`):
+Update the OBS project `home:MistVVKs:xestrata` from the release tag `xe<VERSION>` so all 10 Linux distributions publish the new `xestrata-free` and `xestrata-gui` packages (`xestrata-intel-llvm` is also published and stays untouched unless `tools/intel_llvm_build.py` or `third_party/main/intel-llvm/patches/` changed; only `xestrata-rocm7-stubs` keeps `<publish><disable/></publish>`):
 
 ```sh
 python3 tools/package/obs/prepare.py --ref xe<VERSION> --only free gui
@@ -181,15 +191,14 @@ Keep all `osc` checkouts under `build/obs/` (ignored by git), never read or disp
 ## 9. The speed table
 
 The release measured on each maker's GPU, on Linux (the Windows 7z is not measured): the Intel Arc Pro B70 and the RTX 4070 in the development machine, the RX 9060 XT in the AMD machine (step 6).
-Each model compares against the reference engine for that GPU (the user's decision of 2026-12-04):
+Each model is measured as follows (updated 2026-12-10: Sync-M and Qwen3.8-27B YASAKANI removed, Qwen4-35B-A3B MIX1 added without a comparison engine):
 
 - **IQ3_XXS (`generate`, `serve` and everyday use)**: XeStrata against upstream Strata's newest release tag at release time (even for a revision release whose integrated upstream version did not change) on all three GPUs (`sycl/` on Intel B70, CUDA on NVIDIA RTX 4070, HIP on AMD RX 9060 XT).
-- **Sync-M (`generate`)**: XeStrata alone on Intel B70 (Sync-Strata does not support Intel GPUs); XeStrata against **Sync-Strata** (`hiruhiru2005/sync-strata-engine`, newest Linux release tag) on NVIDIA RTX 4070 (CUDA) and AMD RX 9060 XT (HIP).
-- **Qwen3.8-27B YASAKANI + Loop + QSA**: XeStrata alone on Intel B70 (YASAKANI does not support Intel GPUs); XeStrata (`+ Loop + QSA`) against **YASAKANI** (`yasakani-dev/yasakani`, newest release tag, running its supported `+ Loop` without QSA) on NVIDIA RTX 4070 (CUDA) and AMD RX 9060 XT (HIP once YASAKANI ships a runnable AMD HIP host runtime; until then, XeStrata alone with `-` in YASAKANI's columns).
+- **Qwen4-35B-A3B (MIX1, `generate`)**: XeStrata alone on all three GPUs (no comparison engine), running `mix-m` (`Qwen4-35B-A3B-mix-m.mix` + `Qwen4-35B-A3B-PLE-IQ4_NL.gguf`) with setup's default options (MTP + DFly2-KV `--draft auto` + Twindex, no `--loop`).
 - **image generation**: XeStrata against **ComfyUI** on all three GPUs.
 
-If a comparison engine's newest release tag (upstream Strata, Sync-Strata, or YASAKANI) is the same tag already measured under the same container and script conditions in a previous release record, that engine's recorded medians (from its raw logs) may be reused and only XeStrata measured (`UP=true` for `bench.sh`, `UP=none` / `UP_ROOT=none` for the Python scripts).
-The four tiers (`1K`, `4K`, `32K`, `262K`, unified across all three models by the user's decision of 2026-12-03 so Twindex activates on all three GPUs while keeping the run to four tiers) and the settings of the 2026-10-04-speed-matrix record (what setup writes for each context, 256 greedy tokens), with one change (the user's decision of 2026-10-12): KV streaming (`--kv-resident`) only where setup writes it on the machine, from 64K when the RAM holds the KV cache beside the model; its `prompts.py`, now `.claude/skills/release/scripts/prompts.py`, writes the prompts (`python .claude/skills/release/scripts/prompts.py <pack> <ids folder>`).
+If upstream Strata's newest release tag is the same tag already measured under the same container and script conditions in a previous release record, its recorded medians (from its raw logs) may be reused and only XeStrata measured (`UP=true` for `bench.sh`, `UP=none` / `UP_ROOT=none` for the Python scripts).
+The four tiers (`1K`, `4K`, `32K`, `262K`, unified across the text models so Twindex activates on all three GPUs while keeping the run to four tiers) and the settings of the 2026-10-04-speed-matrix record (what setup writes for each context, 256 greedy tokens), with one change (the user's decision of 2026-10-12): KV streaming (`--kv-resident`) only where setup writes it on the machine, from 64K when the RAM holds the KV cache beside the model; its `prompts.py`, now `.claude/skills/release/scripts/prompts.py`, writes the prompts (`python .claude/skills/release/scripts/prompts.py <pack> <ids folder>`).
 From 2026-10-16 (the user's decision) both engines follow the same continuation of each prompt (`--spec-follow <ids folder>/<tier>.follow`): an engine's own greedy text splits from another's within tens of tokens, and the drafts' acceptance on the text it splits into moved decode by up to 20%, so a table of each engine's own text measured which text it fell into.
 The continuations are written once, with the prompts, by `scripts/follow.sh` (`XE=... DATA=<data> IDS=<ids folder> XE_PROFILE=... follow.sh`: XeStrata's 256 greedy tokens with the BF16 hyper-connection read) and kept, so every release compares on the same text; copy them with the prompts to the AMD machine. `bench.sh` refuses to run without them.
 The tables of releases before xe0.1.44.1 timed each engine's own text and do not compare with later ones in decode. The serve and everyday tables below keep each engine's own text (`--spec-follow` is not for `--serve`).
@@ -204,8 +213,6 @@ The container moved from Fedora 44 to 45 with this skill's change (2026-11-18): 
   One GPU at a time with `ONEAPI_DEVICE_SELECTOR` (`level_zero:*` for the B70, `cuda:*` for the RTX 4070).
 - upstream: a copy of its newest release tag's tree, built in the same container (`scripts/podman/up_build.py`) by its own setup.py's functions: `build_engine` (CUDA, with NVIDIA's toolkit from its Fedora 44 repository - the only one so far, which the Fedora 45 image uses as well; switch when NVIDIA publishes one of Fedora 45's own) or `build_engine_hip` (HIP, with the development packages of the ROCm the image runs).
   On Intel its `sycl/` port, built by its `sycl/tools/build.sh` with the oneAPI DPC++ its docs/INTEL.md names (from Intel's repository; `AOT=<device>`: `LOCAL.md`) and run through `scripts/up-sycl.sh` with `UP_SYCL_DIRECT=1`: without its own image, but as its setup configures an Intel card (the arguments get what its `sycl/setup_intel.py` writes: the xe cards' expert profile, the streamed experts, KV streaming from 64K, the VRAM reserve, the prompt chunks; the engine the run-time switches of its `sycl/serve/strata-sycl.sh`).
-- Sync-Strata (NVIDIA and AMD): a copy of `hiruhiru2005/sync-strata-engine`'s newest Linux release tag's tree, built in the same container (`scripts/podman-bench.sh sync-strata <tree> nvidia|amd`, calling `up_build.py --no-image`) by its own `setup.py`'s `build_engine` (CUDA) or `build_engine_hip` (HIP), writing `$WORK/sync-strata-<maker>/UP.env`.
-- YASAKANI (NVIDIA, and AMD once it ships a runnable HIP host runtime): a copy of `yasakani-dev/yasakani`'s newest release tag's tree, built in the same container (`scripts/podman-bench.sh yasakani <tree> nvidia`) with CMake and the container's CUDA toolkit into `libyskn.so` for the card's compute capability, writing `$WORK/yasakani-<maker>/YSKN.env`.
 
 Why one container for all engines, not upstream's own `sycl/` image: the tables compare the engines, so they run on the same OS with the same GPU drivers' user space (Level Zero and the IGC, ROCm, the CUDA runtime; NVIDIA's driver libraries are the host's through CDI, the same for every engine).
 Upstream's `sycl/` image is another OS with its own IGC and compute-runtime; the tables of the releases before this change ran XeStrata on each machine's own drivers, and do not compare with these one to one.
@@ -222,8 +229,6 @@ DATA=<data> OUT=$o MOUNTS="<ids> <ids-serve>" $s/podman-bench.sh start
 $s/podman-bench.sh xe                                                # prints XE=... XE_PROFILE=... (also $WORK/XE.env)
 AOT=<device> $s/podman-bench.sh upstream <upstream's tree> intel      # prints UP=... UP_PROFILE=... (also $WORK/upstream-intel/UP.env)
 $s/podman-bench.sh upstream <upstream's tree> nvidia
-$s/podman-bench.sh sync-strata <sync-strata-engine tree> nvidia        # the AMD machine: ... amd ($WORK/sync-strata-<maker>/UP.env)
-$s/podman-bench.sh yasakani <yasakani tree> nvidia                     # NVIDIA (and AMD once runnable; $WORK/yasakani-<maker>/YSKN.env)
 $s/podman-bench.sh run env XE=... UP=... ... bash $s/bench.sh $o B70   # each of the tables below, so
 $s/podman-bench.sh clean                                             # after the last GPU, or after a failure
 ```
@@ -257,33 +262,13 @@ python $u/sync_collect.py $o/serve xe<VERSION> <upstream tag>                 # 
 
 `XE` and `UP` are as above, and so are `XE_ROOT` and `UP_ROOT` (their `serve/server.py`); everyday use runs at a 262144 context with what setup writes for it.
 
-### Sync-M
+### Qwen4-35B-A3B (MIX1)
 
-And one more on the same three GPUs (replacing Gyro-M, the user's decision of 2026-12-03; `<data>/models/sync/{sync-m,sync-shared}` is kept permanently on both the development machine and the AMD machine): Qwen3.8-Flash-Next Sync-M (`<data>/models/sync/sync-m` with `<data>/models/sync/sync-shared/native-gguf/Qwen3.8-Flash-Next-Sync-common.gguf` and `mtp-rt`), generate at `1K`, `4K`, `32K` and `262K` by the upstream merge's `bench_generate.py`, two rounds:
+And one more on the same three GPUs (replacing Sync-M and Qwen3.8-27B YASAKANI, the user's decision of 2026-12-10; XeStrata alone, no comparison engine): **Qwen4-35B-A3B MIX1** (`mix-m`, `<data>/models/qwen4-35b-a3b-mix1/Qwen4-35B-A3B-mix-m.mix` paired with `Qwen4-35B-A3B-PLE-IQ4_NL.gguf`, kept on both the development machine and the AMD machine).
 
-- **Intel (B70)**: XeStrata alone (`UP=none`; Sync-Strata does not support Intel GPUs).
-- **NVIDIA (RTX 4070) & AMD (RX 9060 XT)** (the user's decision of 2026-12-04): alternating with **Sync-Strata** (`UP` and `UP_PROFILE` from `$WORK/sync-strata-<maker>/UP.env`, built in the same container with CUDA on NVIDIA and HIP on AMD; `UP=none` if reusing recorded Sync-Strata medians for the same tag).
-
-```sh
-S=<data>/models/sync/sync-shared/native-gguf/Qwen3.8-Flash-Next-Sync-common.gguf
-# Intel (B70): UP=none UP_PROFILE=$XE_PROFILE; NVIDIA/AMD: UP and UP_PROFILE from $WORK/sync-strata-<maker>/UP.env
-$r XE=... UP=... XE_PROFILE=... UP_PROFILE=... DATA=<data> \
-  IDS=<ids-serve> PACK=<data>/models/sync/sync-m NATIVE=$S PLE=$S EXTRA="--mtp <data>/models/sync/sync-shared/mtp-rt" \
-  TIERS="1k 4k 32k 262k" ROUNDS=2 python3 $u/bench_generate.py $o/sync-m <GPU>
-python $u/sync_collect.py $o/sync-m xe<VERSION> <sync-strata tag or none>       # matrix.json, the tables
-```
-
-### Qwen3.8-27B YASAKANI + Loop + QSA
-
-And one more on the same three GPUs (the user's decision of 2026-12-03, updated 2026-12-04 for NVIDIA and AMD comparison against YASAKANI): Qwen3.8-27B YASAKANI (`.yskn`).
-
-- **XeStrata (all three GPUs)**: launched via its sibling wrapper `.gguf` carrying `xestrata.yskn.file` with both the Looped-Qwen3.8-27B adapter (`v3.1/ckpt_200.safetensors`, `--loop-passes 3`, `model-mtp.safetensors`) and the QSA indexer (`qsa-indexers.safetensors`, `--qsa on`).
-- **Intel (B70)**: XeStrata alone (YASAKANI does not support Intel GPUs).
-- **NVIDIA (RTX 4070) & AMD (RX 9060 XT)**: compare side by side against **YASAKANI** (`yasakani-dev/yasakani`, newest release tag, built in the same container as `libyskn.so` via `podman-bench.sh yasakani`), with YASAKANI running its supported scope (**Loop on (`--loop 3`), without QSA**, as YASAKANI does not implement QSA).
-  On AMD, while YASAKANI's HIP backend lacks a runnable host runtime (e.g. `v0.6.0` ships experimental HIP kernels only), measure XeStrata alone and record `-` in YASAKANI's columns (noting AMD unsupported in the record and release notes); once YASAKANI ships a runnable AMD HIP runtime, build and run it in the AMD container.
-  If the same YASAKANI tag was already measured under the same container and script conditions in a previous release record, its medians may be reused and only XeStrata measured.
-
-Run `qwen38_27b_quality` on cards with 16 GB or more VRAM and `qwen38_27b_light` on 12 GB cards (e.g. RTX 4070; fallback to `light` if `quality` does not fit), at `1K`, `4K`, `32K` and `262K` (`<ids>/1k.ids`, `4k.ids`, `32k.ids`, `262k.ids`), 256 greedy tokens, warm-up then two rounds (alternating where compared with YASAKANI; median; any tier that does not fit stays `-` with the reason in the record), into `$o/qwen38-27b-yskn-loop-qsa/`.
+- **Options (setup defaults)**: `--native <mix-m> --ple-gguf <PLE-IQ4_NL> --prefill auto --spec auto --spec-min-p 0.5 --mtp <data>/mtp/rt-qwen4-35b-a3b --draft auto --draft-model <data>/models/Qwen4-35B-A3B/qwen4-35b-a3b-dfly2.q8_0.pack` (Twindex auto-loaded from `<data>/models/twindex/`; `--loop` off).
+- **Context and tiers**: `1K`, `4K`, `32K`, `262K` with what setup writes for each context (`1K`/`4K`: `--max-context 8192`; `32K`: `--max-context 32768 --kv int8`; `262K`: `--max-context 262144 --kv int8` plus `--kv-resident` where RAM holds it), using fixed Qwen4 prompt IDs under `<data>/ids/release-qwen4/` (generated once with Qwen4's tokenizer and kept across releases; no `--spec-follow` since there is no comparison arm).
+- **Runs**: 256 greedy tokens (temperature 0), one discarded warm-up then two measured rounds (median; any tier that does not fit stays `-` with the reason in the record), written into `$o/qwen4-35b-a3b-mix1/`.
 
 ### image generation (vs ComfyUI)
 
@@ -294,12 +279,12 @@ And one more on the same GPUs (the user's decision of 2026-12-03): two 1024x1024
 
 Each engine runs warm (one warm-up image, then two measured images; median). Because Fedora 45's Python 3.15 lacks prebuilt wheels for several ComfyUI dependencies, run the ComfyUI arm on the host (`~/ComfyUI` with `.venv-intel` / `.venv-cuda`, without XeStrata's `LD_LIBRARY_PATH`); on a machine without ComfyUI installed, record XeStrata alone and mark ComfyUI `-`.
 
-The record goes into `$o/`, in the data folder and never into git (XeStrata's own measurements are not shared, the user's decision of 2026-10-11): a README (the machines, the container (its Fedora 45 and the versions of the GPU libraries in it: the IGC, the compute-runtime, ROCm, the CUDA toolkit), all measured engines' tags, commits and builds (XeStrata, upstream Strata, Sync-Strata, YASAKANI, ComfyUI), the method, the tables and what the numbers say), `matrix.json`, `serve/` (its `matrix-serve.json`, `matrix-usage.json` and runs), `sync-m/` (its `matrix.json` and runs), `qwen38-27b-yskn-loop-qsa/` (its summary and runs), `image/` and `image-ph3/` (their `matrix-image.json`, runs and images, ComfyUI's commit), and the logs in `runs/` with this PC's paths written as `<repo>` and `<data>` (as the speed-matrix record does).
+The record goes into `$o/`, in the data folder and never into git (XeStrata's own measurements are not shared, the user's decision of 2026-10-11): a README (the machines, the container (its Fedora 45 and the versions of the GPU libraries in it: the IGC, the compute-runtime, ROCm, the CUDA toolkit), all measured engines' tags, commits and builds (XeStrata, upstream Strata, ComfyUI), the method, the tables and what the numbers say), `matrix.json`, `serve/` (its `matrix-serve.json`, `matrix-usage.json` and runs), `qwen4-35b-a3b-mix1/` (its summary and runs), `image/` and `image-ph3/` (their `matrix-image.json`, runs and images, ComfyUI's commit), and the logs in `runs/` with this PC's paths written as `<repo>` and `<data>` (as the speed-matrix record does).
 It is not committed; the release notes carry the tables.
 
 ## 10. The final release (確定報)
 
-The final release is reached a GPU at a time (the user's decision, 2026-10-11): as soon as one GPU's tables are complete (its `IQ3_XXS` generate table, its `Sync-M` table, its serve and everyday table, its Qwen3.8-27B YASAKANI + Loop + QSA table, and its image table against ComfyUI), add them to the notes (English and Japanese sections) and update the release (`gh release edit`, below), without waiting for the other GPUs.
+The final release is reached a GPU at a time (the user's decision, 2026-10-11): as soon as one GPU's tables are complete (its `IQ3_XXS` generate table, its serve and everyday table, its Qwen4-35B-A3B MIX1 table, and its image table against ComfyUI), add them to the notes (English and Japanese sections) and update the release (`gh release edit`, below), without waiting for the other GPUs.
 
 - The comparison section comes after the notes' other sections: its opening lines (the engines' versions, the model, the method), then the note on temperatures and what counts as equal (below) right after them, once, then the GPUs in a fixed order, the B70, the RTX 4070, the RX 9060 XT, each as its tables are done.
 - While some are missing, one line under the done ones names them: B70・RTX 4070: 計測中（後で足す） / B70, RTX 4070: being measured (added later).
@@ -310,31 +295,23 @@ The final release is reached a GPU at a time (the user's decision, 2026-10-11): 
 The tables:
 
 The notes' `generate` table is one per GPU, from `bench-collect.py`'s medians (the record's README keeps `bench-collect.py`'s own tables): a row per tier, named by the model's weight type and the length (`IQ3_XXS 1K`), and for prefill and then decode three columns (the LLM terms, in both languages; the user's decision, 2026-10-11): XeStrata's value, upstream's, and the difference (the value columns named with the engine and its version, `XeStrata xe0.1.43.1-1`, `upstream v0.1.41`), marked ✅ where XeStrata is faster and ❌ where it is slower: prefill as a ratio (`✅ 2.1 倍`, `✅ ×2.1`), decode as a percentage (`✅ +14%`; slower: `❌ −3%`).
-Below `IQ3_XXS`, **Sync-M** has its own table from `sync-m/`'s medians (`Sync-M 1K`, `Sync-M 4K`, `Sync-M 32K`, `Sync-M 262K`): on NVIDIA and AMD, the same 7-column comparison format against `Sync-Strata <tag>`; on Intel B70, a 3-column XeStrata-only table (Sync-Strata does not support Intel).
 Within ±1% (either way) the two count as equal: `≒ 同等（−0.1%）` / `≈ equal (−0.1%)`, for prefill as well.
 A value upstream was stopped in is 計測不能（低速） / not measurable (too slow), its difference `✅`, with the line saying upstream was stopped at 10 tok/s or less; a value that does not fit or an unsupported backend stays `-`.
-Above each GPU's tables: the GPU (and its memory) and which builds of the comparison engines it ran (`sycl/`, CUDA, HIP; naming `upstream`, and on NVIDIA/AMD also `Sync-Strata` and `YASAKANI`).
+Above each GPU's tables: the GPU (and its memory) and which build of upstream Strata it ran (`sycl/`, CUDA, HIP).
 Each table has a heading line with its temperature and comparison target:
 
 - **generate**（IQ3_XXS、温度 0、トークン/秒、対 upstream） / **generate** (IQ3_XXS, temperature 0, tokens/s, vs upstream)
-- **Sync-M**（温度 0、トークン/秒、対 Sync-Strata） / **Sync-M** (temperature 0, tokens/s, vs Sync-Strata) on NVIDIA and AMD; **Sync-M**（温度 0、トークン/秒、XeStrata 単独） / **Sync-M** (temperature 0, tokens/s, XeStrata only) on Intel
 - **serve と通常使用**（IQ3_XXS、温度 0.7） / **serve and everyday use** (IQ3_XXS, temperature 0.7)
-- **Qwen3.8-27B YASAKANI + Loop + QSA**（温度 0、トークン/秒、対 YASAKANI） / **Qwen3.8-27B YASAKANI + Loop + QSA** (temperature 0, tokens/s, vs YASAKANI) on NVIDIA and AMD; **Qwen3.8-27B YASAKANI + Loop + QSA**（温度 0、トークン/秒、XeStrata 単独） / **Qwen3.8-27B YASAKANI + Loop + QSA** (temperature 0, tokens/s, XeStrata only) on Intel
+- **Qwen4-35B-A3B (MIX1)**（mix-m、温度 0、トークン/秒、XeStrata 単独） / **Qwen4-35B-A3B (MIX1)** (mix-m, temperature 0, tokens/s, XeStrata only)
 
 ```markdown
-**AMD Radeon RX 9060 XT (16 GB)**: upstream v0.2.24・Sync-Strata sync-0.1.4 は HIP 版（YASAKANI は AMD 未対応のため XeStrata 単独）
+**AMD Radeon RX 9060 XT (16 GB)**: upstream v0.2.24 は HIP 版
 
 **generate**（IQ3_XXS、温度 0、トークン/秒、対 upstream）
 
 | 形式・長さ | prefill XeStrata xe0.2.24-1 | prefill upstream v0.2.24 | 差 | decode XeStrata xe0.2.24-1 | decode upstream v0.2.24 | 差 |
 | --- | ---: | ---: | --- | ---: | ---: | --- |
 | IQ3_XXS 1K | 509 | 295 | ✅ 1.7 倍 | 48.8 | 46.8 | ✅ +4% |
-
-**Sync-M**（温度 0、トークン/秒、対 Sync-Strata）
-
-| 形式・長さ | prefill XeStrata xe0.2.24-1 | prefill Sync-Strata sync-0.1.4 | 差 | decode XeStrata xe0.2.24-1 | decode Sync-Strata sync-0.1.4 | 差 |
-| --- | ---: | ---: | --- | ---: | ---: | --- |
-| Sync-M 1K | 600 | 550 | ✅ 1.1 倍 | 55.0 | 52.0 | ✅ +6% |
 ```
 
 Below each GPU's table, its serve and everyday table from `serve/`'s medians, with the same columns (XeStrata, upstream, difference): a row per measure, prefill as a ratio, the rest as percentages, the wait and the first token better when shorter.
@@ -355,27 +332,17 @@ Equal there is the upstream merge's check (`judge.py`): prefill within ±1%, the
 | agent decode (tok/s) | 46.2 | 45.0 | ≒ 同等（+3%） |
 ```
 
-Below that, its Qwen3.8-27B YASAKANI + Loop + QSA table from `qwen38-27b-yskn-loop-qsa/`'s medians (`1K`, `4K`, `32K`, `262K`; naming whether `quality` or `light` was run): on Intel B70, a 3-column XeStrata-only table; on NVIDIA and AMD, a 7-column side-by-side comparison table against `YASAKANI <tag>` (XeStrata with `Loop+QSA`, YASAKANI with `Loop` only as it has no QSA; `-` in YASAKANI's columns on AMD while YASAKANI has no runnable AMD HIP runtime):
+Below that, its Qwen4-35B-A3B (MIX1) table from `qwen4-35b-a3b-mix1/`'s medians (`1K`, `4K`, `32K`, `262K`), as a 3-column XeStrata-only table on all three GPUs:
 
 ```markdown
-**Qwen3.8-27B YASAKANI + Loop + QSA**（温度 0、トークン/秒、対 YASAKANI）
+**Qwen4-35B-A3B (MIX1)**（mix-m、温度 0、トークン/秒、XeStrata 単独）
 
-| 量子化・長さ | prefill XeStrata xe0.2.24-1（Loop+QSA） | prefill YASAKANI v0.6.0（Loop） | 差 | decode XeStrata xe0.2.24-1（Loop+QSA） | decode YASAKANI v0.6.0（Loop） | 差 |
-| --- | ---: | ---: | --- | ---: | ---: | --- |
-| light 1K | 1,200 | 1,100 | ✅ 1.1 倍 | 35.0 | 33.0 | ✅ +6% |
-```
-
-And on Intel B70 (XeStrata only):
-
-```markdown
-**Qwen3.8-27B YASAKANI + Loop + QSA**（温度 0、トークン/秒、XeStrata 単独）
-
-| 量子化・長さ | prefill (tok/s) | decode (tok/s) |
+| 形式・長さ | prefill (tok/s) | decode (tok/s) |
 | --- | ---: | ---: |
-| quality 1K | 1,200 | 35.0 |
-| quality 4K | 1,800 | 34.0 |
-| quality 32K | 2,100 | 30.0 |
-| quality 262K | 1,900 | 26.0 |
+| mix-m 1K | 1,200 | 45.0 |
+| mix-m 4K | 1,800 | 43.0 |
+| mix-m 32K | 2,100 | 38.0 |
+| mix-m 262K | 1,900 | 30.0 |
 ```
 
 Below that, its image table from `image/` and `image-ph3/` medians (Qwen-Image-2.1-Turbo and P-H3, XeStrata vs ComfyUI, seconds per 1024x1024 image; ComfyUI's rows are shown as they are and do not gate the release):
@@ -396,9 +363,8 @@ Right after the section's opening lines, once (not repeated for each GPU), one n
 ```markdown
 > [!NOTE]
 > - **generate**（IQ3_XXS、対 upstream Strata）：温度 0（greedy）。差が ±1% 以内なら ≒ 同等です。
-> - **Sync-M**：温度 0（greedy）。NVIDIA・AMD は Sync-Strata と比較し、Intel は非対応のため XeStrata 単独計測です。差が ±1% 以内なら ≒ 同等です。
 > - **serve と通常使用**（IQ3_XXS、対 upstream Strata）：温度 0.7 で、それぞれのエンジンが自分の文を書くので、1 回ごとに中央値から 10% 前後ずれることがあります。差が prefill は ±1% 以内、待ち・decode・最初のトークンは ±5% 以内なら ≒ 同等です。
-> - **Qwen3.8-27B YASAKANI + Loop + QSA**：温度 0（greedy、12 GB カードは `light`、16 GB 以上は `quality`）。Intel は非対応のため XeStrata 単独計測、NVIDIA・AMD は YASAKANI と併記します（XeStrata は Loop + QSA 有効、YASAKANI は QSA 非対応のため Loop のみ。AMD は YASAKANI の HIP ランタイム未対応の版では `-` 表記）。差が ±1% 以内なら ≒ 同等です。
+> - **Qwen4-35B-A3B (MIX1)**：温度 0（greedy、`mix-m` + `PLE-IQ4_NL`、既定設定：MTP + DFly2-KV 自動選択 + Twindex、Loop なし）。比較なしの XeStrata 単独計測です。
 > - **画像の生成**（Qwen-Image-2.1-Turbo・P-H3）：決まったプロンプトと種で 1 枚ずつ作った時間です（XeStrata と ComfyUI をそれぞれ暖機後 2 枚の中央値）。差が ±1% 以内なら ≒ 同等です。
 > - どれも、2 回ずつ測った中央値です（比較項目は交互実行）。
 ```
@@ -406,9 +372,8 @@ Right after the section's opening lines, once (not repeated for each GPU), one n
 ```markdown
 > [!NOTE]
 > - **generate** (IQ3_XXS, vs upstream Strata): temperature 0 (greedy). Within ±1% counts as ≈ equal.
-> - **Sync-M**: temperature 0 (greedy). Compared against Sync-Strata on NVIDIA and AMD; XeStrata only on Intel (not supported by Sync-Strata). Within ±1% counts as ≈ equal.
 > - **serve and everyday use** (IQ3_XXS, vs upstream Strata): temperature 0.7, each engine writing its own text, so a run can land about 10% off the median. Within ±1% for prefill and ±5% for the wait, decode and first token counts as ≈ equal.
-> - **Qwen3.8-27B YASAKANI + Loop + QSA**: temperature 0 (greedy; `light` on 12 GB cards, `quality` on 16 GB+ cards). XeStrata only on Intel (not supported by YASAKANI); shown side by side with YASAKANI on NVIDIA and AMD (XeStrata runs with Loop + QSA, while YASAKANI runs Loop only as it has no QSA; `-` on AMD while YASAKANI has no runnable AMD HIP runtime). Within ±1% counts as ≈ equal.
+> - **Qwen4-35B-A3B (MIX1)**: temperature 0 (greedy; `mix-m` + `PLE-IQ4_NL`, default options: MTP + DFly2-KV auto + Twindex, no Loop). XeStrata only (no comparison engine).
 > - **image generation** (Qwen-Image-2.1-Turbo, P-H3): time of a 1024x1024 image from a fixed prompt and seed (median of two warm runs, XeStrata vs ComfyUI). Within ±1% counts as ≈ equal.
 > - All are the median of two runs (alternating where compared with another engine).
 ```

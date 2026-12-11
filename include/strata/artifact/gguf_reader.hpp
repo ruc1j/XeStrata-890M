@@ -673,6 +673,11 @@ inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& wa
         if (r.want && v->u != r.want)
             return std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
     }
+    if (!want.hidden) {
+        const uint64_t h = g.get("qwen4exp.embedding_length")->u;
+        if (h != 2560 && h != 2048)
+            return "qwen4exp.embedding_length = " + std::to_string(h) + ", expected 2560 or 2048";
+    }
     return {}; // empty == ok
 }
 

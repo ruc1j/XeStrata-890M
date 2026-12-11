@@ -82,6 +82,12 @@ public:
     /// where i8_usable or kernels::i8_gemm_ok says yes.
     static bool w8a8(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
                      int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, void* stream);
+    /// Extended `w8a8` accepting an optional pre-prepared `X` (`x_prepared`, from `kernels::i8_gemm_prepare_x*`) and/or
+    /// pre-packed `W` (`w_prepared`, from `kernels::i8_gemm_pack_w`).  Falls back to row-major `i8` using `X_row` /
+    /// `W_row` (defaults to `X` / `W` when null) if the fused kernel does not take the product.
+    static bool w8a8_ex(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
+                        int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, bool x_prepared, bool w_prepared,
+                        const int8_t* X_row, const int8_t* W_row, void* stream);
     /// Whether `stream`'s GPU has a hardware-accelerated FP8 E4M3 GEMM path (C4: cuBLASLt sm_89+, oneDNN, or GFX12 WMMA).
     static bool fp8_usable(void* stream);
     /// Scaled OCP FP8 E4M3 GEMM (C4): Y[T, N] (BF16 if `bf16_out`, else FP32) = (X . W^T) * sx[t] * sw[n] + bias[n].
@@ -106,6 +112,44 @@ public:
     /// Large, unrotated SignedI8 product using the existing FP16 weight strip and FP32 accumulation.
     /// Returns false without writing Y when the device, form or scratch cannot take it.
     bool iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, ActView y, ActView x16);
+
+    /// IQR / MIX1 quantized dense projection from FP16 activations `X[T, K]` to FP32 `Y[T, N]` (row stride `ldy`).
+    /// Applies fwht128 to `X` when `w.form.rotated` is true, dequantizes strips of `w` into `scratch_` and calls `f16`.
+    void iqr(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, float* Y, int64_t T, int64_t ldy = 0);
+    /// BF16-output fast path of `iqr()` on the 3-GPU INT8 matrix-engine path (`iqr::gemm_bf16`).
+    /// Returns true if `Y_bf16` was written directly; returns false (without writing `Y_bf16`) when the caller must
+    /// fall back to FP32 `iqr()`.
+    bool iqr_bf16(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w, uint16_t* Y_bf16, int64_t T,
+                  int64_t ldy = 0);
+    /// Paired IQR / MIX1 quantized dense projections sharing `X_f16[T, K]` (`out_kind`: 0=FP32, 1=BF16, 2=FP16).
+    /// Quantizes `X_f16` once (or reuses `iqr_cache_`) and dispatches `iqr::gemm_pair_ex`. Returns false without
+    /// writing outputs when the 3-GPU INT8 matrix-engine path is unavailable or shapes are incompatible.
+    bool iqr_pair(const uint16_t* X_f16, const strata::kernels::iqr::WeightDev& w0,
+                  const strata::kernels::iqr::WeightDev& w1, void* Y0, int64_t ldy0, int out_kind0, void* Y1,
+                  int64_t ldy1, int out_kind1, int64_t T);
+    /// Invalidate cached quantized INT8 activations stored in `scratch_` (call whenever the activation buffer is
+    /// overwritten in place before the next `iqr()` call).
+    void invalidate_iqr_cache() noexcept { iqr_cache_.valid = false; }
+    /// True when `scratch_` is large enough to hold all `T` rows of quantized `(xq, xs)` in one pass for `iqr()`.
+    bool can_cache_iqr(int64_t T, int64_t K, bool g256) const noexcept {
+        if (!scratch_ || T <= 0 || K <= 0) return false;
+        const size_t scr_bytes = static_cast<size_t>(scratch_elems_) * sizeof(uint16_t);
+        const size_t ngrp = static_cast<size_t>(K / (g256 ? 256 : 128));
+        const size_t per_row = static_cast<size_t>(K) + ngrp * sizeof(float);
+        return scr_bytes >= 512u + per_row && static_cast<size_t>(T) <= (scr_bytes - 512u) / per_row;
+    }
+    /// Retrieve the most recently quantized `(xq, xs)` still live in `scratch_` if it matches `(X_f16, T, K, rotated,
+    /// g256)`. Allows sharing one activation quantization across consecutive dense projections and MIX1 MoE.
+    bool iqr_cached_i8(const uint16_t* X_f16, int64_t T, int64_t K, bool rotated, bool g256, const int8_t*& xq,
+                       const float*& xs) const noexcept {
+        if (!iqr_cache_.valid || iqr_cache_.x != X_f16 || iqr_cache_.T != T || iqr_cache_.K != K ||
+            iqr_cache_.rotated != rotated || iqr_cache_.g256 != g256 || !iqr_cache_.xq || !iqr_cache_.xs) {
+            return false;
+        }
+        xq = iqr_cache_.xq;
+        xs = iqr_cache_.xs;
+        return true;
+    }
 
     /// W0-2 typed 16-bit dense prompt product (C2/C3/C4): tries W8A8 BF16 (`i8_gemm_bf16`), then FP8 BF16, then FP16
     /// (`native_half` when `allow_half`). Returns the actual written ActDtype (`BF16` or `FP16`), or `ActDtype::None`
@@ -213,6 +257,16 @@ private:
     strata::gpu::Event* side_ready_[2] = {};
     strata::gpu::Event* side_free_[2] = {};
     int side_cur_ = 0;
+    struct IqrActCache {
+        const uint16_t* x = nullptr;
+        int64_t T = 0;
+        int64_t K = 0;
+        bool rotated = false;
+        bool g256 = false;
+        const int8_t* xq = nullptr;
+        const float* xs = nullptr;
+        bool valid = false;
+    } iqr_cache_;
 };
 
 /// XESTRATA_DEQUANT_SIDE=1: the prompt path's dense-weight dequant on a side stream with a second GEMM scratch

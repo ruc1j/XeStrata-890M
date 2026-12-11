@@ -33,11 +33,11 @@ ALLOWED = [
     r'\bstrata_(?:mcp|prefix|checkpoint|tune|rejected_tool_calls)\b', r'"service": "strata"',
     r'strata:(?:[a-z_{]|$)', r'(?:HELP|TYPE) strata:', r'\bstrata\.(?:ple|[a-z_]+)\b', r'strata\.r1:',
     r'\bstrata_(?:version|commit)\b',
-    # the .strata model format (upstream's, Inkling-2-Mini's files): its extension, its magic and the format's name
-    r'\.strata\b', r'\bstrata-engine\b', r'Inkling-2-Mini-Strata\b', r'abliterated-Strata\b',
+    # the .strata model format (upstream's, Inkling-2-Mini's / Qwen4's files): its extension, its magic and the format's name
+    r'\.strata\b', r'\bstrata-engine\b', r'Inkling-2-Mini-Strata\b', r'Qwen4-35B-A3B-Strata\b', r'abliterated-Strata\b',
     # upstream's standalone Qwen4-35B-A3B engine, which the documents name (XeStrata has no program of that name)
     r'\bstrata-q4-lite\b',
-    r'STRATA(?:\\+x?0+)?\\+x01', r'format=strata\b',
+    r'STRATA(?:\\+x?0+)?\\+x01', r'format=strata\b', r'\bstrata_dual_coda_loop_v1\b',
     # .strata v1.2 (Qwen4-35B-A3B's builds): the format's name, the file's magic, upstream's converter and XeStrata's
     # packer named after the format, and their option that takes the file
     r'\bstrata_v\d', r'STRATA\\+x00', r'STRATA magic', r'\bqwen4_strata_\w+', r'--strata\b',

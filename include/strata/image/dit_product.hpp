@@ -192,6 +192,8 @@ struct DitProduct {
     /// y left as the product made it, for the reader to scale (W8A8's int32 sums or BF16 values, FP32 sums and rs):
     /// not with an adapter (a delta is FP32, added to scaled values)
     bool defer = false;
+    /// W8A8: x8 is unchanged since the previous product on the same stream (allows reusing prepared tiled-X).
+    bool same_input = false;
 };
 
 /// mf/moss/anima's W8A8 input: rows of up to `cols` int8 values, then two arrays of their scales taken in turn, so
@@ -201,6 +203,7 @@ struct DitI8Input {
     int64_t rows = 0, cols = 0;
     int next = 0;
     bool regular = false;      // false: Sylvester Hadamard, true: regular Hadamard (convrot)
+    bool fresh = true;         // true whenever slot() wrote (or is about to write) new int8 rows into q
     /// The int8 rows of x16 (rows scaled down by rs: their scales carry rs) for a product of K columns, and their
     /// scales; same_input: the previous product's (its int8 rows taken again)
     float* take(const uint16_t* x16, const float* rs, int64_t T, int64_t K, bool same_input, void* stream);
@@ -208,6 +211,7 @@ struct DitI8Input {
     /// a DiT's own kernel writes into q
     float* slot() {
         next ^= 1;
+        fresh = true;
         return reinterpret_cast<float*>(q + rows * cols) + next * rows;
     }
 };
