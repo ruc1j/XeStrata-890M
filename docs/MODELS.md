@@ -253,18 +253,22 @@ The GSQ-RCO builds are fast because these dense tensors are smaller too, not the
 
 Enpitsu-JA's change for Japanese is in the four tensors of the output head alone (`output.weight`,
 `output_hc_norm.weight`, `output_hc_down.weight`, `output_hc_up.weight`).
-A build that holds `output.weight` in Enpitsu-JA's type (Q6_K) takes the four into its trunk file as they are:
+A build that holds `output.weight` in Enpitsu-JA's type (Q6_K) takes the four into its trunk file in place:
 GSQ-RCO's Q2_K_XL, IQ3_XXS and IQ3_S, and Unsloth's UD-IQ4_XS.
-GSQ-RCO's IQ2_S holds `output.weight` as Q5_K and does not (the tool refuses it).
+When the two builds hold `output.weight` in different types (such as Enpitsu-JA v2's Q8_0 head, or writing into
+GSQ-RCO's Q5_K IQ2_S), pass `--out <new trunk file>` to write a new GGUF keeping the base file's metadata and trunk
+tensors byte for byte while taking the four head tensors in the donor's own types and sizes.
 The rest of the model stays the build's own: the change that makes the version under Enpitsu-JA refuse less, which
 is in the middle layers, does not come with the head.
 
-1. Copy the trunk file (`cp --reflink=auto <trunk file> <copy>`).
-1. `python3 tools/qwen4_output_head.py --donor <Enpitsu-JA's shard 1> --gguf <copy>` writes the head into the copy.
+1. For an in-place same-type copy, copy the trunk file (`cp --reflink=auto <trunk file> <copy>`) and run
+   `python3 tools/qwen4_output_head.py --donor <Enpitsu-JA's shard 1> --gguf <copy>`.
    Each tensor keeps the copy's type and place: a tensor of the same type gets the bytes, a small tensor of another
    type the values. It takes a few seconds.
-1. Build the pack from the copy (`tools/iq_pack.py`, as in the steps above). The pack keeps the three small tensors
-   itself, so it is built after the head is written.
+   When the head types differ, skip copying and run
+   `python3 tools/qwen4_output_head.py --donor <donor shard 1> --gguf <trunk file> --out <new trunk file>`.
+1. Build the pack from the copy (or new trunk file) with `tools/iq_pack.py`, as in the steps above. The pack keeps the
+   three small tensors itself, so it is built after the head is written.
    The MTP folder and the n-gram table are the original build's.
 
 Measured on the Radeon 890M with GSQ-RCO's IQ3_XXS (the answers with another language are out of 30, two rounds

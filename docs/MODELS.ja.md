@@ -192,13 +192,14 @@ GSQ-RCO のビルドが速いのは、エキスパートに加えて、これら
 
 Enpitsu-JA の日本語向けの変更は、出力の head の 4 つのテンソル（`output.weight`、`output_hc_norm.weight`、`output_hc_down.weight`、`output_hc_up.weight`）だけに入っています。
 `output.weight` を Enpitsu-JA と同じ型（Q6_K）で持つビルドには、この 4 つを幹のファイルにそのまま書き込めます。GSQ-RCO の Q2_K_XL、IQ3_XXS、IQ3_S と、Unsloth の UD-IQ4_XS がそうです。
-GSQ-RCO の IQ2_S は `output.weight` が Q5_K なので、書き込めません（道具が断ります）。
+`output.weight` の型が違う組み合わせ（Enpitsu-JA v2 の Q8_0 や、GSQ-RCO の IQ2_S の Q5_K など）では、`--out <新しい幹のファイル>` を渡すと、メタデータと幹のテンソルをそのままに head の 4 テンソルだけ donor の型と大きさで書き直した GGUF を作れます。
 本体は書き込まれる側のビルドのままです。Enpitsu-JA がもとにしたモデルの、拒否しにくくする変更（中間の層にあります）は入りません。
 
-1. 幹のファイルを写します（`cp --reflink=auto <幹のファイル> <写し>`）。
-1. `python3 tools/qwen4_output_head.py --donor <Enpitsu-JA のシャード 1> --gguf <写し>` で、写しに head を書き込みます。
+1. 同じ型で上書きする場合は幹のファイルを写し（`cp --reflink=auto <幹のファイル> <写し>`）、
+   `python3 tools/qwen4_output_head.py --donor <Enpitsu-JA のシャード 1> --gguf <写し>` を実行します。
    テンソルの型と場所は写しのままで、型が同じテンソルにはバイト列を、型が違う小さいテンソルには値を書きます。数秒で終わります。
-1. 写しから pack を作ります（上の手順の `tools/iq_pack.py`）。pack は小さい 3 つのテンソルを自分でも持つので、head を書いたあとで作ります。
+   型が違う場合は写しを作らず `python3 tools/qwen4_output_head.py --donor <donor のシャード 1> --gguf <幹のファイル> --out <新しい幹のファイル>` を実行します。
+1. 写し（または新しい幹のファイル）から pack を作ります（上の手順の `tools/iq_pack.py`）。pack は小さい 3 つのテンソルを自分でも持つので、head を書いたあとで作ります。
    MTP のフォルダと n-gram の表は、元のビルドのものをそのまま使います。
 
 Radeon 890M で、GSQ-RCO の IQ3_XXS に書き込んで測りました（混ざった答えは 30 個のうちの数で、head を移したビルドは 2 巡、配布のままのビルドは 1 巡。速さの条件は上の表と同じ）。

@@ -176,6 +176,49 @@ class OutputHead(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("the same file", err)
 
+    def test_out_rewrites_with_different_head_types(self):
+        kvs = KVS + [("tokenizer.ggml.tokens", "array:string", ["a", "b"])]
+        donor = self.donor(weight_type="Q8_0", kvs=kvs)
+        target = self.target(hc_type="BF16", kvs=kvs)
+        out_path = self.dir / "reheaded.gguf"
+        before_target = target.read_bytes()
+        others = {n: self.raw(target, n) for n in ("blk.0.attn_norm.weight", "token_embd.weight")}
+        rc, out, err = self.run_tool("--donor", donor, "--gguf", target, "--out", out_path)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("Q6_K -> Q8_0", out)
+        self.assertIn("reheaded.gguf: the output head written", out)
+        self.assertEqual(target.read_bytes(), before_target)   # base file is left untouched
+        g_out = G.GGUFFile(out_path)
+        self.assertEqual(g_out.metadata, G.GGUFFile(target).metadata)
+        self.assertEqual([t.name for t in g_out.tensors], [t.name for t in G.GGUFFile(target).tensors])
+        for name in H.HEAD:
+            want_t = H.find(G.GGUFFile(donor), name)
+            got_t = H.find(g_out, name)
+            self.assertEqual(got_t.type_name, want_t.type_name, name)
+            self.assertEqual(self.raw(out_path, name), self.raw(donor, name), name)
+        for name, data in others.items():
+            self.assertEqual(self.raw(out_path, name), data, name)
+
+    def test_out_dry_run_and_error_checks(self):
+        donor = self.donor(weight_type="Q8_0")
+        target = self.target()
+        out_path = self.dir / "dry.gguf"
+        rc, out, err = self.run_tool("--donor", donor, "--gguf", target, "--out", out_path, "--dry-run")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("nothing written (--dry-run)", out)
+        self.assertFalse(out_path.exists())
+        # refusing --out equal to --gguf or --donor
+        for same in (target, donor):
+            rc, _, err = self.run_tool("--donor", donor, "--gguf", target, "--out", same)
+            self.assertEqual(rc, 2)
+            self.assertIn("different file", err)
+        # refusing shape mismatch on --out
+        bad_target = self.target(vocab=2 * VOCAB)
+        rc, _, err = self.run_tool("--donor", donor, "--gguf", bad_target, "--out", out_path)
+        self.assertEqual(rc, 1)
+        self.assertIn("output.weight is [256, 8] in the donor", err)
+        self.assertFalse(out_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
