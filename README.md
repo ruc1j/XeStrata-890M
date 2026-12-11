@@ -271,6 +271,27 @@ Inkling-2-Mini (QSA), SenseNova-Loop-9B, ERNIE-5.5, GigaChat 4 37B-A4B and more)
 have not been run in this fork. The list is in [docs/MODELS.md](docs/MODELS.md).
 An `image-only` choice installs no text model and runs only image generation, the tools and video.
 
+### Qwen4-35B-A3B
+
+Qwen4-35B-A3B (35B, 3B active) runs on the 890M too.
+Setup cannot choose it yet: build the engine in Qwen4-35B-A3B's shape (`-DSTRATA_GEOMETRY=q4_lite`) and convert the
+model's files. An engine built in that shape does not run Qwen3.8-Flash-Next. The steps are in
+[docs/MODELS.md](docs/MODELS.md#qwen4-35b-a3b).
+
+The speed on the 890M (all the experts in RAM; decode over 6 short chats, greedy, 200 tokens):
+
+| Build | Shard 1 | decode (MTP) | decode (no MTP) | prefill, 3,389 tokens |
+| --- | ---: | ---: | ---: | ---: |
+| [GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) IQ2_S | 13.4 GB | 62.7 tok/s | 36.6 tok/s | 622 tok/s |
+| GSQ-RCO IQ3_XXS | 15.5 GB | 53.7 tok/s | 34.5 tok/s | 610 tok/s |
+| [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) UD-IQ4_XS | 20.5 GB | 47.2 tok/s | 30.1 tok/s | 589 tok/s |
+
+Each build also needs the PLE table (Unsloth's shard 2, 11.5 GB).
+The original Qwen4-35B-A3B sometimes mixes Simplified Chinese or Hangul into Japanese answers.
+[Enpitsu-JA](https://huggingface.co/yasono-enpitsu/Qwen4-35B-A3B-Enpitsu-JA-GGUF)'s output head, written into another
+build (`tools/qwen4_output_head.py`), stopped the mixing at the same speed. In exchange, the build no longer
+translates into Korean or Simplified Chinese.
+
 ### Image generation (optional)
 
 A model that makes images (Qwen-Image-2.1, Mage-Flow, MageTrail, HunyuanImage 3.0, MOSS-Image, Anima, P-H3-Image

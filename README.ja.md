@@ -205,6 +205,25 @@ AMD の GPU では intel/llvm の DPC++ の HIP のターゲットでその SYCL
 このフォークでは動かしていません。一覧は [docs/MODELS.ja.md](docs/MODELS.ja.md) にあります。
 文章のモデルを入れずに、画像の生成と道具と動画だけを使う `image-only` も選べます。
 
+### Qwen4-35B-A3B
+
+Qwen4-35B-A3B（35B、稼働 3B）も 890M で動きます。
+setup ではまだ選べないので、エンジンを Qwen4-35B-A3B の形（`-DSTRATA_GEOMETRY=q4_lite`）でビルドし、モデルのファイルを変換して使います。
+この形でビルドしたエンジンでは、Qwen3.8-Flash-Next は動きません。手順は [docs/MODELS.ja.md](docs/MODELS.ja.md#qwen4-35b-a3b) を見てください。
+
+890M での速さです（エキスパートはすべて RAM に置きます。decode は短い会話 6 つ、greedy、200 トークン）。
+
+| ビルド | シャード 1 | decode（MTP あり） | decode（MTP なし） | prefill 3,389 トークン |
+| --- | ---: | ---: | ---: | ---: |
+| [GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) の IQ2_S | 13.4 GB | 62.7 tok/s | 36.6 tok/s | 622 tok/s |
+| GSQ-RCO の IQ3_XXS | 15.5 GB | 53.7 tok/s | 34.5 tok/s | 610 tok/s |
+| [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) の UD-IQ4_XS | 20.5 GB | 47.2 tok/s | 30.1 tok/s | 589 tok/s |
+
+どのビルドにも、別に PLE の表（Unsloth のシャード 2、11.5 GB）が要ります。
+元の Qwen4-35B-A3B は、日本語の答えに簡体字やハングルが混ざることがあります。
+[Enpitsu-JA](https://huggingface.co/yasono-enpitsu/Qwen4-35B-A3B-Enpitsu-JA-GGUF) の出力の head をほかのビルドに移すと（`tools/qwen4_output_head.py`）、速さは同じまま混入が止まりました。
+その代わり、韓国語と簡体字の中国語へは訳せなくなります。
+
 ### 画像の生成（任意）
 
 文章のモデルと一緒に（`image-only` なら画像のモデルだけを）、Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima、
