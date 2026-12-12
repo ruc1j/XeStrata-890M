@@ -74,5 +74,14 @@ bool bf16_gemv_fp32_swiglu(const float* x, const uint16_t* w_gate, const uint16_
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream);
+/// Multi-token FP32-activation GEMV against Q8_0 row-split weights (`kNativeQ8Rows`: n_in int8 values, then n_in/32
+/// fp16 scales per row; n_in must be a multiple of 128). Supports 1..kWindowMaxT tokens and optional skip_a/skip_b.
+void q8_rows_gemv_fp32_multi(const float* x, int64_t ldx, const uint8_t* w_q8, float* y, int64_t ldy, int64_t n_in,
+                             int64_t n_out, int n_tok, void* stream, const int32_t* skip_a = nullptr,
+                             const int32_t* skip_b = nullptr);
+/// Same as q8_rows_gemv_fp32_multi plus a 1-row BF16 auxiliary projection (`w_aux` -> `y_aux`) in the same launch.
+void q8_rows_gemv_fp32_multi_aux(const float* x, int64_t ldx, const uint8_t* w_q8, float* y, int64_t ldy, int64_t n_in,
+                                 int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                                 void* stream);
 
 }  // namespace strata::kernels

@@ -53,6 +53,9 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The same with F32 weights (a model whose alpha/beta are not BF16: the plain engine widens them to F32 as it loads).
 void gdn_ab_multi(const float* x, const float* w_alpha, const float* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
+/// Same as gdn_ab_multi for Q8_0 row-split (`kNativeQ8Rows`) weights (n_embd multiple of 32).
+void gdn_ab_multi(const float* x, const uint8_t* w_alpha, const uint8_t* w_beta, const float* dt, const float* ssm_a,
+                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
@@ -264,6 +267,22 @@ struct HeadSketch {
 };
 /// One input row (q8_1, as native_mmvq reads it): the sketch's 4 best rows of every 128 into cand (n_pad / 32 ids).
 void head_sketch_candidates(const HeadSketch& sk, const void* x_q8_1, int32_t* cand, void* stream);
+/// Pack `n_chunk` BF16 rows starting at `row0` into a HeadSketch's coalesced 1-bit sign words and mean-|w| scales.
+void head_sketch_pack_bf16(const uint16_t* bf16_rows, uint32_t* bits, float* scale, int64_t row0, int64_t n_chunk,
+                           int n_in, void* stream);
+/// Scratch uint32 count needed by `head_sketch_candidates_multi` for a vocabulary of `n_rows`.
+inline size_t head_sketch_multi_scratch_u32(int64_t n_rows) {
+    const size_t n_wg = (size_t) ((n_rows + 255) / 256);
+    return 8 * n_wg + 8 + 256 + 16;
+}
+/// Multi-token 1-bit head sketch (1..8 tokens) with global histogram top-K selection across the entire vocabulary:
+/// reads the 1-bit sketch once across all `n_tok` rows, writes approximate logits to `approx_logits[t * sk.n_rows + row]`,
+/// and selects up to `max_cand` globally top-scoring union candidate rows into `cand` (unused tail slots set to -1).
+void head_sketch_candidates_multi(const HeadSketch& sk, const void* x_q8_1, int n_tok, float* approx_logits,
+                                  int32_t* cand, int max_cand, uint32_t* scratch, void* stream);
+/// Scatter `n_tok` rows of `n_cand` candidate logits into `dst[t * n_vocab + cand[i]] = src[t * n_cand + i]`.
+void scatter_indexed_rows(const float* src, const int32_t* cand, int n_cand, int n_tok, float* dst, int n_vocab,
+                          void* stream);
 /// The best of n_cand candidates' exact logits (its row id from cand) and its probability among them.
 void head_sketch_pick(const float* logits, const int32_t* cand, int n_cand, int32_t* out_id, float* out_prob, void* stream);
 /// probs[t] = softmax(logits[t])[ids[t]] for n_rows rows of n_vocab (the probability of each row's argmax).

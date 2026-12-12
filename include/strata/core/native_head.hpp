@@ -11,6 +11,7 @@
 
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iqr.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 namespace strata::core {
 
@@ -36,10 +37,18 @@ public:
     int type() const { return type_; }
     /// Bytes of one vocabulary row.
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
+    /// Optional 1-bit sign sketch for 2-stage multi-token decode head (null when disabled or unsupported).
+    const strata::kernels::HeadSketch* sketch() const { return sk_.bits != nullptr ? &sk_ : nullptr; }
+    /// Global candidate row count for the 2-stage decode head (`XESTRATA_HEAD_SKETCH_CAND`, default 6144).
+    int sketch_max_cand() const { return sk_max_cand_; }
 
 private:
     void* weights_ = nullptr;
     void* scratch_ = nullptr;
+    uint32_t* sk_bits_ = nullptr;
+    float* sk_scale_ = nullptr;
+    strata::kernels::HeadSketch sk_{};
+    int sk_max_cand_ = 6144;
     strata::kernels::iqr::WeightDev iqr_{};
     bool iqr_loaded_ = false;
     uint64_t bytes_ = 0;

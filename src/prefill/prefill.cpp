@@ -3520,7 +3520,8 @@ void Prefill::Impl::dense_run(const void* w, int type, int64_t w_rows, int64_t K
 // gated.  False (nothing done) where a copy or the buffers are missing, or the BF16 low parts are in use.
 bool Prefill::Impl::hc_ok(const core::WeightRef* wd, const core::WeightRef* wu) const {
     return lo_pad != nullptr && Xqd != nullptr && mmq_ctx != nullptr && xn16_lo == nullptr && wd->hc_q8 != nullptr &&
-           wu->hc_q8 != nullptr && wd->hc_q8_rows == LR_PAD && wu->hc_q8_rows == D && wd->ne0 == D && wu->ne0 == LR;
+           wu->hc_q8 != nullptr && wd->hc_q8_fmt == 0 && wu->hc_q8_fmt == 0 && wd->hc_q8_rows == LR_PAD &&
+           wu->hc_q8_rows == D && wd->ne0 == D && wu->ne0 == LR;
 }
 // The norm kernels write the int8 rows themselves (gr_norm_rs / gr_write_norm_rs with xq8: xqd_src is then xn16);
 // a norm that did not (the control vector's) is quantized here from the BF16 image.

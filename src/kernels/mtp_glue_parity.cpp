@@ -13,6 +13,7 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -144,6 +145,72 @@ void read_case(int T, bool q8, std::mt19937& rng, void* s) {
         if (p) strata::gpu::free(p);
 }
 
+// Verify head_sketch_pack_bf16 + global top-K head_sketch_candidates_multi + scatter_indexed_rows across T=1, 4, 8.
+void sketch_multi_case(std::mt19937& rng, void* s) {
+    constexpr int kRows = 2048, kIn = 256, kMaxCand = 128;
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> wf((size_t) kRows * kIn);
+    for (float& v : wf) v = nd(rng);
+    // Plant 8 distinct high-signal rows across both block 0 (low IDs 3, 17, 42, 99) and high IDs (513, 1024, 1500, 2001).
+    const int planted[8] = {3, 17, 42, 99, 513, 1024, 1500, 2001};
+    std::vector<float> xf((size_t) 8 * (size_t) kIn);
+    for (int t = 0; t < 8; ++t) {
+        for (int c = 0; c < kIn; ++c) {
+            const float v = ((rng() & 1u) ? 1.0f : -1.0f) * 1.5f;
+            xf[(size_t) t * kIn + c] = v;
+            wf[(size_t) planted[t] * kIn + c] = v;
+        }
+    }
+    std::vector<uint16_t> wbf((size_t) kRows * kIn);
+    for (size_t i = 0; i < wbf.size(); ++i) {
+        uint32_t u;
+        std::memcpy(&u, &wf[i], 4);
+        wbf[i] = (uint16_t) (u >> 16u);
+    }
+    uint16_t* dwbf = up(wbf);
+    const size_t bits_words = (size_t) (kRows / 32) * (size_t) (kIn / 32) * 32;
+    uint32_t* dbits = dev<uint32_t>(bits_words);
+    float* dscale = dev<float>(kRows);
+    k::head_sketch_pack_bf16(dwbf, dbits, dscale, 0, kRows, kIn, s);
+    k::HeadSketch sk{dbits, dscale, kRows, kRows, kIn};
+    float* dx = up(xf);
+    uint8_t* dxq = dev<uint8_t>((size_t) 8 * (size_t) (kIn / 32) * 36);
+    k::quantize_q8_1(dx, dxq, kIn, 8, k::Q81Rule::Decode, s);
+    float* dapprox = dev<float>((size_t) 8 * (size_t) kRows);
+    int32_t* dcand = dev<int32_t>(kMaxCand);
+    uint32_t* dscr = dev<uint32_t>(k::head_sketch_multi_scratch_u32(kRows));
+    float* dsrc = dev<float>((size_t) 8 * (size_t) kMaxCand);
+    for (int T : {1, 4, 8}) {
+        k::head_sketch_candidates_multi(sk, dxq, T, dapprox, dcand, kMaxCand, dscr, s);
+        strata::gpu::stream_sync(s);
+        const std::vector<int32_t> cand = down(dcand, kMaxCand);
+        bool all_found = true;
+        for (int t = 0; t < T; ++t) {
+            bool found = false;
+            for (int32_t id : cand)
+                if (id == planted[t]) { found = true; break; }
+            if (!found) all_found = false;
+        }
+        verdict(all_found, "head_sketch_candidates_multi global top-K", T, kMaxCand);
+        // Scatter sentinel exact values and verify they overwrite approx_logits at cand positions.
+        std::vector<float> src((size_t) T * kMaxCand);
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < kMaxCand; ++i) src[(size_t) t * kMaxCand + i] = 1000.0f + (float) (t * 256 + i);
+        strata::gpu::copy(dsrc, src.data(), src.size() * 4);
+        k::scatter_indexed_rows(dsrc, dcand, kMaxCand, T, dapprox, kRows, s);
+        strata::gpu::stream_sync(s);
+        const std::vector<float> out = down(dapprox, (size_t) T * kRows);
+        bool scat_ok = true;
+        for (int t = 0; t < T && scat_ok; ++t)
+            for (int i = 0; i < kMaxCand; ++i)
+                if (cand[i] >= 0 && out[(size_t) t * kRows + cand[i]] != src[(size_t) t * kMaxCand + i]) scat_ok = false;
+        verdict(scat_ok, "scatter_indexed_rows", T, kMaxCand);
+    }
+    for (void* p : {(void*) dwbf, (void*) dbits, (void*) dscale, (void*) dx, (void*) dxq, (void*) dapprox,
+                    (void*) dcand, (void*) dscr, (void*) dsrc})
+        strata::gpu::free(p);
+}
+
 }  // namespace
 
 int main() try {
@@ -157,6 +224,7 @@ int main() try {
         for (int q8 = 0; q8 < 2; ++q8)
             for (int T = 1; T <= k::kFusedGrMaxT; ++T) read_case(T, q8 != 0, rng, s);
     else std::printf("  (no fused read on this device: the folded read is not checked)\n");
+    sketch_multi_case(rng, s);
     strata::gpu::stream_destroy(s);
     std::printf("mtp_glue: %d cases, %d failures\n", g_cases, g_bad);
     if (g_bad) return 1;

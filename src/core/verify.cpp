@@ -1115,6 +1115,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         iqr_moe_xq_ = b.take<int8_t>(T * N);
         iqr_moe_xs_ = b.take<float>(T * ((N + 127) / 128));
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+        if (head_ != nullptr && head_->sketch() != nullptr) {
+            head_cand_cap_ = head_->sketch_max_cand();
+            head_cand_ = b.take<int32_t>((uint64_t) head_cand_cap_);
+            head_cand_logits_ = b.take<float>(T * (uint64_t) head_cand_cap_);
+            head_sketch_scratch_ = b.take<uint32_t>(strata::kernels::head_sketch_multi_scratch_u32(n_vocab_));
+        }
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         redo_hist_ = b.take<float>(HS);
@@ -1416,8 +1422,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         ple_batch && T > 1 && ss.ple.w.key_bf16 != nullptr) {
         if (!strata::gpu::stream_fork(cs, fetch_side_)) { err = std::string("verify PLE branch: ") + strata::gpu::last_error(); return false; }
         try {
-            bf16_gemv_fp32_mmvf_multi(ple_, N, ss.ple.w.key_bf16, ple_key_, g.hc_dim(), N, g.hc_dim(), T, fetch_side_);
-            bf16_gemv_fp32_mmvf_multi(ple_, N, ss.ple.w.value_bf16, ple_val_, N, N, N, T, fetch_side_);
+            if (ss.ple.w.key_q8 != nullptr && (N % 128) == 0)
+                q8_rows_gemv_fp32_multi(ple_, N, ss.ple.w.key_q8, ple_key_, g.hc_dim(), N, g.hc_dim(), T, fetch_side_);
+            else
+                bf16_gemv_fp32_mmvf_multi(ple_, N, ss.ple.w.key_bf16, ple_key_, g.hc_dim(), N, g.hc_dim(), T, fetch_side_);
+            if (ss.ple.w.value_q8 != nullptr && (N % 128) == 0)
+                q8_rows_gemv_fp32_multi(ple_, N, ss.ple.w.value_q8, ple_val_, N, N, N, T, fetch_side_);
+            else
+                bf16_gemv_fp32_mmvf_multi(ple_, N, ss.ple.w.value_bf16, ple_val_, N, N, N, T, fetch_side_);
         } catch (const std::exception& e) {
             err = std::string("verify PLE batch: ") + e.what();
             return false;
@@ -1505,7 +1517,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (!strata::gpu::stream_join(cs, fetch_side_)) { err = std::string("verify PLE branch: ") + strata::gpu::last_error(); return false; }
             } else if (batched) {
                 try {
-                    if (pw.key_bf16 != nullptr) {
+                    if (pw.key_q8 != nullptr && (N % 128) == 0) {
+                        q8_rows_gemv_fp32_multi(ple_ + tb * N, N, pw.key_q8, ple_key_ + (size_t) tb * HD_PLE,
+                                                HD_PLE, N, HD_PLE, n, cs);
+                    } else if (pw.key_bf16 != nullptr) {
                         bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * HD_PLE,
                                                   HD_PLE, N, HD_PLE, n, cs);
                     } else {
@@ -1513,7 +1528,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * HD_PLE,
                                     (int) N, (int) HD_PLE, n, cs);
                     }
-                    bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.value_bf16, ple_val_ + tb * N, N, N, N, n, cs);
+                    if (pw.value_q8 != nullptr && (N % 128) == 0)
+                        q8_rows_gemv_fp32_multi(ple_ + tb * N, N, pw.value_q8, ple_val_ + tb * N, N, N, N, n, cs);
+                    else
+                        bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.value_bf16, ple_val_ + tb * N, N, N, N, n, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE batch: ") + e.what();
                     return false;
@@ -1573,8 +1591,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
                 if (wd[half]->hc_q8 != nullptr && wu[half]->hc_q8 != nullptr) {   // STRATA_HC_Q8
                     a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
+                    a.hc_fmt = static_cast<HcQuantFmt>(wd[half]->hc_q8_fmt);
                     // the first half's mixed as q8_1 too, for the GDN / QSA projections (no quantize launch)
-                    if (half == 0 && fused_gr_q8_fuse()) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
+                    if (half == 0 && wd[half]->hc_q8_fmt == 0 && wu[half]->hc_q8_fmt == 0 && fused_gr_q8_fuse())
+                        a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                 }
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
@@ -1586,7 +1606,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         };
         gr_read_group(0, pending, inj2_, inj_);
         // the read wrote mixed's q8_1 into xq_ itself (STRATA_HC_Q8's 32-column up)
-        const bool mixed_q8 = wd[0]->hc_q8 != nullptr && wu[0]->hc_q8 != nullptr && fused_gr_q8_fuse();
+        const bool mixed_q8 = wd[0]->hc_q8 != nullptr && wu[0]->hc_q8 != nullptr &&
+                              wd[0]->hc_q8_fmt == 0 && wu[0]->hc_q8_fmt == 0 && fused_gr_q8_fuse();
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
         try {
@@ -1614,9 +1635,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (!mixed_q8 && (!wqkv->iq || !wg->iq)) quantize_q8_1(xm, xq_, (int) N, n, Q81Rule::Decode, cs);
                 if (br) {   // a/b and z beside q/k/v and the conv: they read only this layer's input (xm, xq_)
                     if (!fork(0)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
-                    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                                 (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
-                                 (int) HV, n, df_side_[0]);
+                    if (wa->bf16_q8 != nullptr && wb->bf16_q8 != nullptr)
+                        gdn_ab_multi(xm, (const uint8_t*) wa->bf16_q8, (const uint8_t*) wb->bf16_q8,
+                                     (const float*) wdt->data, (const float*) wsa->data, gate + (size_t) tb * HV,
+                                     beta + (size_t) tb * HV, (int) N, (int) HV, n, df_side_[0]);
+                    else
+                        gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                     (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
+                                     (int) HV, n, df_side_[0]);
                     if (!fork(1)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                 df_side_[1]);
@@ -1675,6 +1701,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                                            (const float*) wdt->data, (const float*) wsa->data,
                                                            gate + (size_t) tb * HV, beta + (size_t) tb * HV, n,
                                                            (int) HV, cs);
+                    } else if (wa->bf16_q8 != nullptr && wb->bf16_q8 != nullptr) {
+                        gdn_ab_multi(xm, (const uint8_t*) wa->bf16_q8, (const uint8_t*) wb->bf16_q8,
+                                     (const float*) wdt->data, (const float*) wsa->data, gate + (size_t) tb * HV,
+                                     beta + (size_t) tb * HV, (int) N, (int) HV, n, cs);
                     } else
                         gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                      (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
@@ -1879,15 +1909,26 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     // above it, the device-side skip (sel_all_a/b) still covers a streamed K/V, which has no such graph
                     if (!qsa_below_bound_) {
                         if (!fork(1)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
-                                                  qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, df_side_[1], sel_all_a,
-                                                  sel_all_b);
+                        if (wiq->bf16_q8 != nullptr && (N % 128) == 0)
+                            q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) wiq->bf16_q8,
+                                                    qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, df_side_[1],
+                                                    sel_all_a, sel_all_b);
+                        else
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
+                                                      qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, df_side_[1],
+                                                      sel_all_a, sel_all_b);
                         norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ,
                                      df_side_[1]);
                     }
                 }
-                if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, cs);
-                else for (int t = tb; t < te; ++t)
+                if (qb) {
+                    if (wik->bf16_q8 != nullptr && (N % 128) == 0)
+                        q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) wik->bf16_q8, idx_raw + tb * ID, ID,
+                                                N, ID, n, cs);
+                    else
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID,
+                                                  N, ID, n, cs);
+                } else for (int t = tb; t < te; ++t)
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
                 // K and V in one launch where the pair's layout applies (including heterogeneous quant pairs)
@@ -2053,8 +2094,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     if (st.kv_i4r != 0) fwht_i4r(qcur_ + tb * NH * HD, (int64_t) n * NH, (int) HD, false, cs);
                     else if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
                     if (!qsa_below_bound_) {
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
-                                                  qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs, sel_all_a, sel_all_b);
+                        if (wiq->bf16_q8 != nullptr && (N % 128) == 0)
+                            q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) wiq->bf16_q8,
+                                                    qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs, sel_all_a,
+                                                    sel_all_b);
+                        else
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data,
+                                                      qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs, sel_all_a,
+                                                      sel_all_b);
                         norm_rope(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ);
                     }
                 } else {
@@ -2315,13 +2362,25 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             try {
                 // the shared expert's scalar gate as one more work-group of the router's launch (upstream b08cf3e1)
                 const WeightRef* w_sg = v.get("ffn_gate_inp_shexp.weight");
-                if (lfuse_gate && n > 1 && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32)
-                    g_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                            logits_ + tb * NE, NE, N, NE, n, (const uint16_t*) w_sg->data,
-                                                            sh_g_ + tb, 1, cs);
-                if (!g_ready)
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE,
-                                              N, NE, n, cs);
+                if (w_router->bf16_q8 != nullptr && (N % 128) == 0) {
+                    if (lfuse_gate && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32) {
+                        q8_rows_gemv_fp32_multi_aux(mixed_ + tb * N, N, (const uint8_t*) w_router->bf16_q8,
+                                                    logits_ + tb * NE, NE, N, NE, n, (const uint16_t*) w_sg->data,
+                                                    sh_g_ + tb, 1, cs);
+                        g_ready = true;
+                    } else {
+                        q8_rows_gemv_fp32_multi(mixed_ + tb * N, N, (const uint8_t*) w_router->bf16_q8,
+                                                logits_ + tb * NE, NE, N, NE, n, cs);
+                    }
+                } else {
+                    if (lfuse_gate && n > 1 && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32)
+                        g_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                logits_ + tb * NE, NE, N, NE, n,
+                                                                (const uint16_t*) w_sg->data, sh_g_ + tb, 1, cs);
+                    if (!g_ready)
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                  logits_ + tb * NE, NE, N, NE, n, cs);
+                }
                 if (loop_on && la.has_lora(pass, l, strata::kernels::flash_loop::Target::MoeGate))
                     strata::kernels::flash_loop::lora_add(mixed_ + tb * N, (int) N, logits_ + tb * NE, (int) NE, pass, l,
                                                           strata::kernels::flash_loop::Target::MoeGate, n, cs);
@@ -2738,7 +2797,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         if (head_fold) { a.bo_prev = bo_ + (size_t) t * N; a.inj_prev = inj2_ + (size_t) t * HC; }
                         a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
                         a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
-                        if (mix_q8) { a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8; }
+                        if (mix_q8) {
+                            a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
+                            a.hc_fmt = static_cast<HcQuantFmt>(hd->hc_q8_fmt);
+                        }
                         a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC; a.mixed = head_mixed_ + t * N;
                         a.n_embd = (int) N; a.hc_lr = (int) g.hc_lr;
                     }
@@ -2765,7 +2827,18 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     strata::kernels::iqr::logits_i8(*iq_h, head_mixed_, N, T, head_logits_, n_vocab_, cs);
                 } else {
                     quantize_q8_1(head_mixed_, xq_, (int) N, T, Q81Rule::Decode, cs);
-                    native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                    if (const auto* sk = head_->sketch();
+                        sk != nullptr && head_cand_ != nullptr && head_cand_logits_ != nullptr &&
+                        head_sketch_scratch_ != nullptr && T <= 8 && T <= max_t_) {
+                        const int n_cand = head_cand_cap_;
+                        head_sketch_candidates_multi(*sk, xq_, T, head_logits_, head_cand_, n_cand,
+                                                     head_sketch_scratch_, cs);
+                        native_mmvq_indexed(head_->type(), head_->weights(), xq_, head_cand_logits_, (int) N, n_cand,
+                                            head_cand_, nullptr, cs, T);
+                        scatter_indexed_rows(head_cand_logits_, head_cand_, n_cand, T, head_logits_, (int) n_vocab_, cs);
+                    } else {
+                        native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                    }
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();

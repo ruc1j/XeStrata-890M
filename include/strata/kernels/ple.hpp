@@ -65,6 +65,9 @@ struct PleWeights {
     /// Plan v0.3 P6: the IQ model files keep `ple_key` in BF16 ([n_embd, hc_dim], `w[o*n_embd+i]`); when set it
     /// replaces both key paths above.
     const uint16_t* key_bf16 = nullptr;
+    /// Optional Q8_0 row-split copies (`kNativeQ8Rows`) of `ple_key` and `ple_value` for decode (`XESTRATA_BF16_Q8`).
+    const uint8_t* key_q8 = nullptr;
+    const uint8_t* value_q8 = nullptr;
     /// The key (hc_dim) and value (n_embd) projections of `emb`, computed by the caller for a verify window's rows at
     /// once (the same kernels' multi-row forms); ple_block then copies them instead of running its own (upstream
     /// d92c9feb)

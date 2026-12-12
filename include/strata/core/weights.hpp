@@ -101,6 +101,11 @@ struct WeightRef {
     /// XeStrata-890M: the rows hc_q8 holds, ne1 rounded up to 128 with zero rows after (the prefill's int8 products
     /// take 128 outputs a tile); 0 when there is no copy
     int64_t hc_q8_rows = 0;
+    /// Format of hc_q8 (strata::kernels::HcQuantFmt: 0=Q8_0, 1=Q4_1, 2=Q4_0, 3=Q5_0).
+    uint8_t hc_q8_fmt = 0;
+    /// Optional Q8_0 row-split copy (`kNativeQ8Rows`) of a BF16 decode projection (router, PLE, indexer, GDN a/b),
+    /// owned by NativeDense; `data` keeps the BF16 copy for prefill.
+    const void* bf16_q8 = nullptr;
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;

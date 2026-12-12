@@ -6368,6 +6368,7 @@ int main(int argc, char** argv) {
         if (!wk->quantized()) {
             // plan v0.3 P6: the IQ model files' BF16 key (the pack's extra.bin, raw BF16)
             ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
+            ss.ple.w.key_q8 = (const uint8_t*) wk->bf16_q8;
         } else if (wk->data != nullptr) {
             ss.ple.w.key_codes = (const uint8_t*) wk->data;
             ss.ple.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
@@ -6391,6 +6392,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
+        ss.ple.w.value_q8 = (const uint8_t*) wv->bf16_q8;
         ss.ple.w.norm_key = (const float*) wnk->data;
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;

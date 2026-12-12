@@ -18,6 +18,7 @@
 
 #include "ggml.h"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -362,6 +363,77 @@ void pair_unequal_iq4xs(P::Device& dev) {
     }
 }
 
+// Verify multi-column native_mmvq_indexed (including launch_iq4xs_lds_indexed and launch_row_slm_indexed for
+// ncols >= 3 and negative cand / vocab_map) and GPU Q8_0 -> Q4_1 conversion.
+void indexed_and_q41(P::Device& dev) {
+    constexpr int kCand = 96;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<int32_t> cand(kCand), vmap(kRows);
+    for (int i = 0; i < kRows; ++i) vmap[i] = kRows - 1 - i;
+    for (int i = 0; i < kCand; ++i) cand[i] = (i % 19 == 0) ? -1 : ((i * 7 + 3) % kRows);
+    const int32_t* dcand = dev.upload(cand);
+    const int32_t* dvmap = dev.upload(vmap);
+    auto check_indexed = [&](int raw_type, int run_type, const char* label) {
+        const std::vector<uint8_t> w = weights(raw_type, kRows, kCols);
+        uint8_t* dw = dev.upload(w);
+        if (run_type == K::kNativeQ8Rows) K::native_q8_0_to_rows(dw, kCols, kRows, P::stream());
+        else if (run_type == K::kNativeQ6KRows) K::native_q6_k_to_rows(dw, kCols, kRows, P::stream());
+        for (int ncols : {1, 2, 3, 4, 8}) {
+            std::vector<float> x((size_t) ncols * kCols);
+            for (float& v : x) v = nd(rng());
+            const float* dx = dev.upload(x);
+            uint8_t* dxq = dev.alloc<uint8_t>((size_t) ncols * kCols / 32 * 36);
+            float* dfull = dev.alloc<float>((size_t) ncols * kRows);
+            float* didx = dev.alloc<float>((size_t) ncols * kCand);
+            K::quantize_q8_1(dx, dxq, kCols, ncols, K::Q81Rule::Decode, P::stream());
+            K::native_mmvq(run_type, dw, dxq, dfull, kCols, kRows, ncols, P::stream());
+            const bool ok_launch =
+                K::native_mmvq_indexed(run_type, dw, dxq, didx, kCols, kCand, dcand, dvmap, P::stream(), ncols);
+            P::sync();
+            std::vector<float> full((size_t) ncols * kRows), got((size_t) ncols * kCand);
+            P::copy_out(full.data(), dfull, full.size());
+            P::copy_out(got.data(), didx, got.size());
+            bool ok = ok_launch;
+            for (int c = 0; ok && c < ncols; ++c) {
+                for (int i = 0; i < kCand; ++i) {
+                    const float want = cand[i] < 0 ? 0.0f : full[(size_t) c * kRows + vmap[cand[i]]];
+                    if (std::bit_cast<uint32_t>(want) != std::bit_cast<uint32_t>(got[(size_t) c * kCand + i])) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            char what[96];
+            std::snprintf(what, sizeof what, "%-10s indexed+vmap cols=%d: bit for bit", label, ncols);
+            report(what, ok);
+        }
+    };
+    check_indexed(23, 23, "IQ4_XS");
+    check_indexed(8, K::kNativeQ8Rows, "Q8_0_rows");
+    check_indexed(14, K::kNativeQ6KRows, "Q6_K_rows");
+    // native_q8_0_to_q4_1 against direct float reference
+    const std::vector<uint8_t> w8 = weights(8, 64, kCols);
+    const uint8_t* dw8 = dev.upload(w8);
+    uint8_t* dw41 = dev.alloc<uint8_t>((size_t) 64 * (kCols / 32) * 20);
+    K::native_q8_0_to_q4_1(dw8, dw41, (int64_t) 64 * (kCols / 32), P::stream());
+    std::vector<float> x(kCols);
+    for (float& v : x) v = nd(rng());
+    const float* dx = dev.upload(x);
+    uint8_t* dxq = dev.alloc<uint8_t>((size_t) (kCols / 32) * 36);
+    float* dy8 = dev.alloc<float>(64);
+    float* dy41 = dev.alloc<float>(64);
+    K::quantize_q8_1(dx, dxq, kCols, 1, K::Q81Rule::Decode, P::stream());
+    K::native_mmvq(8, dw8, dxq, dy8, kCols, 64, 1, P::stream());
+    K::native_mmvq(3, dw41, dxq, dy41, kCols, 64, 1, P::stream());
+    P::sync();
+    std::vector<float> y8(64), y41(64);
+    P::copy_out(y8.data(), dy8, 64);
+    P::copy_out(y41.data(), dy41, 64);
+    double err = 0.0, ref = 0.0;
+    for (int i = 0; i < 64; ++i) { err += std::fabs((double) y8[i] - y41[i]); ref += std::fabs((double) y8[i]); }
+    report("Q8_0->Q4_1 GPU convert vs Q8_0 MMVQ", ref > 0.0 && err / ref < 0.10);
+}
+
 }  // namespace
 
 int main() try {
@@ -370,6 +442,7 @@ int main() try {
     for (int t : kTypes) product(dev, t);
     product_pq2_0(dev);
     pair_unequal_iq4xs(dev);
+    indexed_and_q41(dev);
     layout(dev, 14, K::kNativeQ6KRows, "kNativeQ6KRows");
     layout(dev, 8, K::kNativeQ8Rows, "kNativeQ8Rows");
     std::printf("mmvq_parity: %d failures\n", g_fail);
