@@ -2366,12 +2366,14 @@ function releasePending(i) {
   const q = queueOf(), out = i == null ? q.splice(0) : q.splice(i, 1);
   if (!out.length) return;
   syncPending();
-  for (const p of out.reverse()) {
-    $("input").value = $("input").value.trim() ? `${p.text}\n\n${$("input").value}` : p.text;
-    attachments = [...p.images, ...p.files, ...attachments];
-  }
+  for (const p of out.reverse()) returnToComposer(p);
   renderAttachments(); autosize();
   setBusy(!!busy);
+}
+// a message back in the message box, above what is there already (its pictures and files before the attachments)
+function returnToComposer(p) {
+  $("input").value = $("input").value.trim() ? `${p.text}\n\n${$("input").value}` : p.text;
+  attachments = [...p.images, ...p.files, ...attachments];
 }
 // after an answer: an interrupted one sends an interjection, a finished one the next queued message (Stop keeps them)
 function settlePending(cut, finished) {
@@ -2395,7 +2397,8 @@ async function send(payload) {
   if (panel) return;                                  // something is open above (an edit): finish it first
   if (busy) { park(p, own); return; }
   clearUndo();
-  messages.push({role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()});
+  const user = {role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()};
+  messages.push(user);
   placeSegment(messages.length - 1);
   if (own) {
     attachments = [];
@@ -2403,7 +2406,7 @@ async function send(payload) {
     $("input").value = "";
     autosize();
   }
-  return generateReply({image: !!p.image});
+  return generateReply({image: !!p.image, user});
 }
 // an answer for the messages as they are: the last one is a user turn
 // A streamed reply the server keeps past its connection (xestrata_reply): its data lines are counted as they are read, so
@@ -2509,6 +2512,7 @@ async function generateReply(opts = {}) {
   if (health.web_search && $("chat-search").value !== "off") body.web_search_options = {};   // the server's search tools
 
   let firstAt = null, thinkStart = null, usage = null, tokens = 0, frame = 0, overflow = false, handoff = false;
+  let unreadable = false, back = false;
   // the time the server's tools ran (an image made, a search), which tok/s leaves out: the model wrote nothing meanwhile
   let toolMs = 0;
   const toolSince = new Map();
@@ -2563,6 +2567,10 @@ async function generateReply(opts = {}) {
         try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
         if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + keyFrom();
         overflow = r.status === 400 && /exceeds the context window/.test(msg);
+        // a picture the server could not read stays in every later request and fails it too (upstream #8447): the turn
+        // just sent goes back to the message box instead (below)
+        unreadable = r.status === 400 && round === 0 && !opts.resume && /^the image could not be read/.test(msg) &&
+                     !!opts.user && (opts.user.images || []).length > 0 && msgs[msgs.indexOf(m) - 1] === opts.user;
         throw new Error(msg);
       }
       await readReply(r, me.rid, controller.signal, (data) => {
@@ -2621,6 +2629,7 @@ async function generateReply(opts = {}) {
   } catch (e) {
     if (e.name === "AbortError") m.stopped = true;
     else if (overflow && handOffAt(lastUserIndex(msgs), msgs)) handoff = true;
+    else if (unreadable && shown()) back = true;           // only the chat on the screen has the message box
     else { m.error = e.message || String(e); toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000); }
   }
   const cut = me.cut;                                        // an interjection ended it: kept as written, marked interrupted
@@ -2648,6 +2657,20 @@ async function generateReply(opts = {}) {
   setBusy(!!busy);
   delete m.rid;
   delete m.ridBase;
+  if (back) {                                        // the unreadable picture's turn: out of the chat, into the message box
+    if (frame) cancelAnimationFrame(frame);
+    msgs.splice(msgs.indexOf(m) - 1, 2);
+    saveChatOf(home);
+    replyRead(me.rid);
+    returnToComposer(opts.user);
+    renderAttachments(); autosize();
+    renderChat();
+    paintLive();
+    renderSidebar();
+    toast("error", tr("toast.requestFailed", "The request failed"),
+          tr("toast.pictureDraft", "Remove the unreadable picture from the message box, then send again."), 6000);
+    return;
+  }
   if (handoff) {                                     // the turn did not fit: it starts the next segment and runs again
     if (frame) cancelAnimationFrame(frame);
     msgs.splice(msgs.indexOf(m), 1);

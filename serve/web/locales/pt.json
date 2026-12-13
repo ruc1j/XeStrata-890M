@@ -933,6 +933,7 @@
   "toast.keyAbout2": "Falta a chave de API: adicione-a em Sobre > Configurações.",
   "toast.keyFrom": "É a chave com a qual o servidor foi iniciado: --api-key, XESTRATA_API_KEY ou api_key da configuração de execução.",
   "toast.keyNeeded": "Este servidor precisa de uma chave de API: adicione-a em Sobre > Configurações.",
+  "toast.pictureDraft": "Remova a imagem ilegível da caixa de mensagem e envie novamente.",
   "toast.requestFailed": "A solicitação falhou",
   "tool.arguments": "Argumentos",
   "tool.beingWritten": "(sendo escrito)",

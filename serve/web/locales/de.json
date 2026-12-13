@@ -933,6 +933,7 @@
   "toast.keyAbout2": "API-Schlüssel nötig: Tragen Sie ihn unter Info > Einstellungen ein.",
   "toast.keyFrom": "Das ist der Schlüssel, mit dem der Server gestartet wurde: --api-key, XESTRATA_API_KEY oder api_key in der Startkonfiguration.",
   "toast.keyNeeded": "Dieser Server braucht einen API-Schlüssel: Tragen Sie ihn unter Info > Einstellungen ein.",
+  "toast.pictureDraft": "Entfernen Sie das unlesbare Bild aus dem Nachrichtenfeld und senden Sie erneut.",
   "toast.requestFailed": "Die Anfrage ist fehlgeschlagen",
   "tool.arguments": "Argumente",
   "tool.beingWritten": "(wird geschrieben)",

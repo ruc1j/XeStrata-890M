@@ -985,6 +985,7 @@
   "toast.keyAbout2": "API key needed: add it under About > Settings.",
   "toast.keyFrom": "That is the key the server was started with: --api-key, XESTRATA_API_KEY or the run config's api_key.",
   "toast.keyNeeded": "This server needs an API key: add it under About > Settings.",
+  "toast.pictureDraft": "Remove the unreadable picture from the message box, then send again.",
   "toast.requestFailed": "The request failed",
   "tool.aboutFix": "Finds faces, hands or people and draws each again, finer. The image keeps its size.",
   "tool.aboutRembg": "Cuts the subject out (BiRefNet): a PNG with a transparent background, or its mask.",
