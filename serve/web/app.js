@@ -694,7 +694,8 @@ function renderTotals(t) {
   const since = new Date(t.since * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
   const read = t.prompt_tokens - t.reused;
   const pSpeed = t.prompt_ms > 0 && read > 0 ? tr("mon.atRate", " at {rate} tok/s", {rate: fmt(read / (t.prompt_ms / 1000))}) : "";
-  const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? tr("mon.atRate", " at {rate} tok/s", {rate: fmt(t.output_tokens / (t.decode_ms / 1000), 1)}) : "";
+  const oRate = runDecodeRate(t);
+  const oSpeed = oRate != null ? tr("mon.atRate", " at {rate} tok/s", {rate: fmt(oRate, 1)}) : "";
   return tr("mon.totals", "Since {since}: {requests} requests · {read} prompt tokens read{prefill} ({reused} reused) · {written} written{decode}",
             {since, requests: fmt(t.requests), read: fmt(read), prefill: pSpeed, reused: fmt(t.reused), written: fmt(t.output_tokens), decode: oSpeed});
 }
@@ -809,6 +810,15 @@ function imageState(img) {
 function avgSpeed(ms, tokens) {
   return typeof ms === "number" && ms > 0 && typeof tokens === "number" && tokens > 0 ? tokens / (ms / 1000) : null;
 }
+// A request's first token comes with its prefill, so a decode rate is about the tokens after it (upstream #8545): a
+// request of one token, or a run whose every request gave one (output_tokens not more than requests), has a few
+// milliseconds of bookkeeping for its decode time and would read thousands of tokens a second.  Then there is none.
+function lastDecodeRate(last) {
+  return last && last.output_tokens > 1 && typeof last.decode_tok_s === "number" && last.decode_tok_s > 0 ? last.decode_tok_s : null;
+}
+function runDecodeRate(t) {
+  return t && typeof t.output_tokens === "number" && t.output_tokens > Math.max(1, t.requests || 0) ? avgSpeed(t.decode_ms, t.output_tokens) : null;
+}
 
 function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, fail) {
   for (const m of METRICS) $(`ml-${m.key}`).textContent = m.label();
@@ -874,7 +884,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, fail)
     detail = `${auxNow.map(d => d.name).join(", ")} · ${fmt(got / 1048576, 0)} / ${fmt(all / 1048576, 0)} MiB`;
   } else if (last) {
     delete prog.dataset.tone;
-    detail = last.decode_tok_s ? tr("mon.lastAt", "last: {n} tokens at {rate} tok/s", {n: fmt(last.output_tokens), rate: fmt(last.decode_tok_s, 1)})
+    const rate = lastDecodeRate(last);
+    detail = rate != null ? tr("mon.lastAt", "last: {n} tokens at {rate} tok/s", {n: fmt(last.output_tokens), rate: fmt(rate, 1)})
                                : tr("mon.last", "last: {n} tokens", {n: fmt(last.output_tokens)});
   }
   if (fail && live.state === "idle") {   // issue #10: the last engine that stopped, until a request runs again
@@ -909,17 +920,17 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, fail)
   // the eight cards
   // Idle: not the last request's speed (one request is noisy) but the run's average from the server's totals
   // (token-weighted, the same figure the engine's DONE lines and Prometheus report).  Live stays live.
-  const avgDecode = avgSpeed(totals && totals.decode_ms, totals && totals.output_tokens);
+  const avgDecode = runDecodeRate(totals), lastDecode = lastDecodeRate(last);
   const readTokens = totals ? Math.max(0, (totals.prompt_tokens || 0) - (totals.reused || 0)) : 0;
   const avgPrefill = avgSpeed(totals && totals.prompt_ms, readTokens);
   if (image) {   // an image job in the text model's turn: its seconds a step, not a decode rate
     const stepS = stepOf(image);
     setMetric("speed", stepS == null ? null : fmt(stepS, 2), "s/step", tr("img.pill", "Image · {step}", {step: imageStep(image)}));
   } else {
-    const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : last ? last.decode_tok_s : null;
+    const speed = live.state === "generating" ? live.tok_s : avgDecode != null ? avgDecode : lastDecode;
     setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
               live.state === "generating" ? tr("mon.decodeNow", "Decode now") : avgDecode != null ? tr("mon.decodeAvg", "Decode · run average")
-              : last ? tr("mon.decodeLast", "Decode last request") : tr("mon.decode", "Decode"));
+              : lastDecode != null ? tr("mon.decodeLast", "Decode last request") : tr("mon.decode", "Decode"));
   }
   const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
                 : avgPrefill != null ? avgPrefill : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;

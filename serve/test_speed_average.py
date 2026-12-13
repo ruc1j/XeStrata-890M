@@ -48,7 +48,8 @@ class MonitorTab(unittest.TestCase):
         script = ("const calls = []; const setMetric = (...a) => calls.push(a);\n"
                   "const fmt = (n, d = 0) => Number(n).toFixed(d);\n"
                   "const tr = (key, english) => english; const image = null; const spark = () => {};\n"
-                  f"{function_source(text, 'avgSpeed')}\n"
+                  f"{function_source(text, 'avgSpeed')}\n{function_source(text, 'lastDecodeRate')}\n"
+                  f"{function_source(text, 'runDecodeRate')}\n"
                   f"function run(live, last, totals) {{\n{block}\n}}\n"
                   f"run({json.dumps(live)}, {json.dumps(last)}, {json.dumps(totals)});\n"
                   "console.log(JSON.stringify(calls));")
@@ -57,7 +58,7 @@ class MonitorTab(unittest.TestCase):
 
     TOTALS = {"requests": 12, "prompt_tokens": 90000, "reused": 5000, "output_tokens": 40000, "prompt_ms": 120000.0,
               "decode_ms": 1000000.0}
-    LAST = {"decode_tok_s": 50.5, "prompt_ms": 2000.0, "prompt_tokens": 1000, "reused": 0}
+    LAST = {"output_tokens": 100, "decode_tok_s": 50.5, "prompt_ms": 2000.0, "prompt_tokens": 1000, "reused": 0}
 
     def test_idle_shows_the_run_average_for_both_cards(self):
         cards = self.cards({"state": "idle"}, self.LAST, self.TOTALS)
@@ -70,6 +71,38 @@ class MonitorTab(unittest.TestCase):
         self.assertEqual(self.cards(live, self.LAST, self.TOTALS)["prefill"], ("600", "Prefill this request"))
         reading = {"state": "reading", "prefill_tok_s_mean": 820}
         self.assertEqual(self.cards(reading, self.LAST, self.TOTALS)["prefill"], ("820", "Prefill now"))
+
+    def test_a_one_token_last_request_is_not_a_decode_sample(self):
+        last = {**self.LAST, "output_tokens": 1, "decode_tok_s": 5000}
+        self.assertEqual(self.cards({"state": "idle"}, last, None)["speed"], (None, "Decode"))
+        self.assertEqual(self.cards({"state": "idle"}, last, self.TOTALS)["speed"], ("40.0", "Decode · run average"))
+
+    def test_a_run_of_one_token_requests_has_no_decode_average(self):
+        """upstream #8545: one 1-token request gave thousands of tokens a second from the run totals (1 token in 0.15 ms
+        of decode time)."""
+        one = {"requests": 1, "prompt_tokens": 25, "reused": 0, "output_tokens": 1, "prompt_ms": 120.0,
+               "decode_ms": 0.15}
+        last = {"output_tokens": 1, "decode_tok_s": 6666.7, "prompt_ms": 120.0, "prompt_tokens": 25, "reused": 0}
+        self.assertEqual(self.cards({"state": "idle"}, last, one)["speed"], (None, "Decode"))
+        two = {**one, "requests": 2, "output_tokens": 2, "decode_ms": 0.3}
+        self.assertEqual(self.cards({"state": "idle"}, last, two)["speed"], (None, "Decode"))
+        real = {**one, "requests": 2, "output_tokens": 202, "decode_ms": 4000.0}
+        self.assertEqual(self.cards({"state": "idle"}, last, real)["speed"], ("50.5", "Decode · run average"))
+
+    def test_the_totals_line_has_the_same_guard(self):
+        """renderTotals ("Since ...: ... written at N tok/s") is the other place that divides the run totals."""
+        text = (WEB / "app.js").read_text(encoding="utf-8")
+        script = ("const fmt = (n, d = 0) => Number(n).toFixed(d);\n"
+                  "const tr = (key, english, v = {}) => english.replace(/\\{(\\w+)\\}/g, (m, k) => v[k]);\n"
+                  f"{function_source(text, 'avgSpeed')}\n{function_source(text, 'runDecodeRate')}\n"
+                  f"{function_source(text, 'renderTotals')}\n"
+                  "const one = {requests: 1, since: 0, prompt_tokens: 25, reused: 0, output_tokens: 1,\n"
+                  "             prompt_ms: 120, decode_ms: 0.15};\n"
+                  "const real = {...one, requests: 2, output_tokens: 202, decode_ms: 4000};\n"
+                  "console.log(JSON.stringify([renderTotals(one), renderTotals(real)]));")
+        one, real = run_node(script)
+        self.assertTrue(one.endswith("1 written"), one)
+        self.assertTrue(real.endswith("202 written at 50.5 tok/s"), real)
 
     def test_without_totals_it_is_the_last_request_and_never_an_invented_zero(self):
         for totals in (None, {}, {"output_tokens": 0, "decode_ms": 0, "prompt_tokens": 0, "prompt_ms": 0}):
@@ -118,6 +151,8 @@ class AddedCodeIsDisplayOnly(unittest.TestCase):
     def test_nothing_but_arithmetic_and_text(self):
         pieces = [cards_block((WEB / "app.js").read_text(encoding="utf-8")),
                   function_source((WEB / "app.js").read_text(encoding="utf-8"), "avgSpeed"),
+                  function_source((WEB / "app.js").read_text(encoding="utf-8"), "lastDecodeRate"),
+                  function_source((WEB / "app.js").read_text(encoding="utf-8"), "runDecodeRate"),
                   function_source((WEB / "monitor.js").read_text(encoding="utf-8"), "averageDecodeSpeed")]
         forbidden = re.compile(r"\b(fetch|XMLHttpRequest|WebSocket|sendBeacon|eval|Function|import|require|innerHTML|"
                                r"insertAdjacentHTML|document\.write|subprocess|socket|urllib|requests|os\.system|"
