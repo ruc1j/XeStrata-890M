@@ -1092,14 +1092,16 @@ class Strata:
         if not j:
             return None
         res = self.state("install-result")
-        running = proc_alive(j.get("pid"), j.get("ident"))
+        # a finished install has its result record even when the system has since given its PID to another process
+        completed = res.get("job") == j.get("job") and "exit_code" in res
+        running = not completed and proc_alive(j.get("pid"), j.get("ident"))
         log_path = Path(j.get("log", ""))
         tail = read_tail(log_path, 400) if log_path.name else []
         prog = install_progress(tail)
         out = {"running": running, "started": j.get("started"), "model": j.get("model"), "family": j.get("family"),
                "log": str(log_path), **prog}
         if not running:
-            if res.get("job") == j.get("job") and "exit_code" in res:
+            if completed:
                 out["exit_code"] = res["exit_code"]
                 out["finished"] = res.get("ended")
                 out["result"] = "installed" if res["exit_code"] == 0 else "failed"
