@@ -614,13 +614,18 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
     }
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
-    for (size_t a = 0; a < p.off.size(); ++a) {
+    // every array's new chunks are mapped before the first of them is written (kv_elastic_map_only)
+    std::vector<int64_t> fresh;
+    bool mapped = true;
+    for (size_t a = 0; a < p.off.size() && mapped; ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
-        if (!strata::core::kv_elastic_map(p.range, c0, c1, take)) {
-            std::fprintf(stderr, "xestrata: the elastic K/V could not map or clear chunks: %s\n",
-                         strata::gpu::last_error());
-            return false;
-        }
+        mapped = strata::core::kv_elastic_map_only(p.range, c0, c1, take, fresh);
+    }
+    const bool cleared = strata::core::kv_elastic_clear(p.range, fresh);
+    if (!mapped || !cleared) {
+        std::fprintf(stderr, "xestrata: the elastic K/V could not %s chunks: %s\n", mapped ? "clear" : "map",
+                     strata::gpu::last_error());
+        return false;
     }
     return true;
 }

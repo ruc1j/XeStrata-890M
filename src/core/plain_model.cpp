@@ -6085,17 +6085,22 @@ bool PlainModel::kv_map(int64_t cells, std::string& err) {
     const k::QsaShapes qs = attn_shapes();
     const uint64_t G = vmm_granularity();
     const int64_t pages = (cells + qs.page_size - 1) / qs.page_size;
-    for (size_t i = 0; i < kv_vmm_.size(); ++i) {
+    // every range's new chunks are mapped before the first of them is written (kv_elastic_map_only)
+    std::vector<std::vector<int64_t>> fresh(kv_vmm_.size());
+    bool mapped = true;
+    for (size_t i = 0; i < kv_vmm_.size() && mapped; ++i) {
         VmmRange& r = *kv_vmm_[i];
         int64_t lo = 0;
         while (lo < r.chunks() && r.mapped(lo)) ++lo;
         const int64_t hi = std::min<int64_t>(r.chunks(), (int64_t) ((pages * kv_vmm_page_bytes_[i] + G - 1) / G));
-        if (hi <= lo) continue;
-        if (!kv_elastic_map(r, lo, hi, [] { return (VmmChunk) 0; })) {
-            err = std::string("plain model: no VRAM for the K/V's ") + std::to_string((long long) cells) + " cells (" +
-                  strata::gpu::last_error() + ")";
-            return false;
-        }
+        if (hi > lo) mapped = kv_elastic_map_only(r, lo, hi, [] { return (VmmChunk) 0; }, fresh[i]);
+    }
+    bool cleared = true;
+    for (size_t i = 0; i < kv_vmm_.size(); ++i) cleared = kv_elastic_clear(*kv_vmm_[i], fresh[i]) && cleared;
+    if (!mapped || !cleared) {
+        err = std::string("plain model: no VRAM for the K/V's ") + std::to_string((long long) cells) + " cells (" +
+              strata::gpu::last_error() + ")";
+        return false;
     }
     if (!strata::gpu::device_sync()) { err = std::string("plain model: ") + strata::gpu::last_error(); return false; }
     kv_cells_ = std::max(kv_cells_, std::min(cells, pages * qs.page_size));
