@@ -10,9 +10,9 @@ This document records how XeStrata's engine runs on Intel GPUs and how that was 
 How to use it is in the [README](../README.md) and the [details](DETAILS.md); how to build it, what setup does and the packages it needs, in [BUILD](BUILD.md).
 The Japanese version ([XE.ja.md](XE.ja.md)) is the original; this is its translation.
 
-XeStrata xe0.2.29-3 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
-It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.29 (engine 0.1.77, `3f72fa2`)
-(the sections from [Integration through Strata 0.1.77](#integration-through-strata-0177) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
+XeStrata xe0.2.30-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
+It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.30 (engine 0.1.79, `68d642d`)
+(the sections from [Integration through Strata 0.1.79](#integration-through-strata-0179) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
 The same SYCL code is compiled with intel/llvm for NVIDIA GPUs as well (the contrib-llvm build, [Build and run](BUILD.md#build-and-run)).
 Upstream's CUDA build is retired and its sources are removed.
 Upstream Strata (`3ce2523`) keeps them, and each Xe source names the CUDA file it ports in a comment.
@@ -399,6 +399,43 @@ Three interleaved rounds (24,576 slots, cooled between runs): the MTP 31.6 / 31.
 The tokens accepted a round are about the MTP's (about 2.5), but the drafter itself takes 7.8 ms a round (mostly the time the 890M's bandwidth needs to read the 5 layers' 0.5 GB of Q4_0 weights), longer than the MTP's about 4 ms, so decode is 6 to 7% slower. Where upstream measured DFlash2 4 to 12% faster than the MTP on AMD HIP, the cards (Strix Halo, the R9700) have 2.5 to 6 times the bandwidth. Issue #23's estimate (2026-10-24: the drafter's weight reads exceed the MTP's 4 ms, +2 to 3% at best) held. The drafter changes only the drafts; the verify decides the answers.
 
 The attention kernel upstream took from Strata-rdna3 (d31256b79) is here as well, opt-in (`STRATA_DF2_ATTN=3`). It stages Q, K and the transposed V as FP16 in local memory and computes S = Q K^T and O += P V on RDNA's matrix instructions (WMMA). Against a float64 reference it differs by 0.2 to 0.4% of the output's RMS (`dflash2_attention_parity`). Three interleaved rounds on the 890M (six chats, greedy, 400 tokens): the drafter went from 7.89 / 7.72 / 7.72 ms to 7.61 / 7.57 / 7.56 ms a round, and decode was 36.23 / 36.96 / 36.92 against 36.75 / 37.01 / 37.01 tok/s. The MTP in the same rounds: 40.81 / 42.27 / 42.02 tok/s. The answers were the MTP's in all three rounds. Most of the drafter's time is reading its weights, so a faster attention does not close the gap to the MTP. The default stays the FP32 kernel.
+
+## Integration through Strata 0.1.79
+
+The 171 commits (merges left out) from after upstream's Strata 0.2.29 (after 3f72fa282) to 0.2.30 (engine version
+0.1.79, 2026-12-12, 68d642db5) were looked at. Every subject was read, and the message and diff of the ones that touch
+the engine's shared parts, serve or tools. The list is `.upstream-0179.md` (the repository root, outside git).
+Most of them are Intel Arc's (upstream's SYCL engine and the Control), upstream's standalone engine strata-q4-lite,
+Qwen4-35B-A3B's `.strata` v3, and the app. The paths that run Qwen3.8-Flash-Next and Qwen4-35B-A3B's GGUF on the 890M
+did not change.
+
+What was taken:
+
+- Engine: the elastic K/V (`--kv-grow`) maps every array's new chunks of a pool before it zeroes them (5173db096).
+  Upstream saw, on an R9700 (gfx1201, ROCm 7.10), that zeroing chunks right after mapping them made the first write to
+  the next chunk a page fault. The fix is in `kv_elastic.hpp`, which the two engines share, so both the generate and the
+  plain engine have it.
+- Web chat: a request refused for a picture that could not be read leaves the history and goes back to the message box
+  (2ab986f25, dac61886c). Until now every later request sent the same picture and failed too.
+- Web Monitor: a request that gave one token is not a decode speed (c1fb2a037, 3da252681, f9fe657af). Its first token
+  comes with the prefill, so it read thousands of tokens a second.
+- Web chat: MetaTrader sources (`.mq4`, `.mq5`, `.mqh`) are attached as text files (425fb1bea).
+- MCP: an install with its result record is over, even when its PID was given to another process (c4169bf42).
+
+What was not taken:
+
+- Running Qwen4-35B-A3B's `.strata` v3 (Q4S, laid out per expert) on the main engine. It needs new CUDA and HIP kernels
+  and their port to upstream's SYCL engine. The fork's engine reads `.strata` up to v2. Upstream itself says that v3 may
+  run slower on an AMD GPU that the v3 file does not fit.
+- Phases 1 to 4 of the "Qwen4-35B-A3B architecture suite". Each is off by default and is for strata-q4-lite, CUDA
+  (Tensor Cores, Hopper and Blackwell), Metal or two GPUs. Two of them are kept in the list as ideas that could apply to
+  the fork's shared parts: the long-context QSA decode (LSA's two-pass scan and CUDA graphs; 4.34 times as fast at 64K
+  on Blackwell in upstream's measurement), and splitting a prefill so that the decode of other slots goes on in a
+  multi-slot serve. Neither was tried.
+- Intel Arc's changes (upstream's SYCL engine, the SYCL build of the split engine, the Control's and setup's Intel
+  tiers, reading Intel GPUs' figures, packaging).
+- The Control's, the terminal launcher's and the app's changes. The fork has neither the Control nor the terminal
+  launcher: its entries are setup.py and its own launcher (`launcher/`).
 
 ## Integration through Strata 0.1.77
 

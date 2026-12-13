@@ -10,9 +10,9 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 エンジンが GPU に求めること、移植した計算と検証の一覧をまとめます。
 使い方は [README](../README.ja.md) と [詳しい説明](DETAILS.ja.md)、ビルドの方法、setup の振る舞い、要るパッケージは [BUILD](BUILD.ja.md) にあります。
 
-XeStrata xe0.2.29-3 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
-移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.29（エンジンの版は 0.1.77、`3f72fa2`）までの変更のうち、
-この fork に当たるものを取り込んでいます（[Strata 0.1.77 の取り込み](#strata-0177-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
+XeStrata xe0.2.30-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
+移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.30（エンジンの版は 0.1.79、`68d642d`）までの変更のうち、
+この fork に当たるものを取り込んでいます（[Strata 0.1.79 の取り込み](#strata-0179-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
 同じ SYCL のコードを intel/llvm で NVIDIA の GPU 向けにもコンパイルします（contrib-llvm のビルド、[ビルド](BUILD.ja.md#ビルド)）。
 upstream の CUDA のビルドは廃止してソースも消しました。
 CUDA のソースは upstream の Strata（`3ce2523`）に残っていて、Xe の各ソースは移植元の CUDA のファイル名をコメントに書いています。
@@ -348,6 +348,26 @@ upstream の Strata 0.2.10 の既定の drafter、DFlash2（incoai/Qwen3.8-Flash
 1 round に受け入れるトークンの数は MTP と同じほど（約 2.5）ですが、drafter 自身が 1 round に 7.8 ms かかり（5 層の Q4_0 の重み 0.5 GB を 890M の帯域で読む時間が大半）、MTP の約 4 ms より長いので、decode は 6〜7% 遅くなります。upstream が AMD の HIP で MTP より 4〜12% 速かったのは、帯域が 2.5〜6 倍のカード（Strix Halo、R9700）です。Issue #23（2026-10-24）の見積もり（drafter の重みの読みが MTP の 4 ms を超え、+2〜3% が上限）のとおりでした。drafter は下書きを変えるだけで、答えは verify が決めます。
 
 upstream が Strata-rdna3 から取り込んだ attention のカーネル（d31256b79）も、opt-in で移してあります（`STRATA_DF2_ATTN=3`）。Q と K と転置した V を FP16 でローカルメモリーに置き、S = Q K^T と O += P V を RDNA の行列命令（WMMA）で計算します。float64 の参照との差は出力の RMS の 0.2〜0.4% です（`dflash2_attention_parity`）。890M の交互 3 周（6 チャット、greedy、400 トークン）で、drafter は 7.89 / 7.72 / 7.72 ms から 7.61 / 7.57 / 7.56 ms/round になり、decode は 36.23 / 36.96 / 36.92 対 36.75 / 37.01 / 37.01 tok/s でした。同じ周の MTP は 40.81 / 42.27 / 42.02 tok/s です。答えは 3 周とも MTP と同じでした。drafter の時間の大半は重みを読む時間なので、attention を速くしても MTP との差は埋まりません。既定は FP32 のカーネルのままです。
+
+## Strata 0.1.79 の取り込み
+
+upstream の Strata 0.2.29 のあと（3f72fa282 の先）から 0.2.30（エンジンの版は 0.1.79、2026-12-12、68d642db5）までの 171 コミット（merge を除きます）を見ました。件名はすべて読み、エンジンの共有の部分、serve、tools に触るものは本文と差分も読みました。一覧は `.upstream-0179.md`（リポジトリの根、git の外）です。
+大半は Intel Arc 向けの変更（upstream の SYCL 版のエンジンと Control）、upstream の単体のエンジン strata-q4-lite、Qwen4-35B-A3B の `.strata` v3、アプリの変更です。Qwen3.8-Flash-Next と Qwen4-35B-A3B の GGUF を 890M で動かす経路は変わっていません。
+
+移したものは次のとおりです。
+
+- エンジン: elastic K/V（`--kv-grow`）はプールのすべての配列のチャンクを割り当ててから、新しいチャンクを 0 で埋めます（5173db096）。upstream の報告では、R9700（gfx1201、ROCm 7.10）で割り当てた直後に埋めると、次のチャンクへの最初の書き込みがページフォールトになりました。2 つのエンジンが共有する `kv_elastic.hpp` を直したので、generate と plain の両方のエンジンに入っています。
+- web のチャット: 読めない画像で断られた依頼を、履歴から外して入力欄に戻します（2ab986f25、dac61886c）。これまでは、あとの依頼も同じ画像を送り、どれも失敗していました。
+- web の Monitor: 1 トークンだけを出した要求からは、decode の速さを出しません（c1fb2a037、3da252681、f9fe657af）。最初のトークンは prefill と一緒に出るので、毎秒数千トークンと表示されていました。
+- web のチャット: MetaTrader のソース（`.mq4`、`.mq5`、`.mqh`）を文字のファイルとして添付します（425fb1bea）。
+- MCP: 結果の記録がある install は、PID が別のプロセスに使い回されても、終わったものとして扱います（c4169bf42）。
+
+入れていないものは次のとおりです。
+
+- Qwen4-35B-A3B の `.strata` v3（エキスパートごとに並べた Q4S の形式）を main のエンジンで動かす一式。CUDA と HIP の新しいカーネルと、upstream の SYCL 版への移植が要ります。fork のエンジンが読む `.strata` は v2 までです。upstream も、AMD の GPU に v3 のファイルが載らないときは、v3 では遅くなりうると表示します。
+- 「Qwen4-35B-A3B architecture suite」の Phase 1〜4。どれも既定は off で、strata-q4-lite、CUDA（Tensor Core、Hopper と Blackwell）、Metal、2 枚の GPU が対象です。そのうち 2 つは、fork の共有の部分にも当たりうる考えとして一覧に残しました。QSA の長い文脈の decode（LSA の 2 段の走査と CUDA graph。upstream の計測では Blackwell の 64K で 4.34 倍）と、複数の slot の serve で prefill を区切って decode を進める変更です。どちらも試していません。
+- Intel Arc 向けの変更（upstream の SYCL 版のエンジン、split エンジンの SYCL 版、Control と setup の Intel の段、Intel の GPU の情報の読み取り、パッケージ）。
+- Control、端末の起動画面、アプリの変更。fork には Control と端末の起動画面がなく、入口は setup.py と launcher です。
 
 ## Strata 0.1.77 の取り込み
 
