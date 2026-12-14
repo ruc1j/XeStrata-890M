@@ -425,8 +425,11 @@ What was taken:
 What was not taken:
 
 - Running Qwen4-35B-A3B's `.strata` v3 (Q4S, laid out per expert) on the main engine. It needs new CUDA and HIP kernels
-  and their port to upstream's SYCL engine. The fork's engine reads `.strata` up to v2. Upstream itself says that v3 may
-  run slower on an AMD GPU that the v3 file does not fit.
+  and their port to upstream's SYCL engine. The fork's engine repacks a `.strata` file's experts into its pack, so the
+  v3 Compact ran unchanged by [Upstream's `.strata` builds](MODELS.md#upstreams-strata-builds). On the 890M, though,
+  measured interleaved on the same engine, its decode was slower than the setup of the README's speed table
+  (GSQ-RCO IQ3_XXS): 55.0 against 63.0 tok/s with MTP, 31.8 against 38.3 tok/s without; the prefill was the same.
+  Upstream itself says that v3 may run slower on an AMD GPU that the v3 file does not fit.
 - Phases 1 to 4 of the "Qwen4-35B-A3B architecture suite". Each is off by default and is for strata-q4-lite, CUDA
   (Tensor Cores, Hopper and Blackwell), Metal or two GPUs. Two of them are kept in the list as ideas that could apply to
   the fork's shared parts: the long-context QSA decode (LSA's two-pass scan and CUDA graphs; 4.34 times as fast at 64K

@@ -364,7 +364,7 @@ upstream の Strata 0.2.29 のあと（3f72fa282 の先）から 0.2.30（エン
 
 入れていないものは次のとおりです。
 
-- Qwen4-35B-A3B の `.strata` v3（エキスパートごとに並べた Q4S の形式）を main のエンジンで動かす一式。CUDA と HIP の新しいカーネルと、upstream の SYCL 版への移植が要ります。fork のエンジンが読む `.strata` は v2 までです。upstream も、AMD の GPU に v3 のファイルが載らないときは、v3 では遅くなりうると表示します。
+- Qwen4-35B-A3B の `.strata` v3（エキスパートごとに並べた Q4S の形式）を main のエンジンで動かす一式。CUDA と HIP の新しいカーネルと、upstream の SYCL 版への移植が要ります。fork のエンジンは `.strata` のエキスパートを pack に詰め直して読むので、v3 の Compact も [upstream の `.strata` のビルド](MODELS.ja.md#upstream-の-strata-のビルド)の手順のまま、手を入れずに動きました。ただし 890M で同じエンジンを使って交互に測ると、README の速さの表の構成（GSQ-RCO IQ3_XXS）より decode が遅くなりました（MTP ありで 55.0 対 63.0 tok/s、なしで 31.8 対 38.3 tok/s。prefill は同じ）。upstream も、AMD の GPU に v3 のファイルが載らないときは、v3 では遅くなりうると表示します。
 - 「Qwen4-35B-A3B architecture suite」の Phase 1〜4。どれも既定は off で、strata-q4-lite、CUDA（Tensor Core、Hopper と Blackwell）、Metal、2 枚の GPU が対象です。そのうち 2 つは、fork の共有の部分にも当たりうる考えとして一覧に残しました。QSA の長い文脈の decode（LSA の 2 段の走査と CUDA graph。upstream の計測では Blackwell の 64K で 4.34 倍）と、複数の slot の serve で prefill を区切って decode を進める変更です。どちらも試していません。
 - Intel Arc 向けの変更（upstream の SYCL 版のエンジン、split エンジンの SYCL 版、Control と setup の Intel の段、Intel の GPU の情報の読み取り、パッケージ）。
 - Control、端末の起動画面、アプリの変更。fork には Control と端末の起動画面がなく、入口は setup.py と launcher です。
