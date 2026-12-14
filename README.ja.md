@@ -46,7 +46,7 @@ SC117 abliterated GSQ-RCO IQ3_XXS に Enpitsu-JA v2 の `Q8_0` 出力ヘッド�
 
 XeStrata は [Strata](https://github.com/Niko1221/Strata) の GPU 計算をオープン標準の SYCL へ書き直した推論エンジンです。AMD GPU では intel/llvm（DPC++）の HIP ターゲットで SYCL コードをコンパイルし、ROCm 上で実行します。
 
-このフォークは、自由ソフトウェアのみの **free 方式**（oneMKL・CUDA 不使用、ROCm は自由ソフトウェア）で Radeon 890M 向けに計算経路とメモリ運用を再設計しています。元の XeStrata の `xe0.2.23-3`（2026-12-10）および upstream Strata 0.2.29（エンジン 0.1.77）までのエンジン・serve・setup の変更を取り込んでおり（[docs/XE.ja.md](docs/XE.ja.md)）、画像生成・SVG 変換・動画拡大・翻訳・LoRA 学習・各種テキストモデルもそのまま利用できます。
+このフォークは、自由ソフトウェアのみの **free 方式**（oneMKL・CUDA 不使用、ROCm は自由ソフトウェア）で Radeon 890M 向けに計算経路とメモリ運用を再設計しています。元の XeStrata の `xe0.2.23-3`（2026-12-10）および upstream Strata 0.2.30（エンジン 0.1.79）までのエンジン・serve・setup の変更を取り込んでおり（[docs/XE.ja.md](docs/XE.ja.md)）、画像生成・SVG 変換・動画拡大・翻訳・LoRA 学習・各種テキストモデルもそのまま利用できます。
 
 ### 890M のハードウェア特性と最適化の柱
 
@@ -114,7 +114,7 @@ Fedora 44 では rpm がもっとも簡単です。rpm・Podman・ソースの�
 
 ### 1. rpm（Fedora 44）
 
-1. [Releases](https://github.com/ruc1j/XeStrata-890M/releases/latest) から `xestrata-free-0.2.29-3.fc44.x86_64.rpm` と `SHA256SUMS` をダウンロードし、チェックサムを確認します。
+1. [Releases](https://github.com/ruc1j/XeStrata-890M/releases/latest) から `xestrata-free-0.2.30-1.fc44.x86_64.rpm` と `SHA256SUMS` をダウンロードし、チェックサムを確認します。
 
    ```bash
    sha256sum -c SHA256SUMS --ignore-missing
@@ -123,7 +123,7 @@ Fedora 44 では rpm がもっとも簡単です。rpm・Podman・ソースの�
 1. パッケージをインストールし、自分のユーザーを `render` / `video` グループへ追加してログインし直します。ROCm ライブラリ（HIP・rocBLAS・hipBLASLt）は推奨依存として一緒に入ります。
 
    ```bash
-   sudo dnf install ./xestrata-free-0.2.29-3.fc44.x86_64.rpm
+   sudo dnf install ./xestrata-free-0.2.30-1.fc44.x86_64.rpm
    sudo usermod -aG render,video $USER
    ```
 
