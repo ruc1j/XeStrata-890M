@@ -10,9 +10,9 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 エンジンが GPU に求めること、移植した計算と検証の一覧をまとめます。
 使い方は [README](../README.ja.md) と [詳しい説明](DETAILS.ja.md)、ビルドの方法、setup の振る舞い、要るパッケージは [BUILD](BUILD.ja.md) にあります。
 
-XeStrata xe0.2.30-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
-移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.30（エンジンの版は 0.1.79、`68d642d`）までの変更のうち、
-この fork に当たるものを取り込んでいます（[Strata 0.1.79 の取り込み](#strata-0179-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
+XeStrata xe0.2.32-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
+移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.32（エンジンの版は 0.1.81、`cacff94`）までの変更のうち、
+この fork に当たるものを取り込んでいます（[Strata 0.1.81 の取り込み](#strata-0181-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
 同じ SYCL のコードを intel/llvm で NVIDIA の GPU 向けにもコンパイルします（contrib-llvm のビルド、[ビルド](BUILD.ja.md#ビルド)）。
 upstream の CUDA のビルドは廃止してソースも消しました。
 CUDA のソースは upstream の Strata（`3ce2523`）に残っていて、Xe の各ソースは移植元の CUDA のファイル名をコメントに書いています。
@@ -348,6 +348,24 @@ upstream の Strata 0.2.10 の既定の drafter、DFlash2（incoai/Qwen3.8-Flash
 1 round に受け入れるトークンの数は MTP と同じほど（約 2.5）ですが、drafter 自身が 1 round に 7.8 ms かかり（5 層の Q4_0 の重み 0.5 GB を 890M の帯域で読む時間が大半）、MTP の約 4 ms より長いので、decode は 6〜7% 遅くなります。upstream が AMD の HIP で MTP より 4〜12% 速かったのは、帯域が 2.5〜6 倍のカード（Strix Halo、R9700）です。Issue #23（2026-10-24）の見積もり（drafter の重みの読みが MTP の 4 ms を超え、+2〜3% が上限）のとおりでした。drafter は下書きを変えるだけで、答えは verify が決めます。
 
 upstream が Strata-rdna3 から取り込んだ attention のカーネル（d31256b79）も、opt-in で移してあります（`STRATA_DF2_ATTN=3`）。Q と K と転置した V を FP16 でローカルメモリーに置き、S = Q K^T と O += P V を RDNA の行列命令（WMMA）で計算します。float64 の参照との差は出力の RMS の 0.2〜0.4% です（`dflash2_attention_parity`）。890M の交互 3 周（6 チャット、greedy、400 トークン）で、drafter は 7.89 / 7.72 / 7.72 ms から 7.61 / 7.57 / 7.56 ms/round になり、decode は 36.23 / 36.96 / 36.92 対 36.75 / 37.01 / 37.01 tok/s でした。同じ周の MTP は 40.81 / 42.27 / 42.02 tok/s です。答えは 3 周とも MTP と同じでした。drafter の時間の大半は重みを読む時間なので、attention を速くしても MTP との差は埋まりません。既定は FP32 のカーネルのままです。
+
+## Strata 0.1.81 の取り込み
+
+upstream の Strata 0.2.30 のあと（68d642db5 の先）から 0.2.32（エンジンの版は 0.1.81、2026-12-15、cacff94df）までの 285 コミット（merge を除きます）を見ました。件名はすべて読み、エンジンの共有の部分、serve、setup、tools に触るものは本文と差分も読みました。一覧は `.upstream-0181.md`（リポジトリの根、git の外）です。
+大半は R9700（gfx1201）向けの HIP の変更、Qwen4-35B-A3B の `.strata` を main のエンジンで動かす変更、CUDA の opt-in の変更、Control と端末の起動画面とアプリの Qwen4 の段です。Qwen3.8-Flash-Next と Qwen4-35B-A3B の GGUF を 890M で動かす経路は変わっていません。
+
+移したものは次のとおりです。
+
+- エンジン: `--expert-cache auto` の slot を、モデルのエキスパートの数（層の数と層ごとのエキスパートの数の積）までに抑えます（0214a134a）。これまでは、プロファイルがないとき、すべてのエキスパートが載る GPU でその数を超える slot を取り、使わないメモリーを確保していました（upstream の計測では RTX 5090 で 6.8 GiB）。plain のエンジンは前から層ごとのエキスパートの数で抑えています。
+- 投機的デコード: lookup の短い窓がすでに MTP より速いときも、まだ測っていない広い窓を試します（4179c749f）。これまでは、広い窓の費用が推測のままで、選ばれないことがありました。出力は検証が守るので変わりません。2 つのエンジンが共有する draft_policy の変更です。
+
+入れていないものは次のとおりです。
+
+- R9700（gfx1201、RDNA4）向けの HIP の一式。WMMA と wave32 のカーネル、木の形の検証（Tree16、Tree32）、GPU の suffix の索引、窓の幅の制御などです。fork のエンジンは SYCL で、890M は gfx1150 です。投機の仕組みは考えとして一覧に残しました（試していません）。
+- Qwen4-35B-A3B の `.strata` を main のエンジンで動かす一式（Q4S の page-locked tier）。PCIe の先のエキスパートを、CUDA の page-locked のメモリーから読む経路です。890M は統合メモリーで、fork は Qwen4-35B-A3B の GGUF を動かします。
+- `--spec-long-ctx`（長い prompt のあとは MTP の窓を 2 にする）。fork の draft_policy は MTP の窓の広さを、文脈の長さの区分ごとに測った費用で選びます。
+- Qwen4-35B-A3B の BF16 の語の表（PLE）の選択。ダウンロードが増え、BF16 の表は 890M では RAM に入らず遅くなりました。
+- CUDA の opt-in の変更、serve の複数の slot が共有する K/V、Metal と Intel Arc の変更、Control と端末の起動画面とアプリの Qwen4 の段（下書きの層、ModelScope からのダウンロード）。fork には Control と端末の起動画面がなく、入口は setup.py と launcher です。
 
 ## Strata 0.1.79 の取り込み
 
