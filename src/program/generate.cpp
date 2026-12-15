@@ -7566,6 +7566,7 @@ int main(int argc, char** argv) {
     };
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
+        const int64_t model_experts = (g.n_layers > 0 && g.n_expert > 0) ? (int64_t) g.n_layers * g.n_expert : 0;
         // The batched prompt path's chunk buffers are allocated later, so reserve room for them here.
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead)
         const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
@@ -7636,7 +7637,9 @@ int main(int argc, char** argv) {
             if (native_pack && (o.expert_cache_per_layer || !profile.empty()))
                 slots = std::min<int64_t>(slots, ((int64_t) free_b - blas_bytes - over_b -
                                                   (((int64_t) o.vram_reserve_mib << 20) + pipe_first)) / blob);
-            if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+            // no more than the profile's pairs and the model's experts (upstream 0214a134a: without a profile, a card
+            // where every expert fits was sized past them, the extra slots never filled)
+            slots = strata::core::cap_auto_cache_slots(slots, (int64_t) profile.size(), model_experts);
         };
         // a slot count for the log: below zero, the MiB the cache is short of its first slot
         auto slots_text = [&](int64_t s) {
@@ -7744,7 +7747,7 @@ int main(int argc, char** argv) {
                     int64_t s2 = ((int64_t) free_b - over_b - taken) / blob;
                     // not below the slots a working cache needs (s2 >= min_slots: r leaves them)
                     s2 = std::max<int64_t>(min_slots, s2);
-                    if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
+                    s2 = strata::core::cap_auto_cache_slots(s2, (int64_t) profile.size(), model_experts);
                     std::fprintf(stderr, "xestrata generate: expert cache auto: the %d MiB reserve leaves too few "
                                          "slots on this card (a working cache needs %lld): a %d MiB reserve instead -> "
                                          "%lld slots\n", o.vram_reserve_mib, (long long) min_slots, r, (long long) s2);

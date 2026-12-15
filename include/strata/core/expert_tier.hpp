@@ -322,6 +322,16 @@ inline TierRoom plan_tier_room(uint64_t free_b, uint64_t total_b, uint64_t windo
     return t;
 }
 
+/// --expert-cache auto's slot count for Qwen3.8-Flash-Next's engine (generate.cpp): what fits, but no more than the
+/// profile's pairs (`profile_slots` > 0) and the model's experts (`model_experts` = n_layers * n_expert > 0), as
+/// plan_tier_room caps a layer at `n_expert`.  Without a profile a card where every expert fits was sized past them
+/// (upstream 0214a134a: 14,365 slots for 10,240 experts, 6.8 GiB never filled); a count below zero is 0.
+inline int64_t cap_auto_cache_slots(int64_t slots, int64_t profile_slots, int64_t model_experts) {
+    if (profile_slots > 0) slots = std::min<int64_t>(slots, profile_slots);
+    if (model_experts > 0) slots = std::min<int64_t>(slots, model_experts);
+    return std::max<int64_t>(slots, 0);
+}
+
 /// How many slots of a tier of `budget` bytes each layer takes, from its profile (`prior`, (layer, expert) pairs in
 /// rank order): Qwen3.8-Flash-Next's fill (generate.cpp), the pairs in their order over all the layers while the bytes
 /// last (`bytes(l)` a layer's expert, `local(l)` the layers this tier holds), then the rest of the bytes the layers in

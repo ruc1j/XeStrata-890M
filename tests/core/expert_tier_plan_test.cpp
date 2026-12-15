@@ -118,6 +118,19 @@ int main() {
         const size_t got = tier_slots_within(slots, limit);
         check(got == left.size(), "slots within", (long long) got, (long long) left.size());
     }
+    // --expert-cache auto (generate.cpp): no more slots than the profile's pairs and the model's experts (upstream 0214a134a)
+    const struct { int64_t slots, profile, experts, want; const char* what; } caps[] = {
+        {14357, 0, 10240, 10240, "auto cache: no profile, every expert fits"},
+        {6000, 0, 10240, 6000, "auto cache: no profile, part of the experts fit"},
+        {14357, 4096, 10240, 4096, "auto cache: a smaller profile"},
+        {14357, 10240, 10240, 10240, "auto cache: a whole profile"},
+        {14357, 0, 0, 14357, "auto cache: the model's experts unknown"},
+        {-5, 0, 10240, 0, "auto cache: below zero"},
+    };
+    for (const auto& c : caps) {
+        const int64_t got = cap_auto_cache_slots(c.slots, c.profile, c.experts);
+        check(got == c.want, c.what, (long long) got, (long long) c.want);
+    }
     std::printf("expert_tier_plan: %s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
 }
