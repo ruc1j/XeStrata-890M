@@ -114,6 +114,18 @@ int main() {
         check(saw6, "a stale wide size is tried again within a few hundred rounds");
     }
     {
+        // upstream 4179c749f: when a shorter lookup size already beats the MTP, a wider size not measured yet is still
+        // tried, not left to its guessed cost for good
+        DraftPolicy p(16);
+        for (int i = 0; i < 40; ++i) p.observe(false, 5, 2, 0, cost(5));                      // the MTP at size 5
+        for (int i = 0; i < 16; ++i) p.observe(true, 5, (i % 3 == 0) ? 2 : 4, 40, cost(5));    // lookups at q ~ 0.89
+        const DraftPolicy::Pick k = p.choose(5, 15, 40);
+        check(k.lookup && k.t == 16, "an unmeasured wider size is probed though a shorter lookup beats the MTP");
+        for (int i = 0; i < 3; ++i) p.observe(true, 16, 15, 40, 26.0);                        // and it is fast
+        const DraftPolicy::Pick k2 = p.choose(5, 15, 40);
+        check(k2.lookup && k2.t == 16, "after the probes, the measured wider size is chosen on its cost");
+    }
+    {
         // --lookup-chain: rows cheap (UMA-like) and the chain always accepted -> chained; rows dear or the chain
         // always rejected -> not
         auto cheap = [](int t) { return 40.0 + 2.0 * (t - 1); };

@@ -816,17 +816,20 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
         if (r > best) { best = r; best_t = k + 1; }
     }
     const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
+    // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
+    // need a size not measured yet, or one whose cost has gone stale, it is tried (verification keeps the output; only
+    // the one round's speed is at stake)
+    const double measured = source_costs_ ? lookup_cost_n_[bk_][t_full] : cost_n_[bk_][t_full] - delayed_n_[bk_][t_full];
+    const bool need_probe = !fixed_ && (measured + tried_[bk_][t_full] < kProbes || stale(t_full, true));
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
-        // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
-        if (best_t < t_full && q >= 0.85 && stale(t_full, true)) p.t = t_full;
+        // also when a shorter size already beats the MTP: a wider one priced by its guess alone, or by one slow
+        // stretch, would otherwise never be measured (upstream 4179c749f)
+        if (best_t < t_full && q >= 0.85 && need_probe) p.t = t_full;
         return p;
     }
-    // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
-    // need a size not measured yet, it is tried (verification keeps the output; only the one round's speed is at stake)
-    const double measured = source_costs_ ? lookup_cost_n_[bk_][t_full] : cost_n_[bk_][t_full] - delayed_n_[bk_][t_full];
-    if (!fixed_ && t_full > p.t && (measured + tried_[bk_][t_full] < kProbes || stale(t_full, true)) && q >= 0.85) {
+    if (t_full > p.t && need_probe && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
     }
