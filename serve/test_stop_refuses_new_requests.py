@@ -71,14 +71,15 @@ class DrainRefusal(unittest.TestCase):
 
 
 class _Clock:
-    """serve.server's `time`, except that the main thread's idle `time.sleep(1)` is a Ctrl+C (the stop)."""
+    """serve.server's `time`, except that the main thread's idle sleep is a Ctrl+C (the stop).  The idle loop sleeps
+    0.5 s since the launcher's stop on stdin's EOF (#90; 1 s before): either is taken, or the test waits forever."""
 
     def __getattr__(self, name):
         return getattr(real_time, name)
 
     @staticmethod
     def sleep(seconds):
-        if threading.current_thread() is threading.main_thread() and seconds == 1:
+        if threading.current_thread() is threading.main_thread() and seconds in (0.5, 1):
             raise KeyboardInterrupt
         real_time.sleep(seconds)
 
