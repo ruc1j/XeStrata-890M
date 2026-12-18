@@ -952,3 +952,60 @@ class FailCarriesOn(unittest.TestCase):
         self.assertIn("[X]  cannot reach the host", out.getvalue())
         self.assertIn("native QSA will be used", out.getvalue())
         self.assertNotIn("Setup stopped", out.getvalue())
+
+
+class MarkDoesNotOutliveAWrongSize(unittest.TestCase):
+    """upstream 21ba781d0: a file cut short (or replaced) after its finish mark was written is not "already downloaded":
+    its mark goes and the file is downloaded or checked again."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+        self.repo = next(r for r, files in setup.REPO_PINS.items() if files)
+        self.name = next(iter(setup.REPO_PINS[self.repo]))
+        self.url = f"https://huggingface.co/{self.repo}/resolve/main/{self.name}"
+        self.file = self.folder / self.name
+        self.pin = (8, hashlib.sha256(b"x" * 8).hexdigest())
+
+    def test_the_helper(self):
+        self.file.write_bytes(b"x" * 8)
+        setup.mark(self.file, f"sha256 {self.pin[1]}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(setup.mark_outlived(self.file, self.pin))   # the pinned size: the mark holds
+            self.assertFalse(setup.mark_outlived(self.file, None))       # no pin: nothing to compare with
+            self.file.write_bytes(b"x" * 5)                              # cut short after the check
+            self.assertFalse(setup.mark_outlived(self.file, (8, "ab" * 32)))   # checked against another pin: kept
+            self.assertTrue(setup.mark_outlived(self.file, self.pin))
+        self.assertFalse(setup.done(self.file))
+        setup.mark(self.file)                                            # installed before the pins: kept, offline
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(setup.mark_outlived(self.file, self.pin))
+        self.assertTrue(setup.done(self.file))
+
+    def test_download_does_not_skip_it(self):
+        self.file.write_bytes(b"x" * 5)
+        setup.mark(self.file, f"sha256 {self.pin[1]}")
+
+        class Reached(Exception):
+            pass
+        out = io.StringIO()
+        with mock.patch.dict(setup.REPO_PINS[self.repo], {self.name: self.pin}), \
+                mock.patch.object(setup, "_urlopen", side_effect=Reached), \
+                mock.patch.object(setup, "range_total", side_effect=Reached), contextlib.redirect_stdout(out), \
+                self.assertRaises(Reached):                              # past the "already downloaded" return
+            setup.download_file(self.url, self.file)
+        self.assertNotIn("already downloaded", out.getvalue())
+        self.assertFalse(setup.done(self.file))
+
+    def test_the_sha_mark_is_not_trusted_for_a_wrong_size(self):
+        self.file.write_bytes(b"x" * 5)
+        setup.mark(self.file, f"sha256 {self.pin[1]}")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            setup.verify_sha256(self.file, *self.pin)
+        self.assertIn("is 5 bytes, not 8", out.getvalue())
+        self.file.write_bytes(b"x" * 8)
+        setup.mark(self.file, f"sha256 {self.pin[1]}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            setup.verify_sha256(self.file, *self.pin)                    # the whole file: the mark is enough

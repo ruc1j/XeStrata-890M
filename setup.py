@@ -4310,6 +4310,26 @@ def done(path: Path) -> bool:
     return mark_text(path) is not None
 
 
+def mark_outlived(path: Path, pin: tuple[int, str] | None) -> bool:
+    """upstream 21ba781d0: a finish mark does not outlive a wrong size.  True when `path`'s mark says it was checked
+    against `pin` (bytes, sha256) - "sha256 <that hash>" - but the file is not that size now: cut short or replaced
+    after the check, so "already downloaded" would keep a bad file.  The mark beside it is then removed (a kept mark is
+    keyed by the size: it no longer matches by itself).  Any other mark (an install from before the pins, another
+    revision's hash) stays as it is: an installed model needs no network."""
+    if not pin or not path.is_file():
+        return False
+    size, sha = pin
+    if f"sha256 {sha}" not in (mark_text(path) or ""):
+        return False
+    have = path.stat().st_size
+    if have == size:
+        return False
+    warn(f"{path.name} is {have:,} bytes, not the pinned {size:,}: it changed after it was checked, so it is "
+         "checked or downloaded again")
+    path.with_name(path.name + ".done").unlink(missing_ok=True)
+    return True
+
+
 def mark(path: Path, text=""):
     """Write the finish mark.  A folder that cannot be written (--gguf-dir on a read-only share, upstream #570, a
     read-only model disk) keeps the mark in XeStrata's own folder instead (state/marks), so a 110 GB model file is
@@ -7145,10 +7165,10 @@ def download_file(url, dst: Path, what=None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
     A finished file gets a <name>.done mark, so a later run skips it without asking the server."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists() and done(dst):
+    pin_here = file_pin(url) if url.startswith(("http://", "https://")) else None
+    if dst.exists() and done(dst) and not mark_outlived(dst, pin_here):
         ok(f"{what or dst.name} already downloaded")
         return
-    pin_here = file_pin(url) if url.startswith(("http://", "https://")) else None
     if (pin_here and dst.is_file() and dst.stat().st_size == pin_here[0]
             and not dst.with_name(dst.name + ".part").exists()):
         # a file copied in by hand (or whose mark was lost) that is the pinned size: check it here, no network, so a PC
@@ -7798,7 +7818,7 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
     person can do instead when their own file (`own`) is not the published one."""
     m = s.with_name(s.name + ".done")
     kept = mark_text(s)
-    if kept is not None and f"sha256 {sha}" in kept:
+    if kept is not None and f"sha256 {sha}" in kept and not mark_outlived(s, (size, sha)):
         return
     have = s.stat().st_size if s.exists() else -1
     if have != size:
@@ -15283,7 +15303,8 @@ def main() -> int:
             elif hf_endpoint() != HF_DEFAULT:
                 say(f"  Downloading from {hf_endpoint()} (HF_ENDPOINT)")
         for s in shards:
-            if s.exists() and done(s):
+            if s.exists() and done(s) and not (not own and s.name in fam.get("sha256", {})
+                                               and mark_outlived(s, fam_pin(fam, s))):
                 ok(f"{s.name} already downloaded")
                 continue
             # the original's shard 2 is the same file for all its sizes, the Coder and SC117's copies: reuse one that
