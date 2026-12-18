@@ -95,12 +95,17 @@ constexpr Shape kShapes[] = {
     // work-group (the patch 33-hip-reqd-work-group-size: without it 128 registers a lane, and they spilled)
     {16, 16, 16, 32, {2, 2, 4, 2, false}, {2, 2, 2, 2, false}, false, "WMMA 16x16x16/32"},
     {16, 16, 16, 32, {2, 2, 2, 4, false}, {2, 2, 2, 2, false}, false, "WMMA 16x16x16/32"},
-    {16, 16, 16, 32, {2, 2, 4, 4, false}, {2, 2, 2, 2, false}, false, "WMMA 16x16x16/32"}};
+    {16, 16, 16, 32, {2, 2, 4, 4, false}, {2, 2, 2, 2, false}, false, "WMMA 16x16x16/32"},
+    // RDNA's WMMA in upstream Strata's 128 x 256 tile (its prompt products' kernel_bk64, wmma_gemm.cu; XeStrata-890M,
+    // STRATA_MMA_SHAPE=9): 2 x 4 sub-groups of 4 x 4 tiles on 256 lanes, K in steps of 64 (Kernel's BIG)
+    {16, 16, 16, 32, {2, 4, 4, 4, false}, {2, 2, 2, 2, false}, false, "WMMA 16x16x16/32"}};
 // The shapes RDNA's WMMA takes, from kAmdShape on: 2 (NVIDIA's layout, 64 x 64) on an integrated GPU on the HIP backend
 // (XeStrata-890M: its default, and the one its other choices were measured against), 3 on RDNA3 and 4 on RDNA4
-// elsewhere (the layouts above), 5 .. 8 the 890M's opt-in ones (STRATA_MMA_SHAPE).  RDNA3's and RDNA4's own layouts
-// (Kernel's IS_AMD) take K in steps of 64; the others in steps of 32, the step the 890M's shapes were measured with.
+// elsewhere (the layouts above), 5 .. 9 the 890M's opt-in ones (STRATA_MMA_SHAPE).  RDNA3's and RDNA4's own layouts
+// (Kernel's IS_AMD) and the 128 x 256 tile (BIG) take K in steps of 64; the others in steps of 32, the step the 890M's
+// shapes 5 .. 8 were measured with.
 constexpr int kAmdShape = 2;
+constexpr int kBigShape = 9;
 constexpr int KC = 32;            // K a step (64 was no faster on the A380)
 
 // NVIDIA's shape from sm_80 on: the tiles read from local memory with ldmatrix and multiplied with mma.sync
@@ -193,9 +198,14 @@ struct Kernel {
     static constexpr int TM = kShapes[S].m, TN = kShapes[S].n, TK = kShapes[S].k, SG = kShapes[S].sg;
     static constexpr bool PACKED = kShapes[S].packed;
     static constexpr bool IS_AMD = (S == 3 || S == 4);
+    // The 128 x 256 tile for a product (XeStrata-890M, after upstream's kernel_bk64): IS_AMD's K step of 64, single
+    // buffer and register prefetch, with loads that carry no bounds: K takes whole steps and the last tile along M and
+    // along N is moved back to end at the last row and column (body), so run falls back to kAmdShape for the experts'
+    // groups, a product smaller than the tile and K not a multiple of 64.
+    static constexpr bool BIG = S == kBigShape && !GROUPED && !BKN;
     // RDNA3/4 non-BKN uses KC_K = 64 (128 B/row = 1 full cache line) with single-buffered XOR-swizzled LDS + register
     // prefetch (32 KiB/WG -> 2 WGs/WGP on 64 KiB LDS, eliminating 64 B half-line waste on power-of-two K strides).
-    static constexpr int KC_K = (IS_AMD && !BKN) ? 64 : KC;
+    static constexpr int KC_K = ((IS_AMD || BIG) && !BKN) ? 64 : KC;
     // A and B in local memory a fragment after another (Intel's shapes), stored 16 and 4 bytes at a time in a product's
     // layout (in the groups' layout the 2-byte stores were faster on the A380: 6.8 ms against 7.1)
     static constexpr bool FR = PACKED && TK == 16, WIDE = FR && !GROUPED;
@@ -205,8 +215,8 @@ struct Kernel {
     static constexpr int SGM = L.sgm, SGN = L.sgn;   // tiles a sub-group
     static constexpr int WM = NSGM * SGM * TM, WN = NSGN * SGN * TN;
     // AMD WMMA uses XOR-swizzled LDS (zero padding, zero bank conflicts); NVIDIA PTX keeps KC + PAD.
-    static constexpr int LDA = (PACKED || IS_AMD) ? KC_K : KC_K + PAD;
-    static constexpr int LDB = (PACKED || IS_AMD) ? KC_K : KC_K + PAD;
+    static constexpr int LDA = (PACKED || IS_AMD || BIG) ? KC_K : KC_K + PAD;
+    static constexpr int LDB = (PACKED || IS_AMD || BIG) ? KC_K : KC_K + PAD;
     static constexpr int LDBN = WN + PAD;                          // BKN: B's row stride, [k][n]
     static constexpr int ASZ = WM * LDA, BSZ = (BKN && KC_K * LDBN > WN * LDB) ? KC_K * LDBN : WN * LDB;
     // Double-buffered LDS for Intel packed shapes and AMD BKN (KC_K=32); AMD non-BKN (KC_K=64, 32 KiB single buffer)
@@ -214,7 +224,7 @@ struct Kernel {
     // too, XeStrata-890M: two buffers there ran at 3.2 against 4.8 TFLOP/s.)
     static constexpr int NBUF = (PACKED || (IS_AMD && BKN)) ? 2 : 1;
     // AMD WMMA stores accumulators straight to global Y and never uses the cs staging buffer (saving 8 KiB LDS/WG).
-    static constexpr size_t CS_ELEMS = IS_AMD ? 1 : (size_t) NSG * TM * TN;
+    static constexpr size_t CS_ELEMS = (IS_AMD || BIG) ? 1 : (size_t) NSG * TM * TN;
     static constexpr size_t LOCAL = (NBUF * ASZ + NBUF * BSZ) * sizeof(uint16_t) + CS_ELEMS * sizeof(float);
     const E* X;
     const E* W;
@@ -247,6 +257,21 @@ struct Kernel {
 #pragma unroll
         for (int i = 0; i < NV; ++i) {
             const int q = lid + i * LANES, r = q / (KC_K / VEC), c = q % (KC_K / VEC) * VEC;
+            if constexpr (BIG) {
+                // rows row0 .. row0 + R, all of them there: a pass of the lanes takes RP whole rows from a base the
+                // work-group shares (scalar registers) at a lane's offset, the same in every pass, as one vector value.
+                // On the 890M (gfx1150): V8 copied from memory kept the array in scratch memory, each load waited on
+                // before the next; clamped 64-bit addresses took 24 more registers a lane and the tile spilled; a
+                // lane's load skipped past the last row made the compiler wait for each load before issuing the next.
+                using U4 = uint32_t __attribute__((ext_vector_type(4)));
+                constexpr int RP = LANES / (KC_K / VEC);
+                static_assert(LANES % (KC_K / VEC) == 0 && NV * RP == R, "BIG: the lanes cover the R rows exactly");
+                const uint32_t lr = (uint32_t) (lid / (KC_K / VEC)), lc = (uint32_t) (lid % (KC_K / VEC) * VEC);
+                const uint32_t off = (lr * (uint32_t) K + lc) * (uint32_t) sizeof(E);
+                const auto* base = reinterpret_cast<const char*>(A + (row0 + (int64_t) i * RP) * K + k0);
+                v[i] = sycl::bit_cast<V8>(*reinterpret_cast<const U4*>(base + off));
+                continue;
+            }
             const int64_t row = row0 + r;
             const bool k_ok = (KC_K == KC) || (k0 + c < ke);
             v[i] = q < R * (KC_K / VEC) && row < n && k_ok ? *reinterpret_cast<const V8*>(A + row * K + k0 + c) : V8(0);
@@ -364,6 +389,10 @@ struct Kernel {
             const int ms = sgid / NSGN * SGM * TM, ns = sgid % NSGN * SGN * TN;
             const auto ap = as.template get_multi_ptr<sycl::access::decorated::no>();
             const auto bp = bs.template get_multi_ptr<sycl::access::decorated::no>();
+            // BIG: the last tile along M and along N moved back to end at the last row and column (rows >= WM and
+            // N >= WN: run), its loads all in bounds; the rows and columns before wm0 and wn0 it covers again are not
+            // stored
+            const int64_t m0 = BIG ? sycl::min(wm0, rows - WM) : wm0, n0 = BIG ? sycl::min(wn0, N - WN) : wn0;
             wmma::C c[SGM][SGN];
 #pragma unroll
             for (int i = 0; i < SGM; ++i)
@@ -381,9 +410,9 @@ struct Kernel {
                 return kb + idx * KC_K;
             };
             const int64_t k_init = step_k(0);
-            fetch<WM, NVA>(x, wm0, rows, K, k_init, ke, lid, va);
+            fetch<WM, NVA>(x, m0, rows, K, k_init, ke, lid, va);
             if constexpr (BKN) fetch_kn(w, wn0, N, k_init, lid, vb);
-            else fetch<WN, NVB>(w, wn0, N, K, k_init, ke, lid, vb);
+            else fetch<WN, NVB>(w, n0, N, K, k_init, ke, lid, vb);
             put_swiz<WM, NVA>(as, 0, lid, va);
             if constexpr (BKN) put_kn(bs, 0, lid, vb);
             else put_swiz<WN, NVB>(bs, 0, lid, vb);
@@ -393,9 +422,9 @@ struct Kernel {
                 const bool more = step + 1 < ksteps;
                 if (more) {
                     const int64_t kn = step_k(step + 1);
-                    fetch<WM, NVA>(x, wm0, rows, K, kn, ke, lid, va);
+                    fetch<WM, NVA>(x, m0, rows, K, kn, ke, lid, va);
                     if constexpr (BKN) fetch_kn(w, wn0, N, kn, lid, vb);
-                    else fetch<WN, NVB>(w, wn0, N, K, kn, ke, lid, vb);
+                    else fetch<WN, NVB>(w, n0, N, K, kn, ke, lid, vb);
                 }
                 const auto apb = ap + buf * ASZ;
                 const auto bpb = bp + buf * BSZ;
@@ -437,12 +466,12 @@ struct Kernel {
             for (int i = 0; i < SGM; ++i)
 #pragma unroll
                 for (int j = 0; j < SGN; ++j) {
-                    const int64_t n = wn0 + ns + (int64_t) j * TN + lo;
-                    if (n >= N) continue;
+                    const int64_t n = n0 + ns + (int64_t) j * TN + lo;
+                    if (n >= N || (BIG && n < wn0)) continue;
 #pragma unroll
                     for (int e = 0; e < 8; ++e) {
-                        const int64_t row = wm0 + ms + (int64_t) i * TM + wmma::row_of(hi, e);
-                        if (row >= rows) continue;
+                        const int64_t row = m0 + ms + (int64_t) i * TM + wmma::row_of(hi, e);
+                        if (row >= rows || (BIG && row < wm0)) continue;
                         float* o = y + row * ldy + n;
                         *o = ACC ? *o + c[i][j].v[e] : c[i][j].v[e];
                     }
@@ -691,7 +720,7 @@ int shape(const sycl::queue& q, bool bf16) {
         const auto pick = [&q](mx::matrix_type in) {
             // RDNA3 and RDNA4 report no combination (see built): their WMMA takes NVIDIA's shape, FP16 and BF16, in
             // RDNA4's layout (4) on GFX12 and RDNA3's (3) on the others; an integrated GPU on the HIP backend keeps
-            // the 64 x 64 one (kAmdShape, XeStrata-890M); STRATA_MMA_SHAPE=2..8 picks the tile (gemm_bench's A/B)
+            // the 64 x 64 one (kAmdShape, XeStrata-890M); STRATA_MMA_SHAPE=2..9 picks the tile (gemm_bench's A/B)
             if (amd_wmma(q.get_device()) && !(in == mx::matrix_type::bf16 && no_bf16_mma())) {
                 const sycl::device d = q.get_device();
                 int s = d.get_backend() == sycl::backend::ext_oneapi_hip && core::integrated_gpu(d) ? kAmdShape
@@ -743,7 +772,8 @@ bool groups_layout_fits(int s, const sycl::queue& q) {
         case 5: return layout_fits<5, true>(q);
         case 6: return layout_fits<6, true>(q);
         case 7: return layout_fits<7, true>(q);
-        default: return layout_fits<8, true>(q);
+        case 8: return layout_fits<8, true>(q);
+        default: return layout_fits<9, true>(q);
     }
 }
 
@@ -791,6 +821,13 @@ sycl::event launch_split(sycl::queue& q, const E* x, const E* w, float* Y, int64
 template<int S, typename E>
 sycl::event run(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y, int64_t ldy,
                 const int32_t* bounds, int G, int64_t T, int64_t N, int64_t K, bool accumulate) {
+    // the 128 x 256 tile: a product at least its tile, K in whole steps of 64 (and a lane's 32-bit offset in bounds:
+    // fetch); the others on the 64 x 64 one
+    if constexpr (Kernel<S, E, false, false>::BIG) {
+        using KB = Kernel<S, E, false, false>;
+        if (bounds || T < KB::WM || N < KB::WN || K % KB::KC_K != 0 || K >= int64_t{64} * 1024 * 1024)
+            return run<kAmdShape, E>(q, X, W, w_stride, Y, ldy, bounds, G, T, N, K, accumulate);
+    }
     const auto* x = reinterpret_cast<const E*>(X);
     const auto* w = reinterpret_cast<const E*>(W);
     if (bounds) {
@@ -836,7 +873,8 @@ sycl::event by_shape(int s, sycl::queue& q, const uint16_t* X, const uint16_t* W
         case 5: return run<5, E>(q, X, W, w_stride, Y, ldy, bounds, G, T, N, K, accumulate);
         case 6: return run<6, E>(q, X, W, w_stride, Y, ldy, bounds, G, T, N, K, accumulate);
         case 7: return run<7, E>(q, X, W, w_stride, Y, ldy, bounds, G, T, N, K, accumulate);
-        default: return run<8, E>(q, X, W, w_stride, Y, ldy, bounds, G, T, N, K, accumulate);
+        case 8: return run<8, E>(q, X, W, w_stride, Y, ldy, bounds, G, T, N, K, accumulate);
+        default: return run<9, E>(q, X, W, w_stride, Y, ldy, bounds, G, T, N, K, accumulate);
     }
 }
 
@@ -908,21 +946,33 @@ bool mma_kn_on_launch_error(const sycl::device& d, const char* what) {
     return mark_first_launch_failed(d, 4, "fp16 kn", what);
 }
 
-// A product's shape on RDNA's WMMA (XeStrata-890M): the 64 x 128 tile (shape 7, 2 x 4 tiles a sub-group) for the
-// large products of a long prompt, the 64 x 64 one (shape 2) elsewhere.  Measured on the 890M (gemm_bench, FP16,
-// dpm high): 2048 rows, 10240 x 2560 22.6 -> 19.4 ms, 2560 x 6144 14.0 -> 11.1, 2560 x 2560 5.18 -> 5.12, but
-// 512 x 2560 1.10 -> 1.40; 1024 rows, 6144 x 2560 6.65 -> 5.76 but 2560 x 2560 2.64 -> 2.76; 512 rows, every shape
-// slower or equal.  STRATA_MMA_SHAPE forces one (shape).
-int product_shape(const sycl::queue& q, bool bf16, int64_t T, int64_t N) {
+// A product's shape on RDNA's WMMA (XeStrata-890M).  The 128 x 256 tile (shape 9, upstream Strata 0.2.34's kernel_bk64)
+// where it applies (K a multiple of 64, at least the tile) and the product has as many tiles as the GPU reports
+// compute units (8 on the 890M: its work-group processors), else the 64 x 128 tile (shape 7, 2 x 4 tiles a sub-group)
+// for the large products of a long prompt and the 64 x 64 one (shape 2) elsewhere.  Measured on the 890M (gemm_bench,
+// FP16, dpm high, 5 interleaved rounds, the default against shape 9): 2048 rows, 8192 x 2048 10.20 -> 6.67 ms,
+// 2048 x 4096 4.98 -> 3.06, 10240 x 2560 15.94 -> 10.07, 2560 x 6144 8.74 -> 5.51, 512 x 2048 0.94 -> 0.57; 1336
+// rows, 8192 x 2048 6.51 -> 4.57, 512 x 2048 0.68 -> 0.56; 1024 rows 8192 x 2048 5.21 -> 3.39; 128 rows, 2048 x 4096
+// 0.91 -> 0.51; BF16 the same (2048 rows, 8192 x 2048 10.24 -> 7.12); 512 x 256 x 2560 (4 tiles) 0.38 -> 0.43, the
+// one loss, below the tiles' floor.  Shape 7 against shape 2 (before): 2048 rows, 10240 x 2560 22.6 -> 19.4 ms,
+// 2560 x 6144 14.0 -> 11.1, but 512 x 2560 1.10 -> 1.40; 512 rows, every shape slower or equal.  STRATA_MMA_SHAPE
+// forces one (shape).
+int product_shape(const sycl::queue& q, bool bf16, int64_t T, int64_t N, int64_t K) {
     const int s = shape(q, bf16);
     if (s != kAmdShape || !amd_wmma(q.get_device()) || strata::env_get("MMA_SHAPE") != nullptr) return s;
+    using KB = Kernel<kBigShape, sycl::half, false, false>;
+    const int64_t cu = (int64_t) q.get_device().get_info<sycl::info::device::max_compute_units>();
+    const int64_t tiles = (T + KB::WM - 1) / KB::WM * ((N + KB::WN - 1) / KB::WN);
+    if (T >= KB::WM && N >= KB::WN && K % KB::KC_K == 0 && K < int64_t{64} * 1024 * 1024 && tiles >= cu &&
+        layout_fits<kBigShape, false>(q))
+        return kBigShape;
     const bool wide = (T >= 2048 && N >= 2048) || (T >= 1024 && N >= 4096);
     return wide && layout_fits<7, false>(q) ? 7 : s;
 }
 
 sycl::event mma_gemm(sycl::queue& q, bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
                      int64_t K, int64_t ldy, bool accumulate) {
-    const int s = product_shape(q, bf16, T, N);
+    const int s = product_shape(q, bf16, T, N, K);
     sycl::event e = bf16 ? by_shape<bf16_t>(s, q, X, W, 0, Y, ldy, nullptr, 1, T, N, K, accumulate)
                          : by_shape<sycl::half>(s, q, X, W, 0, Y, ldy, nullptr, 1, T, N, K, accumulate);
     mark_launched(q.get_device(), bf16 ? 2 : 1);
