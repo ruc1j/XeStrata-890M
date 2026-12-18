@@ -1287,7 +1287,19 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
     const strata::kernels::QsaAttnEpilogue* active_epi =
         (pools.k_i4r == nullptr && !rotate) ? epilogue : nullptr;
     if (epilogue != nullptr && epilogue->applied != nullptr) *epilogue->applied = false;
-    const bool hip_done = hip_igpu() && pools.k_i4r == nullptr &&
+    // With 8 query heads a KV head (Qwen4-35B-A3B's) flash_attn_select goes first there too: PromptAttnWmma, 32-cell
+    // chunks, two queries over the union of their cells and the gate in its epilogue (upstream 0.2.34's 890M prompt
+    // attention has those chunks).  890M, Qwen4-35B-A3B GSQ-RCO IQ3_XXS, 2 interleaved rounds: the attention 656 -> 386
+    // ms of a 3,389-token prompt, 3,830 -> 2,716 ms of a 14,468-token one, prefill 601 -> 630 tok/s at both lengths
+    // (the answers worded otherwise, both right).  Other shapes keep qsa_prompt_attn's kernels (Qwen3.8-Flash-Next's 12
+    // a KV head, frozen as it is).  XESTRATA_PA_IGPU_SELECT=1 / =0 takes the one / the other for every shape.
+    static const int igpu_select_env = [] {
+        const char* e = strata::env_get("PA_IGPU_SELECT");
+        return e != nullptr && e[0] != '\0' ? (int) (std::strtol(e, nullptr, 10) != 0) : -1;
+    }();
+    const bool igpu_select = igpu_select_env >= 0 ? igpu_select_env == 1
+                                                  : shapes.n_head_kv > 0 && shapes.n_head == 8 * shapes.n_head_kv;
+    const bool hip_done = hip_igpu() && !igpu_select && pools.k_i4r == nullptr &&
                           strata::kernels::qsa_prompt_attn_batch(q, pools, ids, steps, cap, shapes, out, n, stream);
     if (!hip_done &&
         !strata::kernels::flash_attn_select(q, pools, ids, steps, cap, shapes, out, n, stream, scratch, scratch_bytes,
