@@ -10,9 +10,9 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 エンジンが GPU に求めること、移植した計算と検証の一覧をまとめます。
 使い方は [README](../README.ja.md) と [詳しい説明](DETAILS.ja.md)、ビルドの方法、setup の振る舞い、要るパッケージは [BUILD](BUILD.ja.md) にあります。
 
-XeStrata xe0.2.32-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
-移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.32（エンジンの版は 0.1.81、`cacff94`）までの変更のうち、
-この fork に当たるものを取り込んでいます（[Strata 0.1.81 の取り込み](#strata-0181-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
+XeStrata xe0.2.34-1 は、Strata のエンジンを Level Zero と SYCL で Intel の GPU に移したものです。版は、取り込んだ upstream の版と、その版での XeStrata のリリースの回数（1 から）を「-」でつないだものです（xe0.2.8-1。upstream のベータ版のような先行の版は、deb と rpm のパッケージの版で「-」を「~」にします: xe0.2.0-beta-1 は 0.2.0~beta-1 で、正式版の 0.2.0-1 より前の版として扱われ、そのまま上げられます。2026-10-13 より前のリリースは、2 回目から末尾に番号を足していました: xe0.1.40.2.1）。
+移植の元は Strata 0.1.24（`3ce2523c2823687de5372be3af58534f56cbf286`）で、その後 upstream の Strata 0.2.34（エンジンの版は 0.1.84、`eb6613f`）までの変更のうち、
+この fork に当たるものを取り込んでいます（[Strata 0.1.84 の取り込み](#strata-0184-の取り込み)から [Strata 0.1.38 の取り込み](#strata-0138-の取り込み)までの各節）。
 同じ SYCL のコードを intel/llvm で NVIDIA の GPU 向けにもコンパイルします（contrib-llvm のビルド、[ビルド](BUILD.ja.md#ビルド)）。
 upstream の CUDA のビルドは廃止してソースも消しました。
 CUDA のソースは upstream の Strata（`3ce2523`）に残っていて、Xe の各ソースは移植元の CUDA のファイル名をコメントに書いています。
@@ -348,6 +348,49 @@ upstream の Strata 0.2.10 の既定の drafter、DFlash2（incoai/Qwen3.8-Flash
 1 round に受け入れるトークンの数は MTP と同じほど（約 2.5）ですが、drafter 自身が 1 round に 7.8 ms かかり（5 層の Q4_0 の重み 0.5 GB を 890M の帯域で読む時間が大半）、MTP の約 4 ms より長いので、decode は 6〜7% 遅くなります。upstream が AMD の HIP で MTP より 4〜12% 速かったのは、帯域が 2.5〜6 倍のカード（Strix Halo、R9700）です。Issue #23（2026-10-24）の見積もり（drafter の重みの読みが MTP の 4 ms を超え、+2〜3% が上限）のとおりでした。drafter は下書きを変えるだけで、答えは verify が決めます。
 
 upstream が Strata-rdna3 から取り込んだ attention のカーネル（d31256b79）も、opt-in で移してあります（`STRATA_DF2_ATTN=3`）。Q と K と転置した V を FP16 でローカルメモリーに置き、S = Q K^T と O += P V を RDNA の行列命令（WMMA）で計算します。float64 の参照との差は出力の RMS の 0.2〜0.4% です（`dflash2_attention_parity`）。890M の交互 3 周（6 チャット、greedy、400 トークン）で、drafter は 7.89 / 7.72 / 7.72 ms から 7.61 / 7.57 / 7.56 ms/round になり、decode は 36.23 / 36.96 / 36.92 対 36.75 / 37.01 / 37.01 tok/s でした。同じ周の MTP は 40.81 / 42.27 / 42.02 tok/s です。答えは 3 周とも MTP と同じでした。drafter の時間の大半は重みを読む時間なので、attention を速くしても MTP との差は埋まりません。既定は FP32 のカーネルのままです。
+
+## Strata 0.1.84 の取り込み
+
+upstream の Strata 0.2.32 のあと（cacff94df の先）から 0.2.34（エンジンの版は 0.1.84、2026-12-18、eb6613fa6）までの 267 コミット（merge を除きます）を見ました。件名はすべて読み、fork にあるファイルに触るものと 890M（gfx1150）に関わるものは、本文と差分も読みました。一覧は `.upstream-0184.md`（リポジトリの根、git の外）です。
+大半は RTX 30（sm_86）向けの CUDA の変更、R9700 と Strix Halo 向けの KQP の変更、Control と端末の起動画面とアプリの Qwen4 の段、Metal の変更です。
+
+xe0.2.34-1 から、Qwen3.8-Flash-Next は凍結しました。起動して使えるように保ちますが、速さの改善はしません。改善は Qwen4-35B-A3B に絞ります。
+
+### 890M 向けの変更の測り直し
+
+upstream は 0.2.34 で、890M 向けの変更をまとめて入れました。Windows の gfx1150 の既定の表（`STRATA_HIP_FAST_DEC`、`STRATA_PP890_MOE`、`STRATA_PF_DM16`、`STRATA_HIP_PROMPT_F16` と、統合 GPU の prompt の一式）と、Qwen4 の i-quant の prompt のエキスパートを FP16 の WMMA で計算するカーネル（PP890-MOE）です。どれも upstream の HIP のカーネルと Windows の表なので、そのままは取りませんでした。Linux の 890M で upstream の HIP 版（v0.2.34 を gfx1150 向けにビルドしたもの、表の値は環境変数で渡しました）と fork を交互に測り、効くものだけを fork の SYCL の経路に移しました。
+
+次の表は 890M で Qwen4-35B-A3B（SC117 abliterated GSQ-RCO IQ3_XXS、Enpitsu-JA v2 の出力の head）を greedy で交互に測った値です。
+
+| 項目 | fork（取り込みの前） | upstream（Linux の既定） | upstream（Windows の 890M の表） |
+| --- | ---: | ---: | ---: |
+| decode、MTP あり（短い会話 6 つ、200 トークン） | 63.1 tok/s | 37.9 tok/s | 37.1 tok/s |
+| decode、MTP なし | 38.3 tok/s | 26.7 tok/s | 26.7 tok/s |
+| prefill 3,389 トークン | 605 tok/s | 171 tok/s | 740 tok/s |
+| prefill 14,468 トークン | 605 tok/s | 166 tok/s | 729 tok/s |
+
+- decode は fork のほうが速く、`STRATA_HIP_FAST_DEC` は Linux の 890M で 2〜4% 遅くなりました。decode から取るものはありません。
+- prefill の差は PP890 のカーネルそのものではありませんでした。upstream のスイッチを 1 つずつ切って測ると、PP890 と upstream の FP16 の WMMA（native_h11p）は同じ速さでした。差の大半は密な射影を FP16 で計算することと、prompt の注意のカーネルの形にありました。
+- Qwen3.8-Flash-Next では、fork の prefill が upstream のおよそ 2 倍の速さです（3,378 トークンで 284 対 145 tok/s）。取るものはありません。
+
+### 移したもの
+
+Qwen4-35B-A3B の prefill の速さです（890M、上と同じモデル、交互に 2 周の平均）。
+
+- int8 のエキスパートの積で、エキスパートの最後の行より先にある 16 行のタイルの積を飛ばします（`iq_mmq`）。答えはビット単位で変わりません。密な射影もこの積を通るので、同じように速くなります。3,389 トークンで 601 から 642 tok/s、14,468 トークンで 599 から 623 tok/s になりました。共有のカーネルなので、Qwen3.8-Flash-Next も答えを変えずに速くなります。
+- KV ヘッドあたり 8 つの問いのヘッドを持つ形（Qwen4-35B-A3B）では、統合 GPU でも `flash_attn_select` の prompt の注意を先に使います。PromptAttnWmma は 32 セルずつ読み、2 つの問いをセルの和集合でまとめ、gate を後段で済ませます。注意の時間は 3,389 トークンで 656 から 386 ms、14,468 トークンで 3,830 から 2,716 ms になり、prefill はどちらの長さでも 601 から 630 tok/s になりました。ほかの形（Qwen3.8-Flash-Next）はこれまでの経路のままです。`XESTRATA_PA_IGPU_SELECT=1` / `0` で、形によらずどちらかに決められます。
+- コンパイルした形の n_embd が 2048（Qwen4-35B-A3B）なら、1,024 行以上の密な射影を、重みを FP16 に戻した FP16 の積で計算します。3,389 トークンで 603 から 646 tok/s、14,468 トークンで 602 から 624 tok/s、1,150 トークンで 636 から 638 tok/s でした。473 トークンでは FP16 のほうが遅かった（526 対 487 tok/s）ので、1,024 行より少ない積は int8 のままです。`XESTRATA_PREFILL_DENSE_F16_ROWS=N` で行の数を決められ（0 なら常に FP16）、`XESTRATA_PREFILL_DENSE_MMQ=1` なら常に int8 です。
+- upstream の 128 x 256 の FP16 の WMMA の積（`kernel_bk64`）を、共有の積 `mma_gemm` の形 9 として移しました。K が 64 の倍数で、積のタイルの数が GPU の計算ユニットの数（890M では 8）以上の積に使います。890M の大きな射影は 6.4〜7.4 から 9.4〜11.7 TFLOP/s になりました（2,048 行の 8192 x 2048 で 10.20 から 6.67 ms）。M と N の最後のタイルは最後の行と列で終わるように手前へずらし、重なった行と列は書きません。上の 3 つのあとで、prefill は 3,389 トークンで 690 から 766 tok/s、14,468 トークンで 666 から 731 tok/s になりました。共有の積なので、plain のエンジンと画像のエンジンの FP16 と BF16 の積も、同じ条件でこの形を使います。`XESTRATA_MMA_SHAPE` で形を決められます。
+- 合わせて、Qwen4-35B-A3B の prefill は、3,389 トークンで 601 から 766 tok/s（+27%）、14,468 トークンで 600 から 731 tok/s（+22%）になり、upstream の 890M の表の値（740 と 729 tok/s）を上回りました。1,150 トークンでは 636 から 700 tok/s です。decode は変わりません（短い会話 6 つで 63.5 と 63.6 tok/s）。注意と密な射影の丸めが変わるので、答えの言い回しは変わりますが、正しく答えることを確かめました。
+- serve: エンジンが知らない引数で止まったとき、起動の失敗にその引数を出します（56bb97765）。設定の引数に `--expert-profile-save` があっても、学習したエキスパートのプロファイルから始めます（4c67fc073）。ツールの画像が 64 枚を超えても prompt を作るときに画像を読み直さないこと（60c6f27dc）は、fork では前から `prepare()` 全体を `Vision.batch()` で包んでいたので、試験だけを入れました。
+- setup: 取れなくても続ける任意のファイル（Twindex の fit、DFly2-KV のパック、拒否を外す control vector、plain のモデルの画像の読み取りのファイルなど）で、先に「Setup stopped」と書かなくなりました（6179ec504、135951087）。固定した SHA-256 で確かめたあとで大きさが変わったファイルは、「already downloaded」とせずにダウンロードし直します（21ba781d0。固定より前に入れたファイルの印は残すので、入れたモデルはネットワークなしで動きます）。
+
+### 入れていないもの
+
+- `STRATA_HIP_FAST_DEC`（decode の Wave32 の GEMV）: Linux の 890M で遅くなりました。
+- PP890-MOE のカーネル: upstream の FP16 の WMMA と同じ速さでした。fork の int8 のエキスパートの積との差は 1 割ほどです。FP16 の活性化で計算する形は、ほかの改善のあとで測り直す考えとして一覧に残しました。
+- Qwen4 の `.strata` の tier を AMD の main のエンジンで動かす一式、Windows の 890M で `--kv-grow` を既定にする変更、Loop、DFlash2 の選び方。どれも upstream の Control と HIP の起動の段です。fork の Qwen4-35B-A3B は GGUF と fork のエンジンで動きます。
+- RTX 30（sm_86）、R9700、Strix Halo、Metal、Intel Arc 向けの変更、Control、端末の起動画面、アプリ、upstream のパッケージ。
 
 ## Strata 0.1.81 の取り込み
 

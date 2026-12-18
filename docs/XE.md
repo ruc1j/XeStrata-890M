@@ -10,9 +10,9 @@ This document records how XeStrata's engine runs on Intel GPUs and how that was 
 How to use it is in the [README](../README.md) and the [details](DETAILS.md); how to build it, what setup does and the packages it needs, in [BUILD](BUILD.md).
 The Japanese version ([XE.ja.md](XE.ja.md)) is the original; this is its translation.
 
-XeStrata xe0.2.32-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
-It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.32 (engine 0.1.81, `cacff94`)
-(the sections from [Integration through Strata 0.1.81](#integration-through-strata-0181) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
+XeStrata xe0.2.34-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
+It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.34 (engine 0.1.84, `eb6613f`)
+(the sections from [Integration through Strata 0.1.84](#integration-through-strata-0184) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
 The same SYCL code is compiled with intel/llvm for NVIDIA GPUs as well (the contrib-llvm build, [Build and run](BUILD.md#build-and-run)).
 Upstream's CUDA build is retired and its sources are removed.
 Upstream Strata (`3ce2523`) keeps them, and each Xe source names the CUDA file it ports in a comment.
@@ -399,6 +399,91 @@ Three interleaved rounds (24,576 slots, cooled between runs): the MTP 31.6 / 31.
 The tokens accepted a round are about the MTP's (about 2.5), but the drafter itself takes 7.8 ms a round (mostly the time the 890M's bandwidth needs to read the 5 layers' 0.5 GB of Q4_0 weights), longer than the MTP's about 4 ms, so decode is 6 to 7% slower. Where upstream measured DFlash2 4 to 12% faster than the MTP on AMD HIP, the cards (Strix Halo, the R9700) have 2.5 to 6 times the bandwidth. Issue #23's estimate (2026-10-24: the drafter's weight reads exceed the MTP's 4 ms, +2 to 3% at best) held. The drafter changes only the drafts; the verify decides the answers.
 
 The attention kernel upstream took from Strata-rdna3 (d31256b79) is here as well, opt-in (`STRATA_DF2_ATTN=3`). It stages Q, K and the transposed V as FP16 in local memory and computes S = Q K^T and O += P V on RDNA's matrix instructions (WMMA). Against a float64 reference it differs by 0.2 to 0.4% of the output's RMS (`dflash2_attention_parity`). Three interleaved rounds on the 890M (six chats, greedy, 400 tokens): the drafter went from 7.89 / 7.72 / 7.72 ms to 7.61 / 7.57 / 7.56 ms a round, and decode was 36.23 / 36.96 / 36.92 against 36.75 / 37.01 / 37.01 tok/s. The MTP in the same rounds: 40.81 / 42.27 / 42.02 tok/s. The answers were the MTP's in all three rounds. Most of the drafter's time is reading its weights, so a faster attention does not close the gap to the MTP. The default stays the FP32 kernel.
+
+## Integration through Strata 0.1.84
+
+The 267 commits (merges left out) from after upstream's Strata 0.2.32 (after cacff94df) to 0.2.34 (engine version
+0.1.84, 2026-12-18, eb6613fa6) were looked at. Every subject was read, and the message and diff of the ones that touch
+files the fork has or the 890M (gfx1150). The list is `.upstream-0184.md` (the repository root, outside git).
+Most of them are CUDA changes for the RTX 30 (sm_86), KQP changes for the R9700 and Strix Halo, the Qwen4 steps of the
+Control, the terminal launcher and the app, and Metal changes.
+
+From xe0.2.34-1 on, Qwen3.8-Flash-Next is frozen: it is kept working, but it gets no more speed work. Improvements go to
+Qwen4-35B-A3B only.
+
+### The 890M changes, measured again
+
+In 0.2.34 upstream added a set of changes for the 890M: the Windows gfx1150 arch-default table (`STRATA_HIP_FAST_DEC`,
+`STRATA_PP890_MOE`, `STRATA_PF_DM16`, `STRATA_HIP_PROMPT_F16` and the integrated GPU's prompt set) and a kernel that
+computes Qwen4's i-quant prompt experts on FP16 WMMA (PP890-MOE). They are upstream's HIP kernels and a Windows table,
+so none was taken as it is. Upstream's HIP engine (v0.2.34 built for gfx1150, the table's values given as environment
+variables) and the fork were measured in turn on the 890M under Linux, and only what helps was ported to the fork's SYCL
+paths.
+
+The table below is the 890M running Qwen4-35B-A3B (SC117 abliterated GSQ-RCO IQ3_XXS with Enpitsu-JA v2's output head),
+greedy, measured in turn:
+
+| | The fork (before this integration) | Upstream (Linux defaults) | Upstream (the Windows 890M table) |
+| --- | ---: | ---: | ---: |
+| Decode with MTP (six short conversations, 200 tokens) | 63.1 tok/s | 37.9 tok/s | 37.1 tok/s |
+| Decode without MTP | 38.3 tok/s | 26.7 tok/s | 26.7 tok/s |
+| Prefill, 3,389 tokens | 605 tok/s | 171 tok/s | 740 tok/s |
+| Prefill, 14,468 tokens | 605 tok/s | 166 tok/s | 729 tok/s |
+
+- The fork decodes faster, and `STRATA_HIP_FAST_DEC` made the 890M 2-4% slower under Linux. There is nothing to take
+  for decode.
+- The prefill gap is not the PP890 kernel itself. Turning upstream's switches off one at a time, PP890 ran as fast as
+  upstream's FP16 WMMA (native_h11p). Most of the gap is computing the dense projections in FP16 and the shape of the
+  prompt attention's kernel.
+- On Qwen3.8-Flash-Next the fork's prefill is about twice upstream's (284 against 145 tok/s at 3,378 tokens); there is
+  nothing to take.
+
+### What was taken
+
+Qwen4-35B-A3B's prefill speed (the 890M, the model above, the mean of 2 rounds in turn):
+
+- The int8 expert products skip the 16-row tiles past an expert's last row (`iq_mmq`). The answers stay the same bit
+  for bit. The dense projections go through the same products, so they gain too. 3,389 tokens 601 -> 642 tok/s, 14,468
+  tokens 599 -> 623 tok/s. The kernel is shared, so Qwen3.8-Flash-Next is faster too, with the same answers.
+- On a shape with 8 query heads a KV head (Qwen4-35B-A3B), the integrated GPU takes `flash_attn_select`'s prompt
+  attention first too. PromptAttnWmma reads 32 cells at a time, packs two queries over the union of their cells and
+  applies the gate in its epilogue. The attention took 656 -> 386 ms at 3,389 tokens and 3,830 -> 2,716 ms at 14,468
+  tokens, and prefill went 601 -> 630 tok/s at both lengths. Other shapes (Qwen3.8-Flash-Next) keep their path.
+  `XESTRATA_PA_IGPU_SELECT=1` / `0` picks either for every shape.
+- Where the compiled shape's n_embd is 2048 (Qwen4-35B-A3B), the dense projections of 1,024 rows or more are computed
+  as FP16 products over weights dequantized to FP16: 3,389 tokens 603 -> 646 tok/s, 14,468 tokens 602 -> 624 tok/s,
+  1,150 tokens 636 -> 638 tok/s. At 473 tokens FP16 was slower (526 against 487 tok/s), so products under 1,024 rows
+  stay int8. `XESTRATA_PREFILL_DENSE_F16_ROWS=N` sets the rows (0: always FP16); `XESTRATA_PREFILL_DENSE_MMQ=1` keeps
+  int8 at every size.
+- Upstream's 128 x 256 FP16 WMMA product (`kernel_bk64`) became shape 9 of the shared product `mma_gemm`. It runs
+  where K is a multiple of 64 and the product has at least as many tiles as the GPU reports compute units (8 on the
+  890M). The 890M's large projections went from 6.4-7.4 to 9.4-11.7 TFLOP/s (8192 x 2048 at 2,048 rows: 10.20 -> 6.67
+  ms). The last tile along M and along N is moved back to end at the last row and column, and the rows and columns it
+  covers again are not stored. After the three above, prefill went 690 -> 766 tok/s at 3,389 tokens and 666 -> 731
+  tok/s at 14,468. The product is shared, so the plain engine's and the image engine's FP16 and BF16 products take it
+  under the same condition. `XESTRATA_MMA_SHAPE` picks the shape.
+- Together, Qwen4-35B-A3B's prefill went 601 -> 766 tok/s (+27%) at 3,389 tokens and 600 -> 731 tok/s (+22%) at
+  14,468 tokens, past upstream's Windows 890M table (740 and 729 tok/s); 636 -> 700 tok/s at 1,150 tokens. Decode did
+  not change (63.5 and 63.6 tok/s over six short conversations). The attention and the dense projections round
+  differently, so the answers are worded otherwise; they were checked to answer correctly.
+- serve: a start that stops on an argument the engine does not know names that argument (56bb97765). A run config whose
+  arguments carry `--expert-profile-save` starts from the learned expert profile too (4c67fc073). That a request past 64
+  tool pictures does not encode them all again (60c6f27dc) already held in the fork, whose `prepare()` runs inside
+  `Vision.batch()`; only the tests were taken.
+- setup: an optional file setup goes on without (a Twindex fit, the DFly2-KV pack, the refusal-removal control vector,
+  a plain model's picture reader and the like) no longer says "Setup stopped" first (6179ec504, 135951087). A file whose
+  size changed after it was checked against its pinned SHA-256 is downloaded again instead of "already downloaded"
+  (21ba781d0; the marks of files installed before the pins stay, so an installed model runs without the network).
+
+### What was not taken
+
+- `STRATA_HIP_FAST_DEC` (decode's Wave32 GEMVs): slower on the 890M under Linux.
+- The PP890-MOE kernel: as fast as upstream's FP16 WMMA. The gap to the fork's int8 expert products is about a tenth.
+  Computing them on FP16 activations stays in the list as an idea to measure again after the other changes.
+- Running Qwen4's `.strata` tiers on AMD's main engine, `--kv-grow` by default on the Windows 890M, Loop, and the
+  DFlash2 choice: upstream's Control and HIP start steps. The fork runs Qwen4-35B-A3B from its GGUF on its own engine.
+- The changes for the RTX 30 (sm_86), the R9700, Strix Halo, Metal and Intel Arc, the Control, the terminal launcher,
+  the app and upstream's packaging.
 
 ## Integration through Strata 0.1.81
 
