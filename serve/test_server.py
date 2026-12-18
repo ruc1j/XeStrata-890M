@@ -3102,6 +3102,65 @@ class StartFailureLog(unittest.TestCase):
             self.assertNotIn("an earlier start", text)
 
 
+class UnknownArgumentHint(unittest.TestCase):
+    """#9837 (upstream 56bb97765): an early `unknown argument: ...` before hundreds of usage lines is named in EngineDied."""
+
+    def test_hint_matches_only_exact_prefix_from_current_offset(self):
+        help_lines = "".join(f"  --opt-{i}    help line {i}\n" for i in range(626))
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "engine.log"
+            before = "unknown argument: --stale-flag\n"
+            body = ("  unknown argument: --indented-help-example\n"
+                    "unknown argument: --bogus-flag-xyz\n"
+                    + help_lines)
+            p.write_text(before + body, encoding="utf-8")
+            self.assertEqual(start_failure_hint(str(p), len(before.encode())), ". unknown argument: --bogus-flag-xyz")
+
+            p.write_text(before + "  unknown argument: --indented-help-example\n"
+                         + "see: unknown argument: --inline-help-example\n"
+                         + "unknown argument:\n"
+                         + "unknown argument:   \n"
+                         + help_lines, encoding="utf-8")
+            self.assertEqual(start_failure_hint(str(p), len(before.encode())), "")
+
+    def test_the_plain_engine_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "engine.log"
+            p.write_text("xestrata (qwen35moe): unknown option --bogus\n  --opt-1    help line 1\n", encoding="utf-8")
+            self.assertEqual(start_failure_hint(str(p), 0), ". xestrata (qwen35moe): unknown option --bogus")
+
+    def test_the_start_error_surfaces_unknown_argument_before_long_help(self):
+        import serve.server as server
+        fake = (
+            "import sys\n"
+            "sys.stderr.write('unknown argument: --bogus-flag-xyz\\n')\n"
+            "sys.stderr.write('  unknown argument: --help-example\\n')\n"
+            "for i in range(626):\n"
+            "    sys.stderr.write(f'  --opt-{i}    help line {i}\\n')\n"
+            "sys.exit(2)\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            script, log = Path(d) / "fake_strata.py", Path(d) / "strata.log"
+            script.write_text(fake, encoding="utf-8")
+            log.write_text("unknown argument: --stale-flag\nan earlier start\n", encoding="utf-8")
+            real = server.subprocess.Popen
+            with mock.patch.object(server.subprocess, "Popen",
+                                   lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
+                    mock.patch.object(server, "narrate_start", lambda *a, **k: None):
+                with self.assertRaises(EngineDied) as cm:
+                    StrataEngine("strata", [], log=str(log))
+            text = str(cm.exception)
+            self.assertIn(". unknown argument: --bogus-flag-xyz\nthe engine log's last lines:", text)
+            self.assertIn("help line 625", text)
+            self.assertNotIn("help line 605\n", text + "\n")
+            self.assertNotIn("--help-example", text)
+            self.assertNotIn("--stale-flag", text)
+            self.assertNotIn("an earlier start", text)
+            full_log = log.read_text(encoding="utf-8")
+            self.assertIn("help line 0", full_log)
+            self.assertIn("help line 625", full_log)
+
+
 class StartNarrator(unittest.TestCase):
     """#505: the start's words say what happens to the experts - --mmap-experts loads nothing into RAM up front."""
 

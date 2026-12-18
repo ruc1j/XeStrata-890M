@@ -893,8 +893,8 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     """#474 (upstream f2aaba1): what to change when the engine stopped at the start because the MTP draft head did not
     fit the VRAM left: the engine's own `xestrata mtp:` lines after that failure (what it needs, what is free, the
     smaller subsets), else the same advice in words. Also recognizes the engine's device libraries: another build's
-    (ld.so's "undefined symbol") or not beside it ("cannot open shared object file"; serve/device_libs.py).
-    "" for any other failure: the log says why."""
+    (ld.so's "undefined symbol") or not beside it ("cannot open shared object file"; serve/device_libs.py), and an
+    argument the engine does not know (#9837, upstream 56bb97765).  "" for any other failure: the log says why."""
     if not log:
         return ""
     try:
@@ -906,7 +906,12 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     if hint := device_libs.hint(text):
         return hint
     if DRAFT_HEAD_FAIL not in text:
-        return ""
+        # #9837: the engine names the argument and then prints its whole usage (600+ lines), which pushes that line
+        # out of the log's last lines; the Qwen3.8 engine says "unknown argument: X", the plain one
+        # "xestrata (<arch>): unknown option X".  Only a line that starts with it: the usage's examples are indented.
+        unknown = re.search(r"^(?:unknown argument:|xestrata \([^)\r\n]*\): unknown option)[ \t]*\S[^\r\n]*", text,
+                            re.MULTILINE)
+        return ". " + unknown[0].rstrip() if unknown else ""
     said = [x.strip()[len("xestrata mtp: "):] for x in text.splitlines()
             if x.strip().startswith("xestrata mtp: ") and ("draft head over" in x or "hint:" in x)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
