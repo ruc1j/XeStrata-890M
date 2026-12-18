@@ -3363,6 +3363,24 @@ bool dense_mmq_on() {
     }();
     return v > 0 || (v < 0 && mmq_plan().any);
 }
+// The rows of a product from which a dense projection takes Gemm::native (dequantized to FP16, the FP16 WMMA) over
+// the int8 products, on the compiled shape where that was measured: n_embd 2048 (q4_lite, Qwen4-35B-A3B; the int8
+// form's rounding and rescaling per 32 of K cost more than the FP16 form's dequantization there).  890M, Qwen4-35B-A3B
+// GSQ-RCO IQ3_XXS, 2 interleaved rounds, prefill: 473 tokens 526 -> 487 tok/s, 1,150 tokens 636 -> 638, 3,389 tokens
+// 603 -> 646 (gdn's projections in 1,024 -> 770 ms, qsa proj 412 -> 330, gdn out proj 344 -> 211), 14,468 tokens
+// 602 -> 624 (chunks of 2048 rows).  Other shapes keep the int8 products at every size (Qwen3.8-Flash-Next's 2560,
+// frozen as it is; the other Qwen4 shapes unmeasured).  XESTRATA_PREFILL_DENSE_F16_ROWS=N sets the rows (0: always
+// FP16); XESTRATA_PREFILL_DENSE_MMQ=1 keeps the int8 products at every size.
+int64_t dense_f16_rows() {
+    static const int64_t v = [] {
+        if (const char* e = strata::env_get("PREFILL_DENSE_F16_ROWS"); e != nullptr && e[0] != '\0')
+            return std::max<int64_t>(0, (int64_t) std::strtoll(e, nullptr, 10));
+        if (const char* e = strata::env_get("PREFILL_DENSE_MMQ"); e != nullptr && std::strtol(e, nullptr, 10) > 0)
+            return INT64_MAX;
+        return N == 2048 ? (int64_t) 1024 : INT64_MAX;   // N: the compiled n_embd
+    }();
+    return v;
+}
 // STRATA_PREFILL_HC_MMQ=1 (opt-in): the hyper-connection's down and up from their Q8_0 copies in int8 too (hc_mmq;
 // the loader pads the copies' rows for it).  Measured on the 890M (IQ2_XS, 28 W) and not taken: hc read 190 -> 197 ms
 // on the 523-token prompt, 1,313 -> 1,397 ms on the 3,481-token one, with the int8 rows written by the norm and SiLU
@@ -3553,7 +3571,7 @@ bool Prefill::Impl::hc_mmq(const core::WeightRef* wd, const core::WeightRef* wu,
 // shared expert's SwiGLU).
 bool Prefill::Impl::dense_proj(const core::WeightRef* w, const float* x32, const uint16_t* x16, bool fresh, float* Y,
                                int64_t T, const std::string& name, std::string& err, int64_t ldy) {
-    if (!dense_ok(w)) {
+    if (!dense_ok(w) || T >= dense_f16_rows()) {
         if (fresh) xqd_src = nullptr;   // x holds new values: the group's later projections quantize again
         return native_proj(gemm, w, x16, Y, T, name, err, ldy);
     }
