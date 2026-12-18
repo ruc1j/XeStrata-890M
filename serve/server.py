@@ -6054,27 +6054,48 @@ def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
     begins from it instead of the config's --expert-profile, when it is a profile of the same model (its header's
     layers and experts match); otherwise from the config's own, as before.  A relative path is the engine's (the
     config's "cwd").  Without the key, expert-profile-<model>.bin there, for a config with an --expert-profile;
-    "expert_profile_save": false keeps the config's arguments as they are."""
+    "expert_profile_save": false keeps the config's arguments as they are.  #9638 (upstream 4c67fc073): a config
+    whose own arguments carry --expert-profile-save starts from that file the same way (the last value of each flag
+    is the one the engine takes)."""
+    def last_value_index(flag: str) -> int | None:
+        for i in range(len(args) - 1, -1, -1):
+            if args[i] == flag:
+                value = args[i + 1] if i + 1 < len(args) else None
+                if isinstance(value, str) and value.strip() and not value.startswith("--"):
+                    return i + 1
+                return None
+        return None
+
     save = cfg.get("expert_profile_save")
-    if save is None and "--expert-profile" in args[:-1]:
-        # under the model's name, or the one an earlier name (its aliases: setup's names before 2026-11-09) saved
-        files = ["expert-profile-" + re.sub(r"[^\w.-]", "_", str(x)) + ".bin"
-                 for x in [cfg.get("model_name") or "model", *(cfg.get("aliases") or [])] if isinstance(x, str)]
-        here = cfg.get("cwd") or "."
-        save = next((f for f in files if os.path.isfile(os.path.join(here, f))), files[0])
-    if not isinstance(save, str) or not save.strip() or "--expert-profile-save" in args:
+    if save is False:
         return args
-    args = args + ["--expert-profile-save", save]
-    every = cfg.get("expert_profile_save_every")
-    if isinstance(every, (int, float)) and not isinstance(every, bool) and every >= 0:
-        args += ["--expert-profile-save-every", str(every)]
-    if "--expert-profile" in args[:-1]:
-        i = args.index("--expert-profile") + 1
+    if "--expert-profile-save" in args:
+        save_at = last_value_index("--expert-profile-save")
+        if save_at is None:
+            return args
+        save = args[save_at]
+    else:
+        if save is None and "--expert-profile" in args[:-1]:
+            # under the model's name, or the one an earlier name (its aliases: setup's names before 2026-11-09) saved
+            files = ["expert-profile-" + re.sub(r"[^\w.-]", "_", str(x)) + ".bin"
+                     for x in [cfg.get("model_name") or "model", *(cfg.get("aliases") or [])] if isinstance(x, str)]
+            here = cfg.get("cwd") or "."
+            save = next((f for f in files if os.path.isfile(os.path.join(here, f))), files[0])
+        if not isinstance(save, str) or not save.strip():
+            return args
+        args = [*args, "--expert-profile-save", save]
+        every = cfg.get("expert_profile_save_every")
+        if ("--expert-profile-save-every" not in args and isinstance(every, (int, float))
+                and not isinstance(every, bool) and every >= 0):
+            args += ["--expert-profile-save-every", str(every)]
+    profile_at = last_value_index("--expert-profile")
+    if profile_at is not None:
         here = cfg.get("cwd") or "."
-        learned = profile_shape(save if os.path.isabs(save) else os.path.join(here, save))
-        base = profile_shape(args[i] if os.path.isabs(args[i]) else os.path.join(here, args[i]))
+        learned = profile_shape(os.path.join(here, save))
+        base = profile_shape(os.path.join(here, args[profile_at]))
         if learned is not None and learned == base:
-            args[i] = save
+            args = list(args)
+            args[profile_at] = save
     return args
 
 
