@@ -2204,6 +2204,9 @@ struct Kernel {
                     // the 32-row tile spilled 7-70 VGPRs on gfx1150 (IQ2_XXS)
                     for (int h = 0; h < (HALF ? 2 : 1); ++h)
                         for (int i = 0; i < SGM; ++i) {
+                            // a row tile wholly past the expert's last row: its rows are zeros and never written
+                            // (the same for the whole sub-group: no lane diverges)
+                            if (m0 + ms + (int64_t) i * TM >= rows) continue;
                             float xsr[8];   // the rows' scales of the block, in the accumulator's row order
                             for (int el = 0; el < 8; ++el) xsr[el] = xsl[b * WM + ms + i * TM + row_of(el)];
                             i8v ci[SGN];
