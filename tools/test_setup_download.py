@@ -905,3 +905,50 @@ class WholeMarkNeedsThePin(unittest.TestCase):
             self.assertFalse(setup.done(shard))
             setup.download(self.hf + self.name, shard)
         self.assertTrue(calls and calls[0][1:3] == pin, "the pinned hash was checked")
+
+
+class FailCarriesOn(unittest.TestCase):
+    """upstream 6179ec504, 135951087: a fail() that setup catches and goes on without (an optional file, the engine's
+    rebuild) says its [X] line without "Setup stopped", and with --json is a warning, not a fail."""
+
+    def say_of(self, fn):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            fn()
+        return out.getvalue()
+
+    def test_outside_it_setup_stops(self):
+        text = self.say_of(lambda: setup.fail("cannot reach the host", "check the network"))
+        self.assertIn("[X]  cannot reach the host", text)
+        self.assertIn("Setup stopped", text)
+
+    def test_inside_it_only_the_x_line(self):
+        def step():
+            with setup.fail_carries_on():
+                with setup.next_source_follows(False):          # an inner last try keeps the outer carry-on
+                    setup.fail("cannot reach the host", "check the network")
+        text = self.say_of(step)
+        self.assertIn("[X]  cannot reach the host", text)
+        self.assertIn("check the network", text)
+        self.assertNotIn("Setup stopped", text)
+        self.assertFalse(setup._NEXT_SOURCE[0])                 # restored after the step
+        self.assertIn("Setup stopped", self.say_of(lambda: setup.fail("again")))
+
+    def test_json_is_a_warning(self):
+        with mock.patch.object(setup, "JSON_OUT", True):
+            def step():
+                with setup.fail_carries_on():
+                    setup.fail("cannot reach the host", "check the network")
+            events = [json.loads(x) for x in self.say_of(step).splitlines() if x.strip()]
+            self.assertEqual(events, [{"type": "warn", "text": "cannot reach the host check the network"}])
+            events = [json.loads(x) for x in self.say_of(lambda: setup.fail("stop")).splitlines() if x.strip()]
+            self.assertEqual(events, [{"type": "fail", "text": "stop", "hint": None}])
+
+    def test_a_twindex_fit_that_cannot_be_had(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(out), \
+                mock.patch.object(setup, "download", side_effect=lambda *a, **k: setup.fail("cannot reach the host")):
+            self.assertIsNone(setup.fetch_twindex(Path(d), "flash-next"))
+        self.assertIn("[X]  cannot reach the host", out.getvalue())
+        self.assertIn("native QSA will be used", out.getvalue())
+        self.assertNotIn("Setup stopped", out.getvalue())

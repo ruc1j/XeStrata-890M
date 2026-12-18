@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import contextlib
 import hashlib
 import http.client
 import importlib
@@ -2443,7 +2444,8 @@ def inkling_fetch_dflash2(models_dir: Path, own: bool = False) -> Path | None:
     say(f"  drafter sidecar: DFlash 2 ({dst.name}, {INKLING_DFLASH2_MIX_PIN[0] / 1e6:.0f} MB): "
         "embedded DSpark stays as fallback when missing")
     try:
-        download(hf(_INKLING_DFLASH2) + INKLING_DFLASH2_MIX_PATH, dst, "Inkling DFlash 2 sidecar")
+        with fail_carries_on():
+            download(hf(_INKLING_DFLASH2) + INKLING_DFLASH2_MIX_PATH, dst, "Inkling DFlash 2 sidecar")
         if inkling_dflash2_ok(dst):
             ok(f"drafter sidecar: DFlash 2 ({dst.name}) verified")
             return dst
@@ -3789,13 +3791,15 @@ def fetch_twindex(data: Path, key: str | None) -> Path | None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
         try:
-            verify_sha256(dst, spec["size"], spec["sha256"])
+            with fail_carries_on():
+                verify_sha256(dst, spec["size"], spec["sha256"])
             return dst
         except SystemExit:
             dst.unlink(missing_ok=True)
     try:
-        download(hf(spec["repo"]) + spec["file"], dst, "Twindex KV compression fit")
-        verify_sha256(dst, spec["size"], spec["sha256"])
+        with fail_carries_on():
+            download(hf(spec["repo"]) + spec["file"], dst, "Twindex KV compression fit")
+            verify_sha256(dst, spec["size"], spec["sha256"])
         model_terms.fetch([spec["repo"]], say=warn, timeout=30, terms=MODEL_TERMS)
         ok(f"Twindex fit ready: {dst.name}")
         return dst
@@ -3814,13 +3818,15 @@ def fetch_dfly2(data: Path, key: str | None) -> Path | None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
         try:
-            verify_sha256(dst, spec["size"], spec["sha256"])
+            with fail_carries_on():
+                verify_sha256(dst, spec["size"], spec["sha256"])
             return dst
         except SystemExit:
             dst.unlink(missing_ok=True)
     try:
-        download(hf(spec["repo"]) + spec["file"], dst, "DFly2-KV drafter pack (Q8_0, ~0.34 GB)")
-        verify_sha256(dst, spec["size"], spec["sha256"])
+        with fail_carries_on():
+            download(hf(spec["repo"]) + spec["file"], dst, "DFly2-KV drafter pack (Q8_0, ~0.34 GB)")
+            verify_sha256(dst, spec["size"], spec["sha256"])
         model_terms.fetch([spec["repo"]], say=warn, timeout=30, terms=MODEL_TERMS)
         ok(f"DFly2-KV drafter ready: {dst.name}")
         return dst
@@ -3967,7 +3973,8 @@ def migrate_legacy_esp_configs(data: Path) -> None:
         key = family_refusal_cvec_key(fam_id)
         if key:
             try:
-                new_path = fetch_refusal_cvec(data, key)
+                with fail_carries_on():
+                    new_path = fetch_refusal_cvec(data, key)
             except (SystemExit, OSError, Exception) as e:  # noqa: BLE001
                 warn(f"could not fetch HF refusal-removal cvec while migrating {cfg_path.name} ({e}); "
                      "removed legacy ESP reference")
@@ -4121,14 +4128,42 @@ def warn(msg):
         say(f"  [!]  {msg}")
 
 
+# True while a step runs whose fail() setup catches and goes on without (fail_carries_on, upstream 6179ec504 and
+# 135951087): fail() then says its [X] line without "Setup stopped" (with --json: a warning, not a fail), and the
+# caller says what setup goes on without.
+_NEXT_SOURCE = [False]
+
+
+@contextlib.contextmanager
+def next_source_follows(follows: bool):
+    """Around one try of a step: `follows` = setup goes on if it fails (another source, or without the file).  An outer
+    fail_carries_on() holds inside: the last try of an optional file does not stop setup either."""
+    before = _NEXT_SOURCE[0]
+    _NEXT_SOURCE[0] = bool(follows) or before
+    try:
+        yield
+    finally:
+        _NEXT_SOURCE[0] = before
+
+
+def fail_carries_on():
+    """Around an optional step whose fail() setup catches and goes on without (a picture reader, a Twindex fit, a
+    drafter file, the engine's rebuild): the [X] line is said without "Setup stopped"."""
+    return next_source_follows(True)
+
+
 def fail(msg, hint=None) -> NoReturn:
     if JSON_OUT:
-        emit({"type": "fail", "text": msg, "hint": hint})
+        if _NEXT_SOURCE[0]:
+            emit({"type": "warn", "text": f"{msg} {hint}" if hint else msg})
+        else:
+            emit({"type": "fail", "text": msg, "hint": hint})
         sys.exit(1)
     say(f"\n  [X]  {msg}")
     if hint:
         say(f"       {hint}")
-    say("\nSetup stopped. Fix the item above and run it again - everything already done is kept and skipped.")
+    if not _NEXT_SOURCE[0]:
+        say("\nSetup stopped. Fix the item above and run it again - everything already done is kept and skipped.")
     sys.exit(1)
 
 
@@ -8778,7 +8813,8 @@ def update_installed_engine() -> None:
         return
 
     try:
-        build_engine(get_llama_cpp(), recorded_compiler(meta), data_folder_path(None, load_settings()))
+        with fail_carries_on():     # the installed engine starts when this fails (the fail() below when it cannot)
+            build_engine(get_llama_cpp(), recorded_compiler(meta), data_folder_path(None, load_settings()))
     except (Exception, SystemExit) as e:
         why = "" if isinstance(e, SystemExit) else f" ({e})"
         if not engine_is_xe(meta) or not (eng / EXE).exists():
@@ -12528,20 +12564,21 @@ def plain_reader_ready(a, mm: dict, mmproj: Path) -> bool:
     SHA-256.  False when it could not be fetched or checked: that never stops the model's install, which then goes on
     with pictures off (upstream fffc7ec47; it used to end setup through fail())."""
     try:
-        # the same file beside another size or the other family (Qwen3.5-9B's two share one): linked, not fetched
-        # (only a copy whose finish mark holds the pinned SHA-256: GLM-5.3-Flash's is named mmproj-BF16.gguf too)
-        other = [p for p in Path(a.models_dir).glob("*/" + mmproj.name)
-                 if p != mmproj and f"sha256 {mm['sha256']}" in (mark_text(p) or "")]
-        if other and not mmproj.exists() and not a.gguf_dir:
-            try:
-                os.link(other[0], mmproj)
-                mark(mmproj, f"sha256 {mm['sha256']}")
-                ok(f"{mmproj.name} shared with {other[0].parent.name} (identical file)")
-            except OSError:
-                pass
-        if not (mmproj.exists() and (done(mmproj) or a.gguf_dir)):
-            download(hf(mm["repo"]) + mm["path"], mmproj, "vision encoder")
-        verify_sha256(mmproj, mm["size"], mm["sha256"], own=bool(a.gguf_dir))
+        with fail_carries_on():
+            # the same file beside another size or the other family (Qwen3.5-9B's two share one): linked, not fetched
+            # (only a copy whose finish mark holds the pinned SHA-256: GLM-5.3-Flash's is named mmproj-BF16.gguf too)
+            other = [p for p in Path(a.models_dir).glob("*/" + mmproj.name)
+                     if p != mmproj and f"sha256 {mm['sha256']}" in (mark_text(p) or "")]
+            if other and not mmproj.exists() and not a.gguf_dir:
+                try:
+                    os.link(other[0], mmproj)
+                    mark(mmproj, f"sha256 {mm['sha256']}")
+                    ok(f"{mmproj.name} shared with {other[0].parent.name} (identical file)")
+                except OSError:
+                    pass
+            if not (mmproj.exists() and (done(mmproj) or a.gguf_dir)):
+                download(hf(mm["repo"]) + mm["path"], mmproj, "vision encoder")
+            verify_sha256(mmproj, mm["size"], mm["sha256"], own=bool(a.gguf_dir))
     except SystemExit:
         warn(f"the picture reader ({mmproj.name}) could not be fetched or checked: pictures are off (run this again "
              f"when it can, or put the file in {mmproj.parent})")
