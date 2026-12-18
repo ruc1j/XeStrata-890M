@@ -90,6 +90,9 @@ Radeon 890M には 4 つの明確な制約と強みがあり、このフォー�
 
 既定の検証対象は **Qwen3.8-Flash-Next IQ2_XS**（[ISTA-DASLab GSQ-RCO 版](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)、68 GB）です。`--expert-cache 24576` で全エキスパート（約 34 GiB）を RAM に常駐させます。
 
+> [!NOTE]
+> Qwen3.8-Flash-Next は、xe0.2.34-1（upstream Strata 0.2.34 の取り込み）で凍結しました。これからも起動して使えるように保ちますが、速さの改善はしません。改善は Qwen4-35B-A3B に絞ります。
+
 元の XeStrata が扱うその他の文章モデル（SC117 Swift、Signal-2、Sync、Qwen3.8-27B YASAKANI、Inkling-2-Mini、SenseNova-Loop-9B、ERNIE-5.5、GigaChat 4 37B-A4B 等）や、画像・動画・翻訳のみを使う `image-only` モードも `setup` から選択可能です（一覧: [docs/MODELS.ja.md](docs/MODELS.ja.md)）。
 
 ### Qwen4-35B-A3B

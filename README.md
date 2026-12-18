@@ -127,6 +127,10 @@ The primary tested model is **Qwen3.8-Flash-Next IQ2_XS**
 ([ISTA-DASLab GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF), 68 GB), keeping all
 24,576 experts (~34 GiB) resident in RAM via `--expert-cache 24576`.
 
+> [!NOTE]
+> Qwen3.8-Flash-Next is frozen as of xe0.2.34-1 (the intake of upstream Strata 0.2.34): it is kept working, but it
+> gets no more speed work. Improvements go to Qwen4-35B-A3B only.
+
 Other text models supported by original XeStrata (SC117 Swift, Signal-2, Sync, Qwen3.8-27B YASAKANI,
 Inkling-2-Mini, SenseNova-Loop-9B, ERNIE-5.5, GigaChat 4 37B-A4B, etc.) and `image-only` mode remain selectable
 in `setup` (full list: [docs/MODELS.md](docs/MODELS.md)).
