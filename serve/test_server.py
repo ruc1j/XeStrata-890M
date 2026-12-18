@@ -3149,7 +3149,8 @@ class StartFailureLog(unittest.TestCase):
 
 
 class UnknownArgumentHint(unittest.TestCase):
-    """#9837 (upstream 56bb97765): an early `unknown argument: ...` before hundreds of usage lines is named in EngineDied."""
+    """#9837 (upstream 56bb97765): an early `unknown argument: ...` before hundreds of usage lines is named in
+    EngineDied."""
 
     def test_hint_matches_only_exact_prefix_from_current_offset(self):
         help_lines = "".join(f"  --opt-{i}    help line {i}\n" for i in range(626))

@@ -413,6 +413,8 @@ Qwen4-35B-A3B only.
 
 ### The 890M changes, measured again
 
+<!-- upstream-name: off -->
+
 In 0.2.34 upstream added a set of changes for the 890M: the Windows gfx1150 arch-default table (`STRATA_HIP_FAST_DEC`,
 `STRATA_PP890_MOE`, `STRATA_PF_DM16`, `STRATA_HIP_PROMPT_F16` and the integrated GPU's prompt set) and a kernel that
 computes Qwen4's i-quant prompt experts on FP16 WMMA (PP890-MOE). They are upstream's HIP kernels and a Windows table,
@@ -437,6 +439,8 @@ greedy, measured in turn:
   prompt attention's kernel.
 - On Qwen3.8-Flash-Next the fork's prefill is about twice upstream's (284 against 145 tok/s at 3,378 tokens); there is
   nothing to take.
+
+<!-- upstream-name: on -->
 
 ### What was taken
 
@@ -477,6 +481,8 @@ Qwen4-35B-A3B's prefill speed (the 890M, the model above, the mean of 2 rounds i
 
 ### What was not taken
 
+<!-- upstream-name: off -->
+
 - `STRATA_HIP_FAST_DEC` (decode's Wave32 GEMVs): slower on the 890M under Linux.
 - The PP890-MOE kernel: as fast as upstream's FP16 WMMA. The gap to the fork's int8 expert products is about a tenth.
   Computing them on FP16 activations stays in the list as an idea to measure again after the other changes.
@@ -484,6 +490,8 @@ Qwen4-35B-A3B's prefill speed (the 890M, the model above, the mean of 2 rounds i
   DFlash2 choice: upstream's Control and HIP start steps. The fork runs Qwen4-35B-A3B from its GGUF on its own engine.
 - The changes for the RTX 30 (sm_86), the R9700, Strix Halo, Metal and Intel Arc, the Control, the terminal launcher,
   the app and upstream's packaging.
+
+<!-- upstream-name: on -->
 
 ## Integration through Strata 0.1.81
 

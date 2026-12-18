@@ -126,7 +126,8 @@ class VisionCacheLifetime(unittest.TestCase):
                     messages = [{"role": "tool", "tool_call_id": "pages", "content": parts}]
                     before = pipe.calls
                     svc.prepare(messages, None, {"enable_thinking": False})
-                    self.assertEqual(svc.embeddings.path.read_bytes(), b"".join(record(picture(i)) for i in range(size)))
+                    self.assertEqual(svc.embeddings.path.read_bytes(),
+                                     b"".join(record(picture(i)) for i in range(size)))
                     svc.drop_embeddings()
                     self.assert_idle(svc, v)
                     self.assertEqual(pipe.calls - before, expected)

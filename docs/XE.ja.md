@@ -358,6 +358,8 @@ xe0.2.34-1 から、Qwen3.8-Flash-Next は凍結しました。起動して使�
 
 ### 890M 向けの変更の測り直し
 
+<!-- upstream-name: off -->
+
 upstream は 0.2.34 で、890M 向けの変更をまとめて入れました。Windows の gfx1150 の既定の表（`STRATA_HIP_FAST_DEC`、`STRATA_PP890_MOE`、`STRATA_PF_DM16`、`STRATA_HIP_PROMPT_F16` と、統合 GPU の prompt の一式）と、Qwen4 の i-quant の prompt のエキスパートを FP16 の WMMA で計算するカーネル（PP890-MOE）です。どれも upstream の HIP のカーネルと Windows の表なので、そのままは取りませんでした。Linux の 890M で upstream の HIP 版（v0.2.34 を gfx1150 向けにビルドしたもの、表の値は環境変数で渡しました）と fork を交互に測り、効くものだけを fork の SYCL の経路に移しました。
 
 次の表は 890M で Qwen4-35B-A3B（SC117 abliterated GSQ-RCO IQ3_XXS、Enpitsu-JA v2 の出力の head）を greedy で交互に測った値です。
@@ -373,6 +375,8 @@ upstream は 0.2.34 で、890M 向けの変更をまとめて入れました。W
 - prefill の差は PP890 のカーネルそのものではありませんでした。upstream のスイッチを 1 つずつ切って測ると、PP890 と upstream の FP16 の WMMA（native_h11p）は同じ速さでした。差の大半は密な射影を FP16 で計算することと、prompt の注意のカーネルの形にありました。
 - Qwen3.8-Flash-Next では、fork の prefill が upstream のおよそ 2 倍の速さです（3,378 トークンで 284 対 145 tok/s）。取るものはありません。
 
+<!-- upstream-name: on -->
+
 ### 移したもの
 
 Qwen4-35B-A3B の prefill の速さです（890M、上と同じモデル、交互に 2 周の平均）。
@@ -387,10 +391,14 @@ Qwen4-35B-A3B の prefill の速さです（890M、上と同じモデル、交�
 
 ### 入れていないもの
 
+<!-- upstream-name: off -->
+
 - `STRATA_HIP_FAST_DEC`（decode の Wave32 の GEMV）: Linux の 890M で遅くなりました。
 - PP890-MOE のカーネル: upstream の FP16 の WMMA と同じ速さでした。fork の int8 のエキスパートの積との差は 1 割ほどです。FP16 の活性化で計算する形は、ほかの改善のあとで測り直す考えとして一覧に残しました。
 - Qwen4 の `.strata` の tier を AMD の main のエンジンで動かす一式、Windows の 890M で `--kv-grow` を既定にする変更、Loop、DFlash2 の選び方。どれも upstream の Control と HIP の起動の段です。fork の Qwen4-35B-A3B は GGUF と fork のエンジンで動きます。
 - RTX 30（sm_86）、R9700、Strix Halo、Metal、Intel Arc 向けの変更、Control、端末の起動画面、アプリ、upstream のパッケージ。
+
+<!-- upstream-name: on -->
 
 ## Strata 0.1.81 の取り込み
 
