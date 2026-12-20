@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted radiance's grouped expert products to SYCL for both decode and prefill.
 // src/kernels/xe/iqr_moe.cpp - model-agnostic grouped MoE SYCL kernels over IQR-V4 weights (written after radiance's
 // libr4d/r4d_moe_iqr.hip and libref/ref_moe.cpp):
 //   - On-device CSR scatter and two-bucket run-map builder (zero host sync, arbitrary n_expert / top_k)

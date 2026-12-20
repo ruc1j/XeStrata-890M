@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted the i4r and i6r rotations for several sub-group sizes and a local memory fallback.
 // src/kernels/xe/kv_i4r.cpp - SYCL kernels for the rotated low-bit K/V cache (--kv i4r, i6r), after radiance's
 // abi/rad_kv_i4r.h.
 //

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// XeStrata adapted radiance's grouped expert interfaces for device caches and CPU offload.
 // include/strata/kernels/iqr_moe.hpp - model-agnostic grouped MoE kernels and CPU offload/oracle over IQR-V4 weights
 // (written after radiance's libr4d/r4d_moe_iqr.hip and libref/ref_moe.cpp).
 //

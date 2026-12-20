@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
-// include/strata/kernels/kv_i4r.hpp - rotated low-bit K/V cache (--kv i4r, i6r), after radiance's abi/rad_kv_i4r.h,
-// adapted to XeStrata's separate paged K and V pools.
+// include/strata/kernels/kv_i4r.hpp - rotated low-bit K/V cache (--kv i4r, i6r).
+// XeStrata adapted radiance's abi/rad_kv_i4r.h for separate paged K and V pools.
 //
 // Each K or V head row (head_dim 64, 128 or 256) is rotated by the orthogonal signed Sylvester Hadamard matrix
 // R = H D / sqrt(HD), where D flips the sign of dimension i whenever bit i of kI4rSigns is set, and then quantized
