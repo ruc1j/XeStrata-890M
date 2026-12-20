@@ -225,11 +225,20 @@ Every copyright holder whose work is in this repository, its license and where t
 - Copyright (c) 2026 @Root0ne
   MIT - third_party/main/gguf-radar/ (gguf-radar 0.1.3, its package, unmodified), which tools/strata_inspect.py and
   setup.py check GGUF files and chat templates with - third_party/main/gguf-radar/LICENSE, LICENSES/MIT.txt
+- Copyright 2026 1872183316 (https://github.com/1872183316/quantscope)
+  MIT or Apache-2.0, at your option - third_party/main/quantscope/quantscope.py (commit bfdf205), which
+  tools/strata_inspect.py and setup.py inspect remote and local GGUF/safetensors headers with -
+  third_party/main/quantscope/LICENSE-MIT, third_party/main/quantscope/LICENSE-APACHE, LICENSES/MIT.txt,
+  LICENSES/Apache-2.0.txt
 - Copyright Works Applications Co., Ltd.; UniDic parts Copyright (c) 2011-2013 The UniDic Consortium
   Apache-2.0 and BSD-3-Clause - third_party/main/sudachidict/ (SudachiDict core v20261015, extracted Japanese 2+
   character pure-Han headwords), which serve/script_guard.py uses in Japanese dictionary modes -
   third_party/main/sudachidict/LICENSE-2.0.txt, third_party/main/sudachidict/LEGAL, LICENSES/Apache-2.0.txt,
   LICENSES/BSD-3-Clause.txt
+- Copyright 2026 Baidu (https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)
+  Apache-2.0 - third_party/main/ernie-5.5/ (encoding_ernie.py and decoding_ernie.py at revision
+  ace1100dcde7bf4eb06add6ae11ce4f43a11ddfe, unmodified), which serve/ernie5_5_dialect.py renders prompts with and
+  serve/test_ernie5_5_dialect.py checks against - third_party/main/ernie-5.5/LICENSE, LICENSES/Apache-2.0.txt
 - Copyright 2021 The Outfit Project Authors (https://github.com/Outfitio/Outfit-Fonts)
   SIL Open Font License 1.1 - third_party/main/outfit/, the web app's font - third_party/main/outfit/OFL.txt
 - Copyright (c) 2013-2020 Khan Academy and other contributors
@@ -257,10 +266,11 @@ Every copyright holder whose work is in this repository, its license and where t
   third_party/main/intel-llvm/patches/, which tools/intel_llvm_build.py applies to the release it builds. intel/llvm
   itself is not in this repository - third_party/main/intel-llvm/LICENSE.TXT, LICENSES/Apache-2.0.txt,
   LICENSES/LLVM-exception.txt
-- Copyright Intel Corporation and the oneDNN contributors
-  Apache-2.0 - oneDNN's pull requests #6468 and #6472 (https://github.com/uxlfoundation/oneDNN), backported to the tag
-  CMakeLists.txt fetches, in third_party/main/oneDNN/patches/, which CMakeLists.txt applies before it builds oneDNN.
-  oneDNN itself is not in this repository - third_party/main/oneDNN/LICENSE, LICENSES/Apache-2.0.txt
+- Copyright Intel Corporation and the oneDNN contributors; patch notices Copyright 2026 MistVVK and the XeStrata contributors
+  Apache-2.0 - oneDNN's pull requests #6468 and #6472 (https://github.com/uxlfoundation/oneDNN), rebased/backported
+  by XeStrata to the tag CMakeLists.txt fetches, in third_party/main/oneDNN/patches/, which CMakeLists.txt applies
+  before it builds oneDNN. oneDNN itself is not in this repository - third_party/main/oneDNN/LICENSE,
+  LICENSES/Apache-2.0.txt
 - Copyright 2022-2026 Maxime Chambonnet, Étienne Mollier, Cordell Bloor, Xuanteng Huang, Christian Kastner, Igor Luppi, Talha Can Havadar
   Expat (MIT) - the target features tools/intel_llvm_build.py gives ROCm's device libraries' build, transcribed
   from the debian/rules of Debian's rocm-llvm package (https://salsa.debian.org/rocm-team/rocm-llvm); they stay
