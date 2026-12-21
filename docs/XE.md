@@ -10,9 +10,14 @@ This document records how XeStrata's engine runs on Intel GPUs and how that was 
 How to use it is in the [README](../README.md) and the [details](DETAILS.md); how to build it, what setup does and the packages it needs, in [BUILD](BUILD.md).
 The Japanese version ([XE.ja.md](XE.ja.md)) is the original; this is its translation.
 
-XeStrata xe0.2.34-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
-It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this fork up to upstream Strata 0.2.34 (engine 0.1.84, `eb6613f`)
-(the sections from [Integration through Strata 0.1.84](#integration-through-strata-0184) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
+XeStrata xe0.2.36.1-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream
+version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an
+upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a
+version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on:
+xe0.1.40.2.1).
+It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this
+fork up to upstream Strata 0.2.36.1 (engine 0.1.88, `5e99cab`)
+(the sections from [Integration through Strata 0.1.88](#integration-through-strata-0188) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
 The same SYCL code is compiled with intel/llvm for NVIDIA GPUs as well (the contrib-llvm build, [Build and run](BUILD.md#build-and-run)).
 Upstream's CUDA build is retired and its sources are removed.
 Upstream Strata (`3ce2523`) keeps them, and each Xe source names the CUDA file it ports in a comment.
@@ -399,6 +404,66 @@ Three interleaved rounds (24,576 slots, cooled between runs): the MTP 31.6 / 31.
 The tokens accepted a round are about the MTP's (about 2.5), but the drafter itself takes 7.8 ms a round (mostly the time the 890M's bandwidth needs to read the 5 layers' 0.5 GB of Q4_0 weights), longer than the MTP's about 4 ms, so decode is 6 to 7% slower. Where upstream measured DFlash2 4 to 12% faster than the MTP on AMD HIP, the cards (Strix Halo, the R9700) have 2.5 to 6 times the bandwidth. Issue #23's estimate (2026-10-24: the drafter's weight reads exceed the MTP's 4 ms, +2 to 3% at best) held. The drafter changes only the drafts; the verify decides the answers.
 
 The attention kernel upstream took from Strata-rdna3 (d31256b79) is here as well, opt-in (`STRATA_DF2_ATTN=3`). It stages Q, K and the transposed V as FP16 in local memory and computes S = Q K^T and O += P V on RDNA's matrix instructions (WMMA). Against a float64 reference it differs by 0.2 to 0.4% of the output's RMS (`dflash2_attention_parity`). Three interleaved rounds on the 890M (six chats, greedy, 400 tokens): the drafter went from 7.89 / 7.72 / 7.72 ms to 7.61 / 7.57 / 7.56 ms a round, and decode was 36.23 / 36.96 / 36.92 against 36.75 / 37.01 / 37.01 tok/s. The MTP in the same rounds: 40.81 / 42.27 / 42.02 tok/s. The answers were the MTP's in all three rounds. Most of the drafter's time is reading its weights, so a faster attention does not close the gap to the MTP. The default stays the FP32 kernel.
+
+## Integration through Strata 0.1.88
+
+The 485 commits (merges left out) from after upstream's Strata 0.2.34 (after eb6613fa6) to 0.2.36.1 (engine version
+0.1.88, 2026-12-20, 5e99cab09) were looked at. The list is `.upstream-0188.md` (the repository root, outside git).
+348 of them are the new engine for Mistral 5's NemoChonk-Nano-95B-A7B (CUDA, HIP, Metal) and its setup, serve and
+Control changes, and touch NemoChonk's paths only.
+NemoChonk uses 6.7 billion parameters a token, so its decode on the 890M would be about half Qwen4-35B-A3B's; this fork
+does not take it.
+For the other 137, every subject and the files touched were read, and the diffs of the ones that touch files the fork
+has or that are about AMD, integrated GPUs, Qwen4, MTP, serve or setup.
+
+Eight serve and setup changes were taken.
+
+- Reading tool calls (upstream #10174, #10203): a call written right behind prose in the thinking, and a call glued to
+  `</think>` after a quote, are read as calls. A call written without `</parameter>` has its values cut where the next
+  declared parameter opens at the start of a line, or at the call's end. Both work only with `tool_call_recovery` on.
+- serve: an explicit `min_p` of 0 reaches the engine. `service_tier` is checked, and `usage.service_tier` says
+  `standard`. When the engine writes that the VRAM is nearly full, the server window says so once. The done line ends
+  with the request's id, the time and who cancelled it.
+- setup: a download refused with 401, 403 or 404 stops without retrying and says why, without blaming the internet
+  connection.
+
+Upstream's engine changes for AMD (spilled experts kept page-locked on the AMD main route, the cost-aware MTP window
+on RDNA3, streamed K/V for long contexts on HIP) are for discrete GPUs or already in the fork (the cost-aware MTP window
+is `STRATA_SPEC_COST`).
+
+### Ideas from the NemoChonk engine
+
+The NemoChonk HIP engine has ideas that could help Qwen4-35B-A3B on the 890M; they were compared with the fork's
+paths, and what was left was measured interleaved on the 890M.
+
+- The verify window's GDN in one launch: the fork already runs the window's tokens inside the kernel and reads the
+  state once (`gdn_step_norm_multi`).
+- The activations of the prefill expert product made int8 once a token: the fork does the same, with the same tile
+  shape (128 x 128, K 64 at a time).
+- A raised wave priority during the WMMA products (`s_setprio`): prefill went from 776.6 to 773.9 tok/s at 3,389
+  tokens and from 757.5 to 749.0 tok/s at 13,393 tokens, so it is not in.
+- MTP drafts cut where the product of their probabilities falls below 0.35: 0.35 against the default 0.5, 5 rounds
+  each, gave 64.13 and 64.19 tok/s greedy and 62.74 and 63.01 tok/s at temperature 0.7, within the
+  noise. The default is unchanged.
+- A prefill chunk of 4096 on a UMA APU, and expert launches bucketed by rows: the fork picks 4096 or more with
+  `--prefill auto` and skips empty row tiles, so there was nothing to port.
+
+### The 890M's decode and prefill (xe0.2.36.1-1)
+
+Apart from the integration, xe0.2.36.1-1 makes Qwen4-35B-A3B's decode and prefill faster on the 890M (d339d6b42). The
+answers do not change (top1 100% and KL 0 over 4,995 teacher-forced positions).
+
+- prefill: IQ3_XXS's and IQ3_S's grid tables go into local memory, and the RDNA WMMA loop reads the next step ahead.
+- decode GEMV: on an integrated GPU on HIP, a verify window of 3 or more columns is computed with two rows a sub-group
+  and no barriers (`XESTRATA_MMVQ_ROW2=0` restores the former form). The output is the same to the bit. Windows of 1
+  and 2 columns were slower that way and keep the former form.
+- the hyper-connection read: an integrated GPU on HIP that reads Q8_0 without timing it also writes the next
+  projections' q8_1 in the read (`XESTRATA_HC_Q8_FUSE=0` turns it off). The read and the mix are fused into one kernel
+  only for a window of one token.
+
+Measured interleaved on the 890M (the GPU cooled below 50 °C, 3 rounds, prefill 2): greedy decode from 63.06 to 64.14
+tok/s, temperature 0.7 decode from 61.69 to 62.69 tok/s, prefill of 3,389 tokens from 771.1 to 779.9 tok/s and of
+13,920 tokens from 755.0 to 762.0 tok/s.
 
 ## Integration through Strata 0.1.84
 

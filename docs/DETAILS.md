@@ -515,7 +515,9 @@ The verify window's hyper-connection read (the final mixer's before the head too
 At load the engine times the read in its BF16 and Q8_0 forms and keeps the Q8_0 one only when it is faster (`XESTRATA_HC_Q8=1`: always, `=0`: never).
 On one GPU, once the Q8_0 read is chosen the layers' BF16 copies leave the VRAM (upstream b60aab1b; 1.17 GiB with IQ3_XXS) and the expert cache gets their room; the prompt path turns the Q8_0 values back into BF16 in a scratch as it reads them.
 A layer split cannot drop the BF16, so there a GPU whose Q8_0 copies would take more than 5% of the free VRAM stays BF16.
-The Q8_0 read that also writes the next projections' q8_1, 32 columns a work-group (upstream 0a379a1f), is timed too and taken where it is faster (`XESTRATA_HC_Q8_FUSE=0/1` decides; the same answers).
+The Q8_0 read that also writes the next projections' q8_1, 32 columns a work-group (upstream 0a379a1f), is timed too and
+taken where it is faster; an integrated GPU on HIP that reads Q8_0 without timing it takes it by default
+(`XESTRATA_HC_Q8_FUSE=0/1` decides; the same answers).
 IQ3_XXS's 32K decode: B70 +3.5%, RTX 4070 the same (prefill +1%), RX 9060 XT +0.6% (there with the q8_1 written in the read).
 The engine reads the experts from the GGUF files in place.
 It keeps a RAM budget of them, the most-used first after the ones the GPU holds (`--resident-budget-gib N`).
