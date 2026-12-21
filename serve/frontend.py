@@ -3313,6 +3313,11 @@ class OutputParser:
         m = _OPEN_PARAM_AT_END.search(body)
         if m is None or function_end(body) >= 0:
             return None
+        # upstream #10203: a call written with no </parameter> is whole as it stands; a closer added here would make
+        # its next parameter's opener look quoted inside the value before it, so the streamed and the whole read differ
+        names = self._call_names()
+        if names is not None and function_end(body, names, True) >= 0:
+            return body
         fixed = body[:m.start()] + "\n" + PARAM_END + "\n" + FUNC_END
         return fixed if function_end(fixed) >= 0 else None
 

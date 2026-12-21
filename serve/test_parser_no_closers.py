@@ -91,6 +91,13 @@ class Shapes(Base):
         for where, ev, stream in self.each(t):
             self.assertEqual(calls(ev), [("edit", {"oldString": "A", "newString": "B", "path": "C"})], where)
 
+    def test_the_output_ends_at_the_function_closer_with_no_call_closer(self):
+        # the fork's #211 repair (_closed_at_end) closes a parameter left open at the output's end; a call with no
+        # `</parameter>` at all is whole as written, so the whole read gives the streamed arguments, not one value
+        t = "<tool_call>\n<function=edit>\n<parameter=oldString>\nA\n<parameter=newString>\nB\n</function>"
+        for where, ev, stream in self.each(t):
+            self.assertEqual(calls(ev), [("edit", {"oldString": "A", "newString": "B"})], where)
+
     def test_only_the_last_closer_is_missing(self):
         t = ("<tool_call>\n<function=edit>\n<parameter=oldString>\nA\n</parameter>\n<parameter=newString>\nB\n"
              "</parameter>\n<parameter=path>\nC\n</tool_call>")
