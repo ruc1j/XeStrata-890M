@@ -218,6 +218,49 @@ add("drift-batch-in-one-wrapper",
     f"<tool_call>\n<function=write>\n{PW}\n<function=write>\n{PW.replace('a.md', 'b.md')}\n</tool_call>",
     [WRITE_A, WRITE_B], recover=True, tools=WRITE_TOOLS, source="corpus 0912870b / 51b155c9")
 
+# ---- upstream #10174 (a call glued to its prose in the thinking) and #10203 (a call with no `</parameter>`) -----
+READ_TOOLS = [tool("read", path=S, limit=INT)]
+READ_CALL = "<tool_call>\n<function=read>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>"
+add("10174-glued-in-thinking",
+    "...assertions in the tests:<tool_call> <function=read> <parameter=path> src/a.py </parameter> "
+    "<parameter=limit> 60 </parameter> </function> </tool_call>",
+    [("read", {"path": " src/a.py ", "limit": 60})], reasoning="...assertions in the tests:", thinking=True,
+    recover=True, tools=READ_TOOLS,
+    source="upstream #10174 hupeak, second capture: the tag glued to its prose, no </think>, natural stop")
+add("10174-glued-behind-a-closed-tag", "Let me check git status now.  <actokens>19</actokens>" + READ_CALL,
+    [("read", {"path": "src/a.py"})], reasoning="Let me check git status now.  <actokens>19</actokens>",
+    thinking=True, recover=True, tools=READ_TOOLS, source="upstream #10174 hupeak, first capture: behind a closed tag")
+add("10174-mention-behind-a-word", "I could run " + READ_CALL, reasoning="I could run " + READ_CALL, thinking=True,
+    recover=True, tools=READ_TOOLS,
+    source="rcall_specimens mention-midsentence-declared: a word, a space, the tag stays reasoning")
+add("10174-glued-then-prose", "Reading it:" + READ_CALL + "\nand more thinking.",
+    reasoning="Reading it:" + READ_CALL + "\nand more thinking.", thinking=True, recover=True, tools=READ_TOOLS,
+    source="upstream #10174: prose after the call: it was quoted")
+add("10174-glued-in-inline-code", "Use `read:" + READ_CALL, reasoning="Use `read:" + READ_CALL, thinking=True,
+    recover=True, tools=READ_TOOLS, source="upstream #10174: inside inline code")
+add("10203-no-closers", "<tool_call>\n<function=write>\n<parameter=path>\na.md\n<parameter=content>\nline one\n"
+    "line two\n</tool_call>",
+    [("write", {"path": "a.md", "content": "line one\nline two"})], recover=True, tools=WRITE_TOOLS,
+    source="upstream #10203 mrproject72: no </parameter> and no </function>")
+add("10203-no-parameter-closers",
+    "<tool_call>\n<function=write>\n<parameter=path>\na.md\n<parameter=content>\nline one\n</function>\n</tool_call>",
+    [("write", {"path": "a.md", "content": "line one"})], recover=True, tools=WRITE_TOOLS,
+    source="upstream #10203: </function> but no </parameter>")
+add("10203-no-closers-two-calls",
+    "<tool_call>\n<function=write>\n<parameter=path>\na.md\n<parameter=content>\nhi\n</tool_call>\n"
+    "<tool_call>\n<function=write>\n<parameter=path>\nb.md\n<parameter=content>\nyo\n</tool_call>",
+    [("write", {"path": "a.md", "content": "hi"}), ("write", {"path": "b.md", "content": "yo"})], recover=True,
+    tools=WRITE_TOOLS, source="upstream #10203: two such calls in a turn")
+add("10203-quoted-pair-stays",
+    "<tool_call>\n<function=write>\n<parameter=content>\nsee\n<parameter=path>\nx\n</parameter>\nabove\n"
+    "</parameter>\n<parameter=path>\nb.md\n</parameter>\n</function>\n</tool_call>",
+    [("write", {"content": "see\n<parameter=path>\nx\n</parameter>\nabove", "path": "b.md"})], recover=True,
+    tools=WRITE_TOOLS, source="#4701 / #5756: a documented pair in a value is read as before")
+add("10203-cut-stays-text", "<tool_call>\n<function=write>\n<parameter=path>\na.md\n<parameter=content>\nline one",
+    content="<tool_call>\n<function=write>\n<parameter=path>\na.md\n<parameter=content>\nline one", recover=True,
+    tools=WRITE_TOOLS, finish="length", announced=True,
+    source="upstream #10203: the output ends inside the call: no call")
+
 
 def run(spec, pieces, stream_tools):
     p = OutputParser(thinking=spec["thinking"], tools=spec["tools"], stream_tools=stream_tools, recover=spec["recover"],

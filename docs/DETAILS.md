@@ -1560,6 +1560,11 @@ on easy questions all three think briefly, on hard ones `high` thinks longest an
   `"tool_markup_retry": false` in `xestrata-<model>.json`, or `STRATA_TOOL_MARKUP_RETRY=0` in the environment, sends the markup as text, as before.
 - **What the parser repairs, and what it leaves.** A string argument that quotes a whole tool call, or repeats its own `</parameter><parameter=NAME>`, stays exact (upstream #4078).
   A call whose `</function>` was left out is read as the call (upstream #4427), in the answer and inside the thinking.
+  A call with no `</parameter>` at all (each value runs to the next parameter's opener on a line of its own, the last
+  one to `</tool_call>`) is read too, when the opener names a declared parameter that is not set yet (upstream #10203).
+  A call written inside the thinking counts when its `<tool_call>` starts a line, or follows its prose directly on the
+  same line (`...in the tests:<tool_call>`, upstream #10174); `I could run <tool_call>` (a word, a space, the tag) is a
+  mention and stays reasoning.
   An argument the tool declares as an array or an object, or declares nothing for, is read as written when it has a slip in it: a trailing or doubled comma, single quotes or `True`/`False`/`None`, a bare string between two members of an object (`"status": "pending", "in_progress", "pending": false`), brackets left open at the end.
   The server window says `N tool call argument(s) repaired` and `/metrics/prometheus` counts them in `strata:tool_args_repaired_total`.
   Text that is not an array or an object, a string cut short and a string-typed parameter are never touched.

@@ -1414,6 +1414,8 @@ print(r.choices[0].message.content)
   `xestrata-<model>.json` に `"tool_markup_retry": false` を書くか、環境変数を `STRATA_TOOL_MARKUP_RETRY=0` にすると、前のように文として送ります。
 - **呼び出しの読み手が直すもの、直さないもの**: 文字列の引数が呼び出しを丸ごと引用していても、自分の `</parameter><parameter=NAME>` を繰り返していても、値はそのままです（upstream #4078）。
   `</function>` の抜けた呼び出しは、回答の中でも思考の中でも呼び出しとして読みます（upstream #4427）。
+  `</parameter>` が一つもない呼び出し（各値は次の引数の開きタグだけの行まで、最後の値は `</tool_call>` まで続く）も、開きタグがまだ値のない宣言した引数を指していれば読みます（upstream #10203）。
+  思考の中に書いた呼び出しは、`<tool_call>` が行の先頭にあるときと、同じ行の文のすぐあとに続けて書いたとき（`...in the tests:<tool_call>`、upstream #10174）に呼び出しとして数えます。`I could run <tool_call>`（語、空白、タグ）は呼び出しに触れただけの文なので、思考に残します。
   ツールが配列かオブジェクトと宣言した引数（または型を宣言していない引数）に書き損じがあれば、書かれたとおりに読みます: 末尾や二重のカンマ、一重引用符や `True`・`False`・`None`、オブジェクトのメンバーの間の裸の文字列（`"status": "pending", "in_progress", "pending": false`）、最後に閉じていない括弧。
   server のウィンドウに `N tool call argument(s) repaired` と出て、`/metrics/prometheus` は `strata:tool_args_repaired_total` で数えます。
   配列でもオブジェクトでもない文、途中で切れた文字列、文字列の型の引数には手を付けません。

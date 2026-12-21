@@ -186,6 +186,18 @@ class StaysReasoning(Feeds):
         self.stays("Reading it now:" + self.CALL, tools=[])
 
 
+class Dialects(unittest.TestCase):
+    # (upstream's case for Hy4-Flash's tagged call behind its prose is left out: XeStrata has no Hy4-Flash reader)
+    def test_the_json_form_is_not_read_behind_prose_in_the_thinking(self):
+        # the rescue reads the template's XML form only; the JSON wrapper of Qwen3 / Hermes in the thinking is as
+        # before (upstream checks its JsonOutputParser; XeStrata reads that form in OutputParser's recovery)
+        text = 'plan:<tool_call>\n{"name": "read", "arguments": {"path": "a.go"}}\n</tool_call>'
+        for step in (1, 100000):
+            ev, _ = run(text, step)
+            self.assertEqual(calls(ev), [], step)
+            self.assertEqual(kind(ev, "reasoning"), text, step)
+
+
 class Answer(unittest.TestCase):
     def test_a_call_in_the_answer_is_unchanged(self):
         for step in (1, 7, 100000):
