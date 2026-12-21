@@ -1873,6 +1873,7 @@ def place(svc, gen: ImageGen, gpu) -> tuple[ImageGen, dict | None]:
     AUTO_DIST.set(False)
     if not isinstance(models, ImageModels) or getattr(gen, "owner", None) is not models:
         return gen, None   # a model of the lent GPU's already, or a server without image models (tests)
+    assert isinstance(models, ImageModels)   # for mypy: the `is not` above narrows models to the owner's Any | None
     card = card_of(svc, gpu)
     AUTO_DIST.set(card == "auto" and gen.policy == "auto" and not models.separate
                   and not models.gpu_pci and bool(getattr(models, "auto_cfgs", None)))

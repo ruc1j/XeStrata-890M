@@ -319,7 +319,7 @@ class ReplicaEngine:
             view = e.slots_view() if n and hasattr(e, "slots_view") else \
                 [{"slot": 0, "state": "busy" if self.inflight[k] else "idle", "held_tokens": 0}]
             for s in view:
-                out.append({**s, "slot": base + s["slot"], "replica": k})
+                out.append({**s, "slot": base + int(s["slot"]), "replica": k})
             base += max(1, n)
         return out
 
