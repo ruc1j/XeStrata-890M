@@ -1136,6 +1136,10 @@ def experts_loading_words(args: list, size: str) -> str:
 
 # set in main() when the server was started with --open: only then may a message say a browser opens
 OPENS_BROWSER = False
+# the engine's start-up line when the card is nearly full (generate.cpp): "226 MiB of VRAM free with everything
+# loaded - LOW: requests may stall; add --vram-reserve-mib 414 to the config's args (or lower --max-context)"
+LOW_VRAM_LINE = re.compile(r"(?P<free>\d+) MiB of VRAM free with everything loaded - LOW: requests may stall; "
+                           r"add --vram-reserve-mib (?P<want>\d+)")
 
 
 def narrate_start(log_path: str, offset: int, args: list, done: threading.Event, heartbeat=20.0) -> None:
@@ -1200,6 +1204,16 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
                         "(Ubuntu's 7.0.0-38 or earlier). A container runs on the host's kernel, so change the host's.")
                 elif "session is up" in line:
                     say("up", "[xestrata] almost ready ...")
+                elif "of VRAM free with everything loaded - LOW" in line:
+                    # upstream 9a9d0c94f (#10201): the engine says this only in its own log, which a person has
+                    # to dig out; the reporter ran for days at 226 MiB free and found the line when asked.  Said
+                    # here too, once, in the window people read, with the engine's own numbers and advice.
+                    m = LOW_VRAM_LINE.search(line)
+                    if m:
+                        say("low_vram", f"[xestrata] WARNING: only {m['free']} MiB of video memory are free with "
+                            "the model loaded. The engine says requests may stall at this level (when a card is "
+                            "this full, the driver can move GPU memory to system RAM). Leave room: add "
+                            f"--vram-reserve-mib {m['want']} to the config's args, or lower --max-context.")
         if time.time() - last > heartbeat:
             last = time.time()
             print(f"[xestrata] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
