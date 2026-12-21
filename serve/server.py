@@ -322,6 +322,20 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 # past the cut, and the next pass read the whole reasoning again from the checkpoint before it.  The server's own key
 # in `sampling`, never a client's.
 HOLD_KEY = "_strata_hold"
+# A request's `service_tier` (upstream 1b4d778e8; Mistral and Anthropic: auto | standard_only, the default; OpenAI also
+# sends default, flex, priority, scale).  This server has ONE tier and no paid priority lane, and its queue is first
+# come first served, so nothing orders by it: a value is checked (a 400 for a word nobody uses) and otherwise changes
+# nothing, and every answer says `standard` in its usage.service_tier, whatever was asked for.
+SERVICE_TIERS = ("auto", "standard_only", "default", "flex", "priority", "scale")
+SERVICE_TIER_REPORTED = "standard"
+
+
+def check_service_tier(req) -> None:
+    v = req.get("service_tier") if isinstance(req, dict) else None
+    if v is not None and v not in SERVICE_TIERS:
+        raise ValueError("service_tier must be one of: " + ", ".join(SERVICE_TIERS))
+
+
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
 # low-effort instruction in place of the xhigh one.  Both off by default.
@@ -7599,6 +7613,7 @@ class Service:
 
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
+        check_service_tier(req)         # a service_tier nobody uses is a 400; the known ones change nothing (one tier)
         s = self.shared
         effort = self.effort_default()
         if not s and not effort:
@@ -11545,7 +11560,8 @@ def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cance
                              # the part of the prompt the conversation cache already held (OpenAI's field)
                              "prompt_tokens_details": {"cached_tokens": fin.get("reused") or 0},
                              # the thinking's share of completion_tokens
-                             "completion_tokens_details": {"reasoning_tokens": fin.get("reasoning_tokens") or 0}}
+                             "completion_tokens_details": {"reasoning_tokens": fin.get("reasoning_tokens") or 0},
+                             "service_tier": SERVICE_TIER_REPORTED}     # one tier, whatever was asked for
             if fin.get("timings"):
                 last["timings"] = fin["timings"]          # llama.cpp's field: the speed its clients show
             if fin.get("rejected_tool_calls"):          # #3796: only when a call was refused as undeclared
@@ -11817,10 +11833,10 @@ def structured_chunks(chunks, validator):
 def anthropic_usage(ids, reused, output_tokens: int) -> dict:
     """Anthropic's usage of a prompt the conversation cache held `reused` tokens of: those are cache reads, the rest
     a cache write (it stays for the next request); input_tokens keeps the last token, as 0 makes Claude Code count
-    the prompt twice (#1013)."""
+    the prompt twice (#1013).  service_tier: this server's one tier, whatever was asked for (upstream 1b4d778e8)."""
     reused = max(0, min(reused or 0, len(ids) - 1))
     return {"input_tokens": 1, "cache_creation_input_tokens": len(ids) - reused - 1,
-            "cache_read_input_tokens": reused, "output_tokens": output_tokens}
+            "cache_read_input_tokens": reused, "output_tokens": output_tokens, "service_tier": SERVICE_TIER_REPORTED}
 
 
 def anthropic_search_blocks(x: dict, calls: dict) -> list[dict]:

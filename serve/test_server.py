@@ -4344,6 +4344,39 @@ class UsageAndStatus(unittest.TestCase):
                          len(self.engine.last_prompt))
         self.assertGreater(u["output_tokens"], 0)
 
+    def test_service_tier_is_checked_and_reported_as_standard(self):
+        """upstream 1b4d778e8: one tier and no paid priority lane - a known service_tier changes nothing and the usage
+        says standard (chat completions streamed and not, Anthropic's message_start and message_delta); an unknown
+        one is a 400; the Responses API accepts the field."""
+        msgs = [{"role": "user", "content": "hi"}]
+        for tier in (None, "auto", "standard_only", "default", "priority"):
+            body = {"model": "x", "max_tokens": 20, "messages": msgs, **({"service_tier": tier} if tier else {})}
+            r = json.loads(self.request("/v1/chat/completions", body)[1])
+            self.assertEqual(r["usage"]["service_tier"], "standard", tier)          # never priority
+        status, raw = self.request("/v1/chat/completions", {"model": "x", "max_tokens": 20, "messages": msgs,
+                                                            "stream": True, "service_tier": "auto"})
+        chunks = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith("data: {")]
+        self.assertEqual([c["usage"]["service_tier"] for c in chunks if c.get("usage")][-1], "standard")
+        a = json.loads(self.request("/v1/messages", {"model": "x", "max_tokens": 20, "messages": msgs,
+                                                     "service_tier": "auto"})[1])
+        self.assertEqual(a["usage"]["service_tier"], "standard")
+        status, raw = self.request("/v1/messages", {"model": "x", "max_tokens": 20, "messages": msgs,
+                                                    "stream": True, "service_tier": "standard_only"})
+        events = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith("data: {")]
+        start = next(e for e in events if e["type"] == "message_start")
+        delta = next(e for e in events if e["type"] == "message_delta")
+        self.assertEqual((start["message"]["usage"]["service_tier"], delta["usage"]["service_tier"]),
+                         ("standard", "standard"))
+        for path in ("/v1/chat/completions", "/v1/messages"):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self.request(path, {"model": "x", "max_tokens": 20, "messages": msgs, "service_tier": "gold"})
+            with cm.exception as err:
+                self.assertEqual(err.code, 400, path)
+                self.assertIn("service_tier", err.read().decode(), path)
+        status, _ = self.request("/v1/responses", {"model": "x", "max_output_tokens": 20, "input": "hi",
+                                                   "service_tier": "auto"})
+        self.assertEqual(status, 200)                                                  # accepted
+
     def test_v1_status(self):
         self.chat("/v1/chat/completions")
         status, raw = self.request("/v1/status")
