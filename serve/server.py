@@ -7735,6 +7735,16 @@ class Service:
         the requests already running end as the engine closes, as before."""
         self.draining = True
 
+    def note_client_disconnect(self, cancel: threading.Event, why: str = "the client closed its connection") -> None:
+        """The client went away: cancel its request once, keeping `why` on the event, so the request's `done:` line says
+        who ended it (upstream dbab76d41, #10201: "cancel=True" alone did not tell a client that hung up from a write
+        that failed)."""
+        with self.status_lock:
+            if not cancel.is_set():
+                if getattr(cancel, "_strata_cancel_why", None) is None:
+                    setattr(cancel, "_strata_cancel_why", why)
+                cancel.set()
+
     @staticmethod
     def _bounded_pretty_json(obj, limit: int = 262144) -> tuple[str, bool]:
         """upstream b7357be0d: the monitor's indented JSON of `obj`, cut at `limit` characters, and whether it was cut;
@@ -9293,6 +9303,9 @@ class Service:
         # so the generated reasoning must not become this request's cached input (#615).
         segments: list = []
         trace = getattr(self.request_trace, "record", None)
+        # #10201: the id the request's log lines name (its `done:` line, the line of a request that waited): the id its
+        # answer carries (chatcmpl-..., msg_..., resp_...) where the handler opened one, else one of its own
+        request_id = live.id if live is not None else uuid.uuid4().hex[:12]
         waiting = time.perf_counter()
         tokenize_ms = getattr(self.prep_timings, "tokenize_ms", None)
         vision_ms = getattr(self.prep_timings, "vision_ms", 0.0)
@@ -9345,6 +9358,11 @@ class Service:
                             trace["state"] = "generating"
                         if not par:
                             self.status["queued"] -= 1
+                            waited_s = time.perf_counter() - waiting
+                            if waited_s >= 2.0:          # #10201: a request that stood behind others says so
+                                print(f"[xestrata] request {request_id}: {len(ids):,} prompt tokens, waited "
+                                      f"{waited_s:.0f} s for the engine ({self.status['queued']} still waiting) "
+                                      f"[{time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
                     # issue #27: it died in an earlier request (or was unloaded) - start it again instead of failing
                     # (parallel requests do not hold the fifo: one of them starts it, the others wait for that).
                     # #1603: a parallel request stays counted as queued until it is registered as running below -
@@ -10097,8 +10115,14 @@ class Service:
                             if hit_msg and pcie_share:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             rate_txt = f"{speed:.1f} tok/s" if speed is not None else "no speed"
+                            # #10201: which request it was and when, and who ended a cancelled one (the reporter's log
+                            # had no clock and could not tell a client that hung up from a request the server ended);
+                            # put at the end, so the tokens, seconds and speed stay where the readers of the line look
+                            why = getattr(cancel, "_strata_cancel_why", None) if cancel.is_set() else None
+                            why_msg = f" cancelled: {why}" if why else ""
                             print(f"[xestrata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
-                                  f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                                  f"({finish}, cancel={cancel.is_set()}){hit_msg} "
+                                  f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]{why_msg}", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                                 print("[xestrata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
@@ -12443,7 +12467,8 @@ def make_handler(svc: Service):
                         return
                     if gone:
                         self._note(outcome="disconnected")
-                        cancel.set()
+                        svc.note_client_disconnect(cancel,
+                                                   "the client closed its connection (seen by the 0.5 s watcher)")
                         return
 
             threading.Thread(target=watch, daemon=True, name="xestrata-client-watch").start()
@@ -15266,9 +15291,10 @@ def make_handler(svc: Service):
                 for line in lines:
                     self.wfile.write(line)
                     self.wfile.flush()
-            except OSError:
+            except OSError as e:
                 self._note(outcome="disconnected")
-                cancel.set()                                 # client went away: stop the engine
+                # client went away: stop the engine
+                svc.note_client_disconnect(cancel, f"writing to the client failed ({type(e).__name__})")
                 lines.close()
                 chunks.close()
 
@@ -15486,9 +15512,10 @@ def make_handler(svc: Service):
                         send(item)
                         last = time.monotonic()
                     self.wfile.flush()
-            except OSError:
+            except OSError as e:
                 self._note(outcome="disconnected")
-                cancel.set()                                 # client went away: stop the engine
+                # client went away: stop the engine
+                svc.note_client_disconnect(cancel, f"writing to the client failed ({type(e).__name__})")
                 items.close()
             except ServerStopping as e:                      # mid-stream: response.failed, then the stream ends
                 self._responses_failed(asm, str(e), "server_error", send)
@@ -15836,9 +15863,9 @@ def make_handler(svc: Service):
                         self.wfile.write(f"event: {name}\n".encode() + b"data: " +
                                          json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
-            except OSError:
+            except OSError as e:
                 self._note(outcome="disconnected")
-                cancel.set()
+                svc.note_client_disconnect(cancel, f"writing to the client failed ({type(e).__name__})")
                 events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
