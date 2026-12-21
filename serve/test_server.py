@@ -2074,6 +2074,16 @@ class SamplingKeys(unittest.TestCase):
         for bad in (-1, True, 2.5, "20"):
             self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)
 
+    def test_min_p(self):
+        # upstream c65f7f2e4: a request's explicit min_p of 0 reaches the engine (it was dropped as if not given)
+        self.assertIn("min_p=0.0", self.keys(temperature=0.7, min_p=0))
+        self.assertIn("min_p=0.0", self.keys(temperature=0.7, min_p=0.0))
+        self.assertIn("min_p=0.05", self.keys(temperature=0.7, min_p=0.05))
+        self.assertIn("min_p=1.0", self.keys(temperature=0.7, min_p=1))
+        for bad in (None, -0.1, 1.5, True, False, "0"):
+            self.assertFalse([k for k in self.keys(temperature=0.7, min_p=bad) if k.startswith("min_p=")], bad)
+        self.assertFalse([k for k in self.keys(temperature=0.7) if k.startswith("min_p=")])
+
     def test_tune_keys(self):
         k = self.keys(temperature=0, strata_tune={"pcie_frac": 0.2, "spec_min_p": 0.7})
         self.assertIn("pcie_frac=0.2", k)

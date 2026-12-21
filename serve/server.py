@@ -2295,7 +2295,8 @@ class StrataEngine:
             # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
             keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
-        if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+        # a request's own min_p 0 (no cut) is sent too, so it is not left to a default the engine may have
+        if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
         rp, pf, pp = (float(v) if isinstance(v, (int, float)) else None for v in
                       (sampling.get("repetition_penalty"), sampling.get("frequency_penalty"),
