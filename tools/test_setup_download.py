@@ -4,7 +4,8 @@
 """Tests for setup.py's parallel ranged downloads (0.2.0): a local threaded HTTP server that
 supports Range stands in for Hugging Face's CDN.  Covers the parallel path, a resume after
 a kill and after a failed round, a server without Range, a piece that fails once, a signed
-address that runs out, the SHA-256 pin, STRATA_DL_CONNECTIONS=1 and the progress line.
+address that runs out, the SHA-256 pin, STRATA_DL_CONNECTIONS=1, the progress line and the
+words of an HTTP 401 / 403 / 404 (the repository or the file, not the internet).
 
     python -m unittest tools.test_setup_download
 """
@@ -17,6 +18,7 @@ import io
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -43,8 +45,11 @@ _real_sleep = time.sleep
 class Server:
     """A threaded HTTP server for one file.  `faults(path, start, end, nth)` may answer a request with an error."""
 
-    def __init__(self, data=DATA, ranges=True, length=True, redirect=False, delay=0.002, faults=None, real_delay=False):
+    def __init__(self, data=DATA, ranges=True, length=True, redirect=False, delay=0.002, faults=None, real_delay=False,
+                 status=None):
         self.data, self.ranges, self.length, self.redirect, self.delay = data, ranges, length, redirect, delay
+        # status: every request, HEAD and GET, answered with it and no body; the methods asked are in .statuses
+        self.status, self.statuses = status, []
         # real_delay: wait with the sleep small_pieces() does not mock (a download that must still be running when it is
         # killed; on a fast PC the whole file came in 0.1 s otherwise)
         self.real_delay = real_delay
@@ -84,6 +89,13 @@ class Server:
 
     def handle(self, h, head):
         path = h.path.split("?")[0]
+        if self.status:
+            with self.lock:
+                self.statuses.append("HEAD" if head else "GET")
+            h.send_response(self.status)
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+            return
         if self.redirect and path == "/" + NAME:
             with self.lock:
                 self.redirects += 1
@@ -769,6 +781,112 @@ class ProxyHint(unittest.TestCase):
             hint = setup.proxy_hint()
             self.assertIn("a proxy is set", hint)
             self.assertNotIn("secret", hint)
+
+
+INTERNET = "check your internet connection"
+HF_URL = "https://huggingface.co/example-org/example-model-GGUF/resolve/main/example-model-Q4_K_M.gguf"
+
+
+class AccessWords(unittest.TestCase):
+    """upstream e97579a88: a Hugging Face 401 on a download said "check your internet connection", which misleads when
+    the repository is not public yet.  An HTTP 401 / 403 now says that the repository needs access (and that the
+    internet is fine), a 404 that the file is not there; any other answer keeps the internet wording."""
+
+    def test_hugging_face_401_and_403_say_access_not_internet(self):
+        for code in (401, 403):
+            head, hint = setup.http_words(code, HF_URL)
+            self.assertEqual(head, f"Hugging Face says this repository needs access (HTTP {code}): it may not be "
+                                   "public yet. Nothing is wrong with your internet connection.")
+            self.assertNotIn(INTERNET, head + hint)
+
+    def test_404_says_the_file_is_not_there(self):
+        head, hint = setup.http_words(404, HF_URL)
+        self.assertIn("Hugging Face does not have this file (HTTP 404)", head)
+        self.assertIn("Nothing is wrong with your internet connection", head)
+        self.assertNotIn(INTERNET, hint)
+
+    def test_other_answers_are_not_ours(self):
+        for code in (200, 400, 416, 429, 500, 503):
+            self.assertIsNone(setup.http_words(code, HF_URL))
+
+    def test_another_host_is_named(self):
+        with mock.patch.dict(os.environ, {"HF_ENDPOINT": ""}):
+            head, _ = setup.http_words(401, "https://example.org/a/b.bin")
+        self.assertIn("example.org says this address needs access (HTTP 401)", head)
+
+    def test_a_mirror_and_the_hf_endpoint_are_hugging_face(self):
+        with mock.patch.dict(os.environ, {"HF_ENDPOINT": "http://127.0.0.1:8123"}):
+            self.assertTrue(setup.hf_host("http://127.0.0.1:8123/a/b/resolve/main/c.gguf"))
+            self.assertFalse(setup.hf_host("http://127.0.0.1:8124/c.gguf"))     # another port: another server
+            self.assertTrue(setup.hf_host("https://hf-mirror.com/a/b/resolve/main/c.gguf"))
+            self.assertFalse(setup.hf_host("https://example.org/c.gguf"))
+
+
+class AccessServed(unittest.TestCase):
+    """The size request and the one-stream download against a local server that answers with one status: a 401, 403
+    or 404 stops at once with its own words, a server error and a refused connection keep the internet wording."""
+
+    def tearDown(self):
+        setup.download_core.forget_dead_hosts()          # the refused port is remembered as a dead host otherwise
+
+    def fetch(self, url: str, hf_port: int | None = None) -> str:
+        """setup.download() of `url` (HF_ENDPOINT is the local server on `hf_port`); its output (it must stop)."""
+        out = io.StringIO()
+        with small_pieces(), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(out), \
+                mock.patch.object(setup, "model_source", return_value="huggingface"), \
+                mock.patch.object(setup, "file_pin", lambda u: None):
+            os.environ.pop("HF_ENDPOINT", None)
+            if hf_port is not None:
+                os.environ["HF_ENDPOINT"] = f"http://127.0.0.1:{hf_port}"
+            with self.assertRaises(SystemExit):
+                setup.download(url, Path(d) / NAME, "the model")
+        return out.getvalue()
+
+    def test_401_403_404_from_hugging_face_stop_at_the_size_request(self):
+        for code in (401, 403, 404):
+            with Server(status=code) as srv:
+                text = self.fetch(srv.url, hf_port=srv.port)
+            self.assertNotIn(INTERNET, text, code)
+            self.assertNotIn("retrying", text, code)
+            self.assertEqual(srv.statuses, ["HEAD"], code)               # asked once, not five times
+            if code == 401:                                              # the fork's own sentence (closed repository)
+                self.assertIn("answers 401", text)
+                continue
+            self.assertIn("the model: Hugging Face", text, code)
+            self.assertIn(f"(HTTP {code})", text, code)
+            self.assertIn("Nothing is wrong with your internet connection", text, code)
+
+    def test_a_404_from_another_host_names_it(self):
+        with Server(status=404) as srv:
+            text = self.fetch(srv.url)
+        self.assertIn(f"127.0.0.1:{srv.port} does not have this file (HTTP 404)", text)
+        self.assertNotIn(INTERNET, text)
+        self.assertEqual(srv.statuses, ["HEAD"])
+
+    def test_the_one_stream_download_stops_at_once(self):
+        # the size request answers; the file's requests are refused: no thirty tries ten seconds apart
+        for code in (401, 403, 404):
+            with Server(faults=lambda path, start, end, nth, code=code: ("status", code)) as srv:
+                text = self.fetch(srv.url)
+            self.assertIn(f"(HTTP {code})", text, code)
+            self.assertIn("Nothing is wrong with your internet connection", text, code)
+            self.assertNotIn("retrying", text, code)
+            self.assertLessEqual(len(srv.gets), 2, code)                 # the range probe and the one stream
+
+    def test_a_server_error_keeps_the_internet_wording(self):
+        with Server(status=500) as srv:
+            text = self.fetch(srv.url, hf_port=srv.port)
+        self.assertNotIn("needs access", text)
+        self.assertNotIn("Nothing is wrong", text)
+        self.assertIn(INTERNET, text)
+
+    def test_a_refused_connection_keeps_the_internet_wording(self):
+        with socket.socket() as s:                       # a port nothing listens on
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        text = self.fetch(f"http://127.0.0.1:{port}/{NAME}")
+        self.assertNotIn("needs access", text)
+        self.assertIn(INTERNET, text)
 
 
 class ReadOnlyModelFolderMark(unittest.TestCase):

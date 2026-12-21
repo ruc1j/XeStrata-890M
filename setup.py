@@ -906,6 +906,28 @@ def net_fail(e: "download_core.NetFailure", what=None) -> NoReturn:
     fail(e.headline(what), e.next_step() + "".join(h for h in (proxy_hint(), source_hint(str(e))) if h))
 
 
+def hf_host(url: str) -> bool:
+    """Whether `url` is on Hugging Face: huggingface.co, a mirror (hf-mirror.com) or the HF_ENDPOINT host (#495)."""
+    host = download_core.host_of(url).lower()
+    return "huggingface" in host or "hf-mirror" in host or host == download_core.host_of(hf_endpoint()).lower()
+
+
+def http_words(code, url: str):
+    """(headline, next step) for an HTTP answer that says the repository or the file is the problem, not the network:
+    401 / 403 (it needs access, or is not public yet) and 404 (it is not there).  None for any other answer (a server
+    error or a real network failure keeps the internet wording).  download_file's size request and download_single
+    take it, the one path of every model file, tokenizer file and picture reader (upstream e97579a88)."""
+    if code not in (401, 403, 404):
+        return None
+    who, where = ("Hugging Face", "repository") if hf_host(url) else (download_core.host_of(url), "address")
+    if code == 404:
+        return (f"{who} does not have this file (HTTP 404): the {where} may not be public yet. Nothing is wrong with "
+                "your internet connection.", "run it again later; if it stays, the files are not published yet")
+    return (f"{who} says this {where} needs access (HTTP {code}): it may not be public yet. Nothing is wrong with "
+            "your internet connection.",
+            "run it again later; if it stays, the files are not published yet or need an account that has access")
+
+
 def disk_fail(e: BaseException, part: Path) -> NoReturn:
     """setup's stop for a file that cannot be written (full drive, quota, a read-only folder): what happened and the one
     next step, in plain words instead of the raw errno (upstream 0771e3555)."""
@@ -7126,6 +7148,9 @@ def download_single(url: str, part: Path, total: int, label: str):
             progress_end()
             if download_core.disk_words(e) is not None:   # a .part that cannot be written: no retry helps
                 disk_fail(e, part)
+            # an HTTPError is an OSError: a 401, 403 or 404 is the same answer every time, so no ten-second retries
+            if isinstance(e, urllib.error.HTTPError) and (words := http_words(e.code, url)):
+                fail(f"{label}: {words[0]}", words[1])
             if part.exists() and total and part.stat().st_size > total:
                 part.unlink(missing_ok=True)             # more than the file has can only be wrong bytes
             warn(f"download interrupted ({e}); retrying in 10 s ...")
@@ -7235,6 +7260,11 @@ def download_file(url, dst: Path, what=None):
                 url = hf_unpinned(url)
                 pin = None
                 continue
+            words = http_words(e.code, url)
+            # a repository that needs access, or a file that is not there: say so at once, not "check your internet
+            # connection" after five tries.  A 403 only from Hugging Face: another host may refuse a HEAD alone
+            if words and (e.code != 403 or hf_host(url)):
+                fail(f"{what or dst.name}: {words[0]}", words[1])
             if attempt == 4:
                 fail(f"cannot reach {url.split('/')[2]} ({e})",
                      "check your internet connection and run it again" + proxy_hint() + source_hint(url))
