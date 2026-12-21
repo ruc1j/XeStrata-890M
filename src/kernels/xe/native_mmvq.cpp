@@ -327,6 +327,18 @@ bool mmvq_slm_enabled() {
     return on;
 }
 
+// Interleaved 2-row/SG layout with shared activation loads and zero barriers (bit-exact with launch_row).
+// Default on for integrated HIP GPUs on multi-column windows (NCOLS >= 3) where per-step SLM barriers and repeated
+// Q4_K/Q5_K activation sums limit memory-level parallelism across dense projections (XESTRATA_MMVQ_ROW2=0|1 overrides).
+bool mmvq_row2_on(const sycl::device& d) {
+    static const int env = [] {
+        const char* v = strata::env_get("MMVQ_ROW2");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
+    }();
+    return env >= 0 ? env != 0 : rule_only(d);
+}
+
 // the shape's layout on the queue's GPU (0: work-group, 1..5: rows per sub-group), timed over the call's buffers first
 template<typename F>
 int row_layout(sycl::queue& q, void* stream, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out) {
@@ -653,6 +665,12 @@ void launch_n(sycl::queue& q, const void* weights, const void* x_q8_1, float* y,
     }
     const int sg = xe::native_sg_16_or_32(q.get_device());
     if constexpr (NCOLS >= 3) {
+        if (layout == 1 && sg == 32 && n_out >= 2 && mmvq_row2_on(q.get_device())) {
+            launch_row2<F, NCOLS, 4, 32>(q, weights, x_q8_1, y, n_in, n_out);
+            return;
+        }
+        // Multi-column bucket (3..8): stage Q8_1 K-tiles once in SLM across RPG=8 rows (bit-exact with launch_row)
+        // and avoid launch_row2/launch_row_multi accumulator register spill at large NCOLS.
         // Multi-column bucket (3..8): stage Q8_1 K-tiles once in SLM across RPG=8 rows (bit-exact with launch_row)
         // and avoid launch_row2/launch_row_multi accumulator register spill at large NCOLS.
         const std::size_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
@@ -782,10 +800,15 @@ bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, fl
     }
     const bool two = (lay == 2);
     const int sg = xe::native_sg_16_or_32(q.get_device());
+    const bool row2_hip = (lay == 1 && sg == 32 && n_out >= 2 && mmvq_row2_on(q.get_device()));
     const std::size_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
     auto fire = [&](auto nc_tag) {
         constexpr int NC = decltype(nc_tag)::value;
         if constexpr (NC >= 3) {
+            if (row2_hip) {
+                launch_row2<F, NC, 4, 32>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2, n_out2);
+                return;
+            }
             const std::size_t need = (sg == 16) ? mmvq_row_slm_bytes<F, NC, 8, 16>()
                                                 : mmvq_row_slm_bytes<F, NC, 8, 32>();
             if (mmvq_slm_enabled() && lmem >= need) {
@@ -1252,6 +1275,10 @@ bool native_mmvq_indexed(int ggml_type, const void* weights, const void* x_q8_1,
             }
         }
         if constexpr (NC >= 3) {
+            if (sg == 32 && n_cand >= 2 && mmvq_row2_on(q.get_device())) {
+                launch_row2_indexed<F, NC, 4, 32>(q, weights, x_q8_1, y, n_in, n_cand, cand, vocab_map);
+                return;
+            }
             const std::size_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
             const std::size_t need = (sg == 16) ? mmvq_row_slm_bytes<F, NC, 8, 16>()
                                                 : mmvq_row_slm_bytes<F, NC, 8, 32>();

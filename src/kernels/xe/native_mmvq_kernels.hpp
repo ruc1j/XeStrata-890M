@@ -1346,6 +1346,105 @@ sycl::event launch_row2(sycl::queue& q, const void* weights, const void* x_q8_1,
         MmvqRow2Kernel<F, NCOLS, RPG, SG>{weights, x, y, n_in, n_out, weights2, y2, m2, sg1, sg_total});
 }
 
+// Interleaved 2-row per sub-group indexed MMVQ: shares activation loads (and Q4_K/Q5_K s2 sums) across two
+// candidate rows per sub-group with zero barriers, bitwise identical to MmvqRowIndexedKernel.
+template<typename F, int NCOLS, int RPG, int SG>
+struct MmvqRow2IndexedKernel {
+    static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
+    static_assert(SG % F::T == 0, "a block's lanes must divide the sub-group");
+    const void* weights;
+    const Q81Block* x;
+    float* y;
+    int n_in;
+    int n_cand;
+    const int32_t* cand;
+    const int32_t* vocab_map;
+    int sg_total;
+
+    [[sycl::reqd_work_group_size(RPG * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (SG != 32 && STRATA_DEVICE_NOT_INTEL) {
+            (void) it;
+            return;
+        } else {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) sg.get_local_linear_id();
+        const int sg_idx = (int) it.get_group(0) * RPG + (int) sg.get_group_linear_id();
+        if (sg_idx >= sg_total) return;
+        const int out_row0 = sg_idx * 2;
+        const bool has1 = (out_row0 + 1) < n_cand;
+        const int cid0 = cand[out_row0];
+        const int src0 = cid0 >= 0 ? (vocab_map != nullptr ? vocab_map[cid0] : cid0) : -1;
+        const int cid1 = has1 ? cand[out_row0 + 1] : -1;
+        const int src1 = (has1 && cid1 >= 0) ? (vocab_map != nullptr ? vocab_map[cid1] : cid1) : -1;
+        const bool valid0 = src0 >= 0;
+        const bool valid1 = src1 >= 0;
+        if (!valid0 && !valid1) {
+            if (lane == 0) {
+                #pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    y[std::size_t(j) * n_cand + out_row0] = 0.0f;
+                    if (has1) y[std::size_t(j) * n_cand + out_row0 + 1] = 0.0f;
+                }
+            }
+            return;
+        }
+        const auto* w = static_cast<const typename F::Block*>(weights);
+        const int blocks_per_row = n_in / F::DIV;
+        const int x_stride = n_in / Q8K;
+        const int kqs = F::kqs(lane);
+        constexpr bool kStreamW = (NCOLS == 1);
+        float tmp0[NCOLS] = {};
+        float tmp1[NCOLS] = {};
+        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += SG / F::T) {
+            typename F::W w0{}, w1{};
+            if constexpr (requires { F::template load_row<kStreamW>; }) {
+                if (valid0) w0 = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), src0, kbx, blocks_per_row, kqs);
+                if (valid1) w1 = F::template load_row<kStreamW>(static_cast<const uint8_t*>(weights), src1, kbx, blocks_per_row, kqs);
+            } else {
+                if (valid0) w0 = F::template load<kStreamW>(w + std::size_t(src0) * blocks_per_row + kbx, kqs);
+                if (valid1) w1 = F::template load<kStreamW>(w + std::size_t(src1) * blocks_per_row + kbx, kqs);
+            }
+            #pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xj = x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY;
+                if constexpr (requires { F::load_x; }) {
+                    const typename F::X xv = F::load_x(xj, kqs);
+                    if (valid0) tmp0[j] += F::apply_x(w0, xv);
+                    if (valid1) tmp1[j] += F::apply_x(w1, xv);
+                } else if constexpr (requires { F::template apply<kStreamW>; }) {
+                    if (valid0) tmp0[j] += F::template apply<kStreamW>(w0, xj, kqs);
+                    if (valid1) tmp1[j] += F::template apply<kStreamW>(w1, xj, kqs);
+                } else {
+                    if (valid0) tmp0[j] += F::apply(w0, xj, kqs);
+                    if (valid1) tmp1[j] += F::apply(w1, xj, kqs);
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const float s0 = valid0 ? mmvq_sg_sum<SG>(sg, tmp0[j]) : 0.0f;
+            const float s1 = valid1 ? mmvq_sg_sum<SG>(sg, tmp1[j]) : 0.0f;
+            if (lane == 0) {
+                y[std::size_t(j) * n_cand + out_row0] = s0;
+                if (has1) y[std::size_t(j) * n_cand + out_row0 + 1] = s1;
+            }
+        }
+        }
+    }
+};
+
+template<typename F, int NCOLS, int RPG, int SG = WARP>
+sycl::event launch_row2_indexed(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in,
+                                int n_cand, const int32_t* cand, const int32_t* vocab_map) {
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int sg_total = (n_cand + 1) / 2;
+    const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * RPG * SG, std::size_t(RPG) * SG),
+        MmvqRow2IndexedKernel<F, NCOLS, RPG, SG>{weights, x, y, n_in, n_cand, cand, vocab_map, sg_total});
+}
+
 // Multi-row sub-group layout (kept distinct from launch_row so the 1-row/SG hot loop retains zero extra live state):
 // each sub-group processes `rows_per_sg` consecutive output rows with identical per-row arithmetic (bitwise equal to
 // launch_row), reducing tail-wave underutilization on large GPUs when selected by the out-of-cache autotuner.

@@ -144,7 +144,7 @@ int main() {
         std::vector<float> g32(gated.begin(), gated.end());
         const float* d_g = dev.upload(g32);
         float* d_mref = dev.alloc<float>((size_t) (T * N));
-        pf::gr_mix_r(d_R, d_rs, d_wn, d_g, d_mref, nullptr, T, par::stream());
+        pf::gr_mix_r(d_R, d_rs, d_wn, d_g, d_mref, nullptr, T, par::stream(), nullptr, nullptr, (int) N);
         par::sync();
         par::copy_out(mixed.data(), d_mixed, mixed.size());
         par::copy_out(m16.data(), d_m16, m16.size());

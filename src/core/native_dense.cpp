@@ -1491,6 +1491,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             } else if (!hc_q8_faster(table, hc_q8, &compute)) {
                 hc_q8.clear();
             }
+        } else if (!hc_q8_short && !hc_q8.empty() && hc_fmt == strata::kernels::HcQuantFmt::Q8_0) {
+            // When HC_Q8 is enabled directly without timing (integrated HIP GPU default), fuse mixed's q8_1 output
+            // into v2_up unless XESTRATA_HC_Q8_FUSE=0, removing the separate quantize_q8_1 launch on every layer.
+            const char* fv = strata::env_get("HC_Q8_FUSE");
+            const bool fuse = fv == nullptr || *fv == '\0' || std::strtol(fv, nullptr, 10) != 0;
+            strata::kernels::fused_gr_set_q8_fuse(fuse);
         }
         if (hc_q8_short) hc_q8.clear();
         if (hc_q8.empty()) {   // the BF16 read: the copies' VRAM back

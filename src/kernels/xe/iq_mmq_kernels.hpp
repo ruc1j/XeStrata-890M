@@ -294,21 +294,31 @@ template<> struct Dec<16> {   // IQ2_XXS: d (0.5 + ls) / 4
 };
 template<> struct Dec<18> {   // IQ3_XXS: d (0.5 + ls) / 2
     static constexpr int QK = 256, BSZ = (int) sizeof(block_iq3_xxs);
-    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+    using Grid = uint32_t;
+    static constexpr int GRID_BYTES = (int) sizeof(iq3xxs_grid);
+    static const Grid* table() { return iq3xxs_grid; }
+    struct Raw { Dw3 pk; Dw2 aux; uint16_t d; };
+    static Raw load(const uint8_t* row, int sb, size_t) {
         const block_iq3_xxs* b = reinterpret_cast<const block_iq3_xxs*>(row) + sb / 8;
         const int ib = sb % 8;
-        const U2 pk = get_int2_b2(b->qs, 2 * ib);
+        return {load_dw3(b->qs + 8 * ib), load_dw2(b->qs + QK_K / 4 + 4 * ib), sycl::bit_cast<uint16_t>(b->d)};
+    }
+    static Sub decode(const Raw& w, const uint8_t* row, int sb, size_t, const Grid* grid) {
+        const block_iq3_xxs* b = reinterpret_cast<const block_iq3_xxs*>(row) + sb / 8;
+        const int ib = sb % 8;
+        const U2 pk = join8(w.pk, b->qs + 8 * ib);
         const uint32_t packed[2] = {pk.x, pk.y};
-        const uint32_t aux = (uint32_t) get_int_b2(b->qs, QK_K / 16 + ib);
+        const uint32_t aux = join4(w.aux, b->qs + QK_K / 4 + 4 * ib);
         Sub r;
         for (int l = 0; l < 8; l += 2) {
             const uint32_t s8 = ksigns_byte((uint8_t) (aux >> (7 * l / 2)));
-            r.v[l] = signed_bytes(iq3xxs_grid[byte_of(packed[l / 4], l % 4)], sign_mask(s8));
-            r.v[l + 1] = signed_bytes(iq3xxs_grid[byte_of(packed[l / 4], (l + 1) % 4)], sign_mask(s8 >> 4));
+            r.v[l] = signed_bytes(grid[byte_of(packed[l / 4], l % 4)], sign_mask(s8));
+            r.v[l + 1] = signed_bytes(grid[byte_of(packed[l / 4], (l + 1) % 4)], sign_mask(s8 >> 4));
         }
-        r.s0 = r.s1 = (float) b->d * (float) (2 * (aux >> 28) + 1) * 0.25f;
+        r.s0 = r.s1 = (float) sycl::bit_cast<sycl::half>(w.d) * (float) (2 * (aux >> 28) + 1) * 0.25f;
         return r;
     }
+    static Sub get(const uint8_t* row, int sb, size_t rb) { return decode(load(row, sb, rb), row, sb, rb, table()); }
 };
 // An i-quant gate/up in the fixed-point sums (canon_math.hpp's fx_*; iq_mmq_grouped's kIqMmqFx + its type, on canonical
 // activations): Dec<T>'s values, s0 the 32's integer scale and s1 the 256's d, which the FX bodies take apart; K its
@@ -350,23 +360,34 @@ template<int T> struct DecFx {
 };
 template<> struct Dec<21> {   // IQ3_S: d (1 + 2 ls)
     static constexpr int QK = 256, BSZ = (int) sizeof(block_iq3_s);
-    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+    using Grid = uint32_t;
+    static constexpr int GRID_BYTES = (int) sizeof(iq3s_grid);
+    static const Grid* table() { return iq3s_grid; }
+    struct Raw { Dw3 pk; Dw2 sg; uint16_t d; uint8_t qh, sc; };
+    static Raw load(const uint8_t* row, int sb, size_t) {
         const block_iq3_s* b = reinterpret_cast<const block_iq3_s*>(row) + sb / 8;
         const int ib = sb % 8;
-        const U2 pk = get_int2_b2(b->qs, 2 * ib);
+        return {load_dw3(b->qs + 8 * ib), load_dw2(b->signs + 4 * ib), sycl::bit_cast<uint16_t>(b->d), b->qh[ib],
+                (uint8_t) ((b->scales[ib / 2] >> (4 * (ib & 1))) & 0x0F)};
+    }
+    static Sub decode(const Raw& w, const uint8_t* row, int sb, size_t, const Grid* grid) {
+        const block_iq3_s* b = reinterpret_cast<const block_iq3_s*>(row) + sb / 8;
+        const int ib = sb % 8;
+        const U2 pk = join8(w.pk, b->qs + 8 * ib);
         const uint32_t packed[2] = {pk.x, pk.y};
-        const int qh = b->qh[ib];
-        const uint32_t signs = (uint32_t) get_int_b2(b->signs, ib);
+        const int qh = w.qh;
+        const uint32_t signs = join4(w.sg, b->signs + 4 * ib);
         Sub r;
         for (int l = 0; l < 8; l += 2) {
             const uint32_t s8 = byte_of(signs, l / 2);
-            r.v[l] = signed_bytes(iq3s_grid[byte_of(packed[l / 4], l % 4) | ((qh << (8 - l)) & 0x100)], sign_mask(s8));
-            r.v[l + 1] = signed_bytes(iq3s_grid[byte_of(packed[l / 4], (l + 1) % 4) | ((qh << (7 - l)) & 0x100)],
+            r.v[l] = signed_bytes(grid[byte_of(packed[l / 4], l % 4) | ((qh << (8 - l)) & 0x100)], sign_mask(s8));
+            r.v[l + 1] = signed_bytes(grid[byte_of(packed[l / 4], (l + 1) % 4) | ((qh << (7 - l)) & 0x100)],
                                       sign_mask(s8 >> 4));
         }
-        r.s0 = r.s1 = (float) b->d * (float) (1 + 2 * ((b->scales[ib / 2] >> (4 * (ib & 1))) & 0x0F));
+        r.s0 = r.s1 = (float) sycl::bit_cast<sycl::half>(w.d) * (float) (1 + 2 * (int) w.sc);
         return r;
     }
+    static Sub get(const uint8_t* row, int sb, size_t rb) { return decode(load(row, sb, rb), row, sb, rb, table()); }
 };
 template<> struct Dec<17> {   // IQ2_XS: d (0.5 + ls) / 4, a scale per 16
     static constexpr int QK = 256, BSZ = (int) sizeof(block_iq2_xs);
@@ -2194,9 +2215,9 @@ struct Kernel {
                     wsl[(2 * b + 1) * WN + nn] = d.s1;
                     if constexpr (MIN || FXH) wml[b * WN + nn] = d.m;
                 }
-                if constexpr (SPLIT)
-                    if (k0 + KC < kend) load_raw(Dec<TY>{}, k0 + KC);   // the next step's words, behind the products
                 sycl::group_barrier(it.get_group());
+                if constexpr (SPLIT)
+                    if (k0 + KC < kend) load_raw(Dec<TY>{}, k0 + KC);   // the next step's words, behind the products (after the barrier so s_waitcnt vmcnt(0) does not stall it)
                 for (int b = 0; b < NB; ++b) {
                     // The sub-group's rows one tile at a time (XeStrata-890M): its int32 tiles, the rows' scales and
                     // the A fragment of one row tile at a time, B's fragments loaded again for each, and the scales
