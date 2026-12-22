@@ -75,7 +75,7 @@ SETUP_CMD = "xestrata" if (ROOT / "PACKAGED").is_file() else "./setup.sh"   # a 
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from serve.childenv import limit_own_arenas, quiet_crash_env  # noqa: E402
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END,  # noqa: E402
-                            ChatTemplate, Event, GlmOutputParser, HarmonyParser, OutputParser, ToolCall,
+                            WRITTEN_CALLS, ChatTemplate, Event, GlmOutputParser, HarmonyParser, OutputParser, ToolCall,
                             allowed_tools,
                             anthropic_format, anthropic_to_messages,
                             anthropic_tools,
@@ -8883,13 +8883,28 @@ class Service:
         """A fresh token-text reader for the loop guard's markers (a character split across tokens whole)."""
         return Detokenizer(self.tok).push
 
-    @staticmethod
-    def _reasoning_close_text(parser: Any, inkling: bool = False) -> str:
-        """Dialect-aware closing sequence for an open thinking block (Qwen/GLM, Inkling, ERNIE 5.5)."""
+    def _reasoning_close_text(self, parser: Any, inkling: bool = False) -> str:
+        """Dialect-aware closing sequence for an open thinking block (Qwen/GLM, Qwen4, Inkling, ERNIE 5.5)."""
         if inkling:
             return (getattr(parser, "wrap_up_short", None) or inkling_dialect.END_MSG) + INKLING_ANSWER_OPENER
         short = getattr(parser, "wrap_up_short", None)
-        return short if isinstance(short, str) and short else REASONING_CLOSE
+        if isinstance(short, str) and short:
+            return short
+        if not self._qwen4_template():
+            return REASONING_CLOSE
+        if parser is not None:         # the bare tag may come right after a quote or backtick the thinking left open
+            parser.server_close = True
+        return qwen4_dialect.REASONING_CLOSE
+
+    def _reasoning_wrap_up(self, parser: Any) -> str:
+        """What closes the thinking when its budget is spent: the parser's own, the Qwen4 template's, else the Qwen
+        form's.  It ends the thinking the way the template renders it, so the next turn's history continues the tokens
+        the engine holds."""
+        return getattr(parser, "wrap_up", None) or (
+            qwen4_dialect.REASONING_WRAP_UP if self._qwen4_template() else REASONING_WRAP_UP)
+
+    def _qwen4_template(self) -> bool:
+        return bool(getattr(self.template, "qwen4", False))
 
     def _thinking_opener_token(self, parser: Any, inkling: bool = False) -> int | None:
         """Single-token thinking opener id for the active template, or None if none or multi-token."""
@@ -9238,7 +9253,11 @@ class Service:
 
         def cut(evs):
             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences), then
-            through the tool-markup hold (a)."""
+            through the tool-markup hold (a).  A finished call is kept as the model wrote it for its return in the
+            history (frontend.WrittenCalls)."""
+            for ev in evs:
+                if ev.kind == "tool_call" and ev.call is not None:
+                    WRITTEN_CALLS.remember(ev.call)
             return hold.push(_cut(evs))
 
         def _cut(evs):
@@ -9967,7 +9986,9 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP) + opener + (force or "")
+                            text = self._reasoning_wrap_up(parser) + opener + (force or "")
+                        elif self._qwen4_template():
+                            text = force                # its template writes a call right after </think> or the text
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -10747,7 +10768,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             break
         messages.append({"role": "assistant", "content": "".join(text).strip(),
                          **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {}),
-                         "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments}} for c in calls]})
+                         "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments},
+                                         **({"_written": c.written} if WRITTEN_CALLS.enabled and c.written else {})}
+                                        for c in calls]})
         messages += [{"role": "tool", "content": r} for r in results]
         if rounds >= max_rounds:
             finalizing = True

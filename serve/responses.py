@@ -37,7 +37,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from serve.frontend import (Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments,
-                            declared_parameters, effort_kwargs, file_item)
+                            declared_parameters, drop_call_ids, effort_kwargs, file_item)
 from serve.structured import jsonschema_modules
 from serve import search as search_api
 
@@ -472,10 +472,7 @@ def _order_tool_results(messages):
         if all(cid in rank for cid in results) and len(set(results)) == len(results):
             messages[i:j] = sorted(messages[i:j], key=lambda m: rank[m["_call_id"]])
         i = j
-    for m in messages:
-        m.pop("_call_id", None)
-        for c in m.get("tool_calls") or []:
-            c.pop("_call_id", None)
+    drop_call_ids(messages)
 
 
 def strict_compatible(schema) -> bool:

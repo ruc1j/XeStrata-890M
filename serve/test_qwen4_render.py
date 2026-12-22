@@ -20,9 +20,10 @@ import urllib.request
 from pathlib import Path
 
 from serve import qwen4_dialect as D
-from serve.frontend import ChatTemplate, anthropic_to_messages, budget_effort, effort_kwargs, openai_to_messages
-from serve.server import (EFFORT_TEXT, EOS_IDS, ByteTokenizer, MockEngine, Service, StrataEngine, card_family,
-                          effort_end_args, model_card_sampling, serve)
+from serve.frontend import (ChatTemplate, OutputParser, anthropic_to_messages, budget_effort, effort_kwargs,
+                            openai_to_messages)
+from serve.server import (EFFORT_TEXT, EOS_IDS, REASONING_CLOSE, REASONING_WRAP_UP, ByteTokenizer, MockEngine, Service,
+                          StrataEngine, card_family, effort_end_args, model_card_sampling, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "third_party" / "main" / "qwen4-35b-a3b"
@@ -70,6 +71,48 @@ class Qwen4Service(unittest.TestCase):
         req = self.svc.with_shared({"messages": [USER], "max_tokens": 64, **req}, "anthropic")
         messages, tools, kwargs = anthropic_to_messages(req)
         return self.svc.render_prompt(messages, tools, kwargs)
+
+
+class ServerClosedThinking(Qwen4Service):
+    """The thinking the server closes (a spent budget, the loop guard) ends as the template writes it, so the next
+    turn's prompt starts with the tokens the engine holds (upstream 0.2.37)."""
+    THOUGHT = "17*23 = 391 and 19*21 = 399, so the second one is larger."
+    ANSWER = "19*21 is larger."
+
+    def next_turn(self, svc, closing):
+        """(what the engine holds after the reply, the next turn's prompt from what the client got back)"""
+        held = svc.render_prompt([USER], None, {}) + self.THOUGHT + closing + self.ANSWER + "<|im_end|>"
+        reasoning, _, content = (self.THOUGHT + closing + self.ANSWER).partition("</think>")
+        history = [USER, {"role": "assistant", "content": content, "reasoning_content": reasoning},
+                   {"role": "user", "content": "Thanks."}]
+        return held, svc.render_prompt(history, None, {})
+
+    def test_the_next_turn_continues_the_engines_tokens(self):
+        for closing in (self.svc._reasoning_wrap_up(None), self.svc._reasoning_close_text(None)):
+            held, prompt = self.next_turn(self.svc, closing)
+            self.assertTrue(prompt.startswith(held), closing)
+        held, prompt = self.next_turn(self.svc, REASONING_WRAP_UP)       # the Qwen form's, what it did before
+        self.assertFalse(prompt.startswith(held))
+
+    def test_the_servers_close_after_an_open_quote_ends_the_thinking(self):
+        for thought in ('- "', "again, `", 'said "yes" and then "', "a `b` c `"):
+            parser = OutputParser(thinking=True)
+            events = parser.feed(thought) + parser.feed(self.svc._reasoning_close_text(parser))
+            events += parser.feed("The answer is 4.") + parser.finish("stop")
+            self.assertEqual("".join(e.text or "" for e in events if e.kind == "content"), "The answer is 4.", thought)
+        parser = OutputParser(thinking=True)       # the model's own quote of the tag is still one
+        events = parser.feed('it writes "</think>" at the end</think>Done.') + parser.finish("stop")
+        self.assertEqual("".join(e.text or "" for e in events if e.kind == "content"), "Done.")
+
+    def test_the_other_templates_keep_theirs(self):
+        flash_next = Service(self.engine, self.tok, self.flash_next)
+        self.assertEqual(flash_next._reasoning_wrap_up(None), REASONING_WRAP_UP)
+        self.assertEqual(flash_next._reasoning_close_text(None), REASONING_CLOSE)
+
+        class Parser:
+            wrap_up, wrap_up_short = "own", "short"
+        self.assertEqual(self.svc._reasoning_wrap_up(Parser()), "own")
+        self.assertEqual(self.svc._reasoning_close_text(Parser()), "short")
 
 
 class Levels(Qwen4Service):

@@ -34,6 +34,13 @@ EFFORTS = ("xhigh", "high", "low", "off")           # the words the template tak
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
+#: What closes the thinking when the server does it (its budget is spent, the loop guard, an answer asked for now).
+#: The template writes `<think>` + the reasoning + `</think>` + the answer with no line break around the tag; the Qwen
+#: form's "\n</think>\n\n" left the engine holding tokens the next turn's history never renders, so that turn read
+#: the whole reply again (upstream 0.2.37).
+REASONING_CLOSE = "</think>"
+REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.</think>"
+
 
 def is_qwen4_template(source: str) -> bool:
     """True for the Qwen4 template: the effort header and the Qwen3-coder tool-call example together (Flash-Next's
