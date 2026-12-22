@@ -623,7 +623,8 @@ struct Options {
     int64_t tail_role_token = -1;
     /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
-    /// the batched path).  Unset: the limit follows what the two paths cost on this machine (ShortReadCost), from 64.
+    /// the batched path).  Unset: the limit follows what the two paths cost on this machine (ShortReadCost), from 64
+    /// (28 with every expert on an integrated GPU, Qwen3.8-Flash-Next aside).
     int64_t short_read = 64;
     bool short_read_given = false;
     /// --pipeline-windows N (--serve, a layer split on two or more GPUs, 1 on two only; opt-in; upstream bfa532e9,
@@ -1752,9 +1753,15 @@ struct ShortReadCost {
     // Both paths' costs grow with where the read starts (the attention over the context before it), so a reading is
     // kept with its position and a prediction uses only those within a factor of 2 of it: on the RTX 4070 at 64K a
     // 20-token batched read took 357 ms against 240 ms through the windows, where at 1K it was the faster one.
-    struct Win { double ms_tok; int64_t pos; };
+    struct Win { double ms_unit; int64_t pos; };          ///< units(): what a window read is priced by
     struct Bat { int64_t tokens; double ms; int64_t pos; };
-    std::vector<Win> win_ms_tok;                          ///< the last window reads, ms a token
+    std::vector<Win> win_ms;                              ///< the last window reads, ms a unit
+    int64_t window_rows = 1;                              ///< the rows of a full window
+    /// A window's fixed part in rows: 0 where every row brings its own misses.  With every expert on the GPU the rows
+    /// share the weights' reads: on the 890M (Qwen4-35B-A3B, 2026-12-22) 1, 3 and 8 rows took 28, 36 and 62 ms, which
+    /// is 4.7 ms a row and five rows more a window.  Priced by the token alone, the three-token header of every turn
+    /// (12 ms a token) made the 8-row windows look twice as dear as they are.
+    int64_t fixed_rows = 0;
     std::vector<Bat> batched;                             ///< the last batched reads (ms with lend and refill)
     bool win_seen = false, batched_seen = false;          ///< each path's first read (JIT, first uploads) is left out
     int64_t said = -1;                                    ///< the limit last written to the log
@@ -1771,8 +1778,8 @@ struct ShortReadCost {
     void add_windows(int64_t tokens, double ms, int64_t pos) {
         if (tokens <= 0) return;
         if (!win_seen) { win_seen = true; return; }
-        win_ms_tok.push_back({ms / (double) tokens, pos});
-        if (win_ms_tok.size() > kKeep) win_ms_tok.erase(win_ms_tok.begin());
+        win_ms.push_back({ms / units(tokens), pos});
+        if (win_ms.size() > kKeep) win_ms.erase(win_ms.begin());
     }
     void add_batched(int64_t tokens, double ms, int64_t pos) {
         if (tokens <= 0 || tokens > kMaxShort) return;
@@ -1780,11 +1787,16 @@ struct ShortReadCost {
         batched.push_back({tokens, ms, pos});
         if (batched.size() > kKeep) batched.erase(batched.begin());
     }
-    /// a window token's ms near `pos`: the median of the recent reads there (-1 before kTrust of them)
+    /// the rows `tokens` tokens count as: their own, and the fixed part of the windows they take
+    double units(int64_t tokens) const {
+        const int64_t windows = (tokens + window_rows - 1) / window_rows;
+        return (double) (tokens + fixed_rows * windows);
+    }
+    /// a unit's ms near `pos`: the median of the recent reads there (-1 before kTrust of them)
     double window_ms(int64_t pos) const {
         std::vector<double> v;
-        for (const Win& w : win_ms_tok)
-            if (near(w.pos, pos)) v.push_back(w.ms_tok);
+        for (const Win& w : win_ms)
+            if (near(w.pos, pos)) v.push_back(w.ms_unit);
         if ((int) v.size() < kTrust) return -1;
         std::nth_element(v.begin(), v.begin() + (long) v.size() / 2, v.end());
         return v[v.size() / 2];
@@ -1814,15 +1826,15 @@ struct ShortReadCost {
         if (given || w < 0) return tokens <= limit;
         if (tokens > kMaxWindows) return false;
         if (batched_near(pos) < kTrust)
-            return pos <= kExploreUpTo && w * (double) tokens >= kExploreMs ? false : tokens <= limit;
-        return w * (double) tokens <= batched_ms(tokens, pos);
+            return pos <= kExploreUpTo && w * units(tokens) >= kExploreMs ? false : tokens <= limit;
+        return w * units(tokens) <= batched_ms(tokens, pos);
     }
     /// the longest part the windows take now near `pos` (for the log), or -1 before both paths are measured there
     int64_t limit_now(int64_t pos) const {
         const double w = window_ms(pos);
         if (w < 0 || batched_near(pos) < kTrust) return -1;
         int64_t k = 0;
-        while (k < kMaxWindows && w * (double) (k + 1) <= batched_ms(k + 1, pos)) ++k;
+        while (k < kMaxWindows && w * units(k + 1) <= batched_ms(k + 1, pos)) ++k;
         return k;
     }
 };
@@ -10570,6 +10582,7 @@ int main(int argc, char** argv) {
         // a DFlash2 measured at the start: the measurement's short prompts need a small staging; the window's 2048
         // rows are taken only if it stays
         else if (df2_deferred && !dfly2_mode) sp.set_taps(df2_shape.taps, 0, kProbeTapRows);
+        bool chunk_raised = false;   // --prefill auto's 4096 below: back to 2048 where its buffers do not come
         if (is_mix) {
             sp.set_mix_loader(&mix_loader);
             if (borrow == nullptr && o.prefill_chunk > 256) {
@@ -10620,8 +10633,36 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+        } else if (prefill_auto_req && borrow == nullptr && o.prefill_chunk == 2048 && o.max_context >= 4096 &&
+                   o.batch <= 0 && gpu_holds_all && !kPrefillWidthsAsUpstream && !multi_gpu && stages.empty() &&
+                   strata::core::kfd_igpu_class()) {
+            // --prefill auto with no slots to lend keeps small buffers.  An integrated GPU on the HIP backend with every
+            // expert in its cache streams nothing into them, and twice the chunk halves the runs over the layers: on the
+            // 890M (Qwen4-35B-A3B, 2026-12-22, 2048 -> 4096 -> 8192 tokens) a 9,167-token read went 715 -> 753 -> 768
+            // tok/s, a 25,534-token one at 19K 693 -> 725 -> 741, for 0.45 and 1.4 GiB more of the RAM.  4096 where the
+            // memory it shares with the host has the room beside the reserve; Qwen3.8-Flash-Next keeps its chunk.
+            size_t fb = 0, tb = 0;
+            const auto ram = strata::core::available_host_bytes();
+            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, 4096);
+            const uint64_t keep = (uint64_t) std::max<int64_t>(2048, o.vram_reserve_mib) << 20u;
+            // (its buffers are allocated one by one here, so their sum is not held against the largest allocation)
+            if (strata::gpu::mem_info(&fb, &tb) && ram &&
+                need + keep <= std::min<uint64_t>(strata::core::counted_free(fb, start_free_b, o.vram_free_mib), *ram)) {
+                o.prefill_chunk = 4096;
+                chunk_raised = true;
+                std::fprintf(stderr, "xestrata serve: every expert is on this integrated GPU: prompts are read 4096 tokens "
+                                     "at a time (--prefill 2048 for 0.45 GiB less memory)\n");
+            }
         }
-        if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes)) {
+        bool sp_ok = sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes);
+        if (!sp_ok && chunk_raised) {
+            std::fprintf(stderr, "xestrata serve: %s; prompts are read 2048 tokens at a time\n", err.c_str());
+            sp.reset();
+            err.clear();
+            o.prefill_chunk = 2048;
+            sp_ok = sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes);
+        }
+        if (!sp_ok) {
             std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
             if (err.find("fit") != std::string::npos)   // #85: say what frees VRAM
                 std::fprintf(stderr, "xestrata serve: the GPU has too little free VRAM for the prompt path: turn images "
@@ -13045,6 +13086,16 @@ int main(int argc, char** argv) {
         int64_t rounds = 0;
         const int S = o.spec;
         ShortReadCost sr_cost;   // which way a short part of a prompt is read (see ShortReadCost)
+        // One integrated GPU and another shape than Qwen3.8-Flash-Next's: the numbers are Qwen4-35B-A3B's on the 890M
+        if (gpu_holds_all && !kPrefillWidthsAsUpstream && !multi_gpu && stages.empty() &&
+            strata::core::device_info(0).integrated) {
+            sr_cost.window_rows = S;
+            sr_cost.fixed_rows = 5;
+            // Nothing to stream and nothing to refill: a batched read has a small fixed part, and the windows are ahead
+            // only below about 30 tokens (Qwen4-35B-A3B on the 890M, 2026-12-22, windows -> batched: 24 tokens
+            // 222 -> 232 ms, 30 316 -> 300, 45 402 -> 344, 64 542 -> 376).
+            if (!o.short_read_given) o.short_read = std::min<int64_t>(o.short_read, 28);
+        }
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         if (use_mtp && (S_mtp < S || mtp.max_t() > S_mtp)) mtp.set_max_drafts(S_mtp - 1);
@@ -16164,6 +16215,11 @@ int main(int argc, char** argv) {
             }
             tr("request", n, geni ? 1 : 0);
             if (use_mtp) mtp.set_prompt_len(n);
+            // the last layer's rows are read by the drafter's prompt pass alone (on_chunk), and by it only from the
+            // first cell its window still reaches (Prefill::set_terminal_first)
+            static const bool terminal_skip = strata::env_auto("PREFILL_TERMINAL_SKIP") != 0;
+            sp.set_terminal_first(terminal_skip && !kPrefillWidthsAsUpstream && use_mtp && mtp.loaded() && !multi_gpu &&
+                                          stages.empty() ? std::max<int64_t>(0, mtp.first_needed()) : 0);
             const int64_t df2_rounds0 = df2.rounds;   // this request's share of the drafter's counts (the line at its end)
             const double df2_ms0 = df2.ms_draft;
             const int64_t read_from = reread_to > 0 ? 0 : resume;
@@ -17010,7 +17066,8 @@ int main(int argc, char** argv) {
                 const int64_t lim = sr_cost.limit_now(read_from);
                 if (lim >= 0 && (sr_cost.said < 0 || std::llabs(lim - sr_cost.said) * 4 > std::max<int64_t>(sr_cost.said, 4))) {
                     std::fprintf(stderr, "xestrata serve: short reads go through the verify windows up to %lld tokens (a "
-                                 "window token %.1f ms, a batched read %.0f ms + %.1f ms a token)\n", (long long) lim,
+                                 "window %.1f ms + %.1f ms a token, a batched read %.0f ms + %.1f ms a token)\n",
+                                 (long long) lim, (double) sr_cost.fixed_rows * sr_cost.window_ms(read_from),
                                  sr_cost.window_ms(read_from), sr_cost.batched_ms(0, read_from),
                                  sr_cost.batched_ms(1, read_from) - sr_cost.batched_ms(0, read_from));
                     sr_cost.said = lim;

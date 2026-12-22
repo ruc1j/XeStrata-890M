@@ -63,6 +63,8 @@ constexpr int64_t FFC = strata::core::kCompiledGeometry.n_ff;       // the route
 constexpr int NHQ = strata::core::kCompiledGeometry.n_head;   // query heads (24), head width 256
 constexpr int S = strata::core::kCompiledGeometry.ssm_state_size;   // a GDN head's width (the shapes: struct Gdn below)
 constexpr int WARP = 32;
+constexpr const char* kResidualRefused =
+    "the prompt's write kernel does not take the residual as FP16 (XESTRATA_PREFILL_R_F16=0 keeps it FP32)";
 
 sycl::queue& Q(void* stream) { return core::Runtime::get().stream(stream); }
 
@@ -341,9 +343,14 @@ void gr_mix_r(const float* R, const float* rs, const float* w, const float* g, f
 // high parts' at every step of K.  The sums run in another order than the GEMM's: not gr_mix_r's bits.  512
 // work-items a group bound the kernel's registers (Strata-rdna3: the 512-thread bound held it to 127 VGPRs where 256
 // took 237).
+// Other tiles were slower on the 890M (Qwen4-35B-A3B, 4,096 tokens, FP16 residual, 3.2-3.3 ms as it is, 2026-12-22):
+// two tiles of 16 tokens a sub-group, so that they share w_up's loads (130 VGPRs), 5.6 ms (faster below 300 tokens
+// alone); mma_gemm's 128 x 256 tile over the 4 streams (246 VGPRs) 4.8-6.3 ms; the work-groups in blocks of token
+// tiles, for w_up's rows to stay in L2, 3.3-24 ms.
 namespace {
 constexpr int UM_D = 16, UM_LD = LR + 8, UM_NT = 512;
 static_assert(N % UM_D == 0 && LR % 16 == 0, "gr_upmix: the columns in tiles of 16, K in steps of 16");
+template <bool R16>   // R held as FP16: each row's halves at the FP32 row's start (fused_gr.hpp's kResidualIn16)
 struct GrUpmix {
     const uint16_t* lo16 = nullptr;
     const uint16_t* lo16_lo = nullptr;
@@ -400,12 +407,17 @@ struct GrUpmix {
             if (t >= T) continue;
             float sum = 0.0f;
             for (int c = 0; c < HC; ++c) {
-                const float x = R[t * D + (int64_t) c * N + d] * rs[t * HC + c] * w[(int64_t) c * N + d];   // gr_mix_r's order
+                float r;
+                if constexpr (R16)
+                    r = kernels::f16_gpu::f32_from_f16(reinterpret_cast<const uint16_t*>(R + t * D + (int64_t) c * N)[d]);
+                else
+                    r = R[t * D + (int64_t) c * N + d];
+                const float x = r * rs[t * HC + c] * w[(int64_t) c * N + d];   // gr_mix_r's order
                 sum = sycl::fma(x, sigm(acc[c].v[e]), sum);
             }
             sum /= (float) HC;
             const int64_t i = t * N + d;
-            mixed[i] = sum;
+            if (mixed) mixed[i] = sum;
             if (mixed16) {
                 const uint16_t h = bf(sum);
                 mixed16[i] = h;
@@ -441,15 +453,20 @@ bool gr_upmix_on(void* stream) {
 
 void gr_upmix(const uint16_t* lo16, const uint16_t* lo16_lo, const uint16_t* w_up, const float* R, const float* rs,
               const float* w_norm, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h,
-              uint16_t* mixed16_lo) {
+              uint16_t* mixed16_lo, bool r_f16) {
     if (T <= 0) return;
-    Q(stream).submit([&](sycl::handler& h) {
-        GrUpmix k{lo16, lo16_lo, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, mixed16_lo, T,
-                  sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) HC * UM_D * UM_LD), h)};
-        h.parallel_for(sycl::nd_range<2>({(size_t) ((T + UM_NT / 2 - 1) / (UM_NT / 2)), (size_t) (N / UM_D) * UM_NT},
-                                         {1, (size_t) UM_NT}),
-                       k);
-    });
+    auto go = [&](auto r16) {
+        Q(stream).submit([&](sycl::handler& h) {
+            GrUpmix<decltype(r16)::value> k{
+                lo16, lo16_lo, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, mixed16_lo, T,
+                sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) HC * UM_D * UM_LD), h)};
+            h.parallel_for(sycl::nd_range<2>({(size_t) ((T + UM_NT / 2 - 1) / (UM_NT / 2)), (size_t) (N / UM_D) * UM_NT},
+                                             {1, (size_t) UM_NT}),
+                           k);
+        });
+    };
+    if (r_f16) go(std::true_type{});
+    else go(std::false_type{});
 }
 // F-2: gr_write for one row (t, c), then gr_norm_rs's reduction over it with the next half's norm weights - the same
 // work-item to element mapping (256 work-items, stride 256) and block_sum, so rs and the BF16 image are the same bits,
@@ -756,12 +773,13 @@ void gr_norm_rs_inj(const float* R, const float* w_norm, const uint16_t* w_inj, 
 }
 void gr_write_norm_rs_inj(float* R, const float* bo, const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
                           const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16, float* inj_next,
-                          int64_t T, void* stream, int n_embd, bool bo_bf16) {
+                          int64_t T, void* stream, int n_embd, bool bo_bf16, int residual) {
     if (T <= 0) return;
     const int ne = n_embd > 0 ? n_embd : N;
     if (kernels::hc_write_norm_rs_inj_fast(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
-                                           inj_next, T, stream, ne, bo_bf16))
+                                           inj_next, T, stream, ne, bo_bf16, residual))
         return;
+    if (residual != 0) throw core::DeviceError(kResidualRefused);
     if (ne == 2560) {
         if (bo_bf16)
             gr_write_norm_rs_inj_impl<2560, true>(R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
@@ -2808,13 +2826,15 @@ void moe_combine_gr_write_norm_rs_inj_impl(const void* Dm, const int32_t* slot, 
 void moe_combine_gr_write_norm_rs_inj(const float* Dm, const int32_t* slot, const float* w, const float* shared,
                                       const float* sg, int k, float* R, const float* inj_prev, int64_t inj_ld,
                                       const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
-                                      uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd) {
+                                      uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd,
+                                      int residual) {
     if (T <= 0) return;
     const int ne = n_embd > 0 ? n_embd : N;
     if (kernels::hc_moe_combine_write_norm_rs_inj_fast(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld, w_norm_next,
                                                        w_inj_next, eps, rs_out, xn16, inj_next, T, stream, ne, false,
-                                                       false))
+                                                       false, residual))
         return;
+    if (residual != 0) throw core::DeviceError(kResidualRefused);
     if (ne == 2560)
         moe_combine_gr_write_norm_rs_inj_impl<2560, false>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld, w_norm_next,
                                                            w_inj_next, eps, rs_out, xn16, inj_next, T, stream);
@@ -2830,13 +2850,15 @@ void moe_combine_bf16_gr_write_norm_rs_inj(const uint16_t* Dm, const int32_t* sl
                                            const float* shared, const float* sg, int k, float* R,
                                            const float* inj_prev, int64_t inj_ld, const float* w_norm_next,
                                            const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16,
-                                           float* inj_next, int64_t T, void* stream, int n_embd, bool shared_bf16) {
+                                           float* inj_next, int64_t T, void* stream, int n_embd, bool shared_bf16,
+                                           int residual) {
     if (T <= 0) return;
     const int ne = n_embd > 0 ? n_embd : N;
     if (kernels::hc_moe_combine_write_norm_rs_inj_fast(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld, w_norm_next,
                                                        w_inj_next, eps, rs_out, xn16, inj_next, T, stream, ne, true,
-                                                       shared_bf16))
+                                                       shared_bf16, residual))
         return;
+    if (residual != 0) throw core::DeviceError(kResidualRefused);
     if (ne == 2560) {
         if (shared_bf16)
             moe_combine_gr_write_norm_rs_inj_impl<2560, true, true>(Dm, slot, w, shared, sg, k, R, inj_prev, inj_ld,

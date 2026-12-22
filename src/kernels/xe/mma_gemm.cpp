@@ -777,13 +777,30 @@ bool groups_layout_fits(int s, const sycl::queue& q) {
     }
 }
 
+// XeStrata-890M: the slices of a product at most kNarrowN columns wide on a GPU of 8 to 15 compute units, or 1: such a
+// product is a few tiles however many its rows, and each walks all of K.  Measured on the 890M (FP16, one launch after
+// another, us, whole -> split; Qwen4's hyper-connection reads 256 x 8192 eighty times a run, its router 256 x 2048):
+// 256 x 8192, 4 rows 230 -> 81, 64 278 -> 102, 128 330 -> 122 (5 slices), 256 397 -> 178, 384 455 -> 335,
+// 512 555 -> 399 (3 slices), 640 rows no gain, 768 and more slower; 256 x 2048, 4 rows 60 -> 30, 128 80 -> 50,
+// 256 92 -> 65, 512 slower.  An odd count, as 4, 8 and 16 slices start at the same offset within the memory channels:
+// 128 rows took 191, 292 and 375 us with those, 132 with 6.  K a power of two alone, as in every product measured: the
+// frozen Qwen3.8-Flash-Next's narrow products (K = 2560) keep their one launch and its order of sums.
+constexpr int64_t kNarrowN = 256, kNarrowT = 512, kNarrowSlices = 3;   // the widest, longest product split, and its slices
+int64_t k_slices_narrow(int64_t cu, int64_t T, int64_t N, int64_t tiles, int64_t K) {
+    if (cu < 8 || cu >= 16 || T <= 0 || T > kNarrowT || N > kNarrowN || K < 2048 || (K & (K - 1)) != 0)
+        return 1;
+    const int64_t few = K >= 8192 ? cu : cu / 2;
+    return tiles <= few ? 5 : tiles <= 4 * few ? kNarrowSlices : 1;
+}
+
 // Split-K slice count for short-to-medium prompts (T <= 256) with large K (C11 / W0-3 contract):
 // fills underutilized compute units and smooths tail-wave quantization from device reports only.
-int64_t k_slices(const sycl::queue& q, int64_t T, int64_t tiles, int64_t K, int nsg) {
-    if (T <= 0 || T > 256 || K < 1024) return 1;
+int64_t k_slices(const sycl::queue& q, int64_t T, int64_t N, int64_t tiles, int64_t K, int nsg) {
+    if (T <= 0 || K < 1024) return 1;
     if (no_xmx() && !mma_forced()) return 1;
     const int64_t cu = (int64_t) q.get_device().get_info<sycl::info::device::max_compute_units>();
-    if (cu < 16) return 1;
+    if (cu < 16) return k_slices_narrow(cu, T, N, tiles, K);
+    if (T > 256) return 1;
     const int64_t wave_wgs = cu * (nsg <= 4 ? 4 : 2);
     const int64_t target_wgs = wave_wgs * (T <= 128 && K >= 2048 ? 4 : 2);
     if (tiles >= target_wgs) return 1;
@@ -798,7 +815,7 @@ sycl::event launch_split(sycl::queue& q, const E* x, const E* w, float* Y, int64
                          int64_t K, int64_t* slices) {
     using KT = Kernel<S, E, ACC, GROUPED>;
     const int64_t tiles = ((T + KT::WM - 1) / KT::WM) * ((N + KT::WN - 1) / KT::WN);
-    int64_t ns = k_slices(q, T, tiles, K, KT::NSG);
+    int64_t ns = k_slices(q, T, N, tiles, K, KT::NSG);
     const auto [bm, bn] = block_order(q);
     if (ns <= 1) {
         *slices = 1;
@@ -1067,12 +1084,17 @@ sycl::event launch_kn(sycl::queue& q, const uint16_t* X, const uint16_t* W, int6
 }  // namespace
 
 SplitKGrant acquire_split_k(sycl::queue& q, int64_t want_slices, int64_t T, int64_t N) {
-    if (want_slices <= 1 || T <= 0 || T > 256 || N <= 0) return {};
+    if (want_slices <= 1 || T <= 0 || N <= 0) return {};
     if (no_xmx() && !mma_forced()) return {};
-    if (q.get_device().get_info<sycl::info::device::max_compute_units>() < 16) return {};
+    // a GPU of fewer compute units splits the narrow products only (k_slices_narrow)
+    const int64_t cu = (int64_t) q.get_device().get_info<sycl::info::device::max_compute_units>();
+    const bool narrow = cu < 16;
+    if (cu < 8 || (narrow ? N > kNarrowN || T > kNarrowT : T > 256)) return {};
     const uint64_t slice_bytes = static_cast<uint64_t>(T) * static_cast<uint64_t>(N) * sizeof(float);
     const uint64_t min_bytes = 2 * slice_bytes;
-    const uint64_t want_bytes = static_cast<uint64_t>(want_slices) * slice_bytes;
+    uint64_t want_bytes = static_cast<uint64_t>(want_slices) * slice_bytes;
+    // the largest of them at once (1.5 MiB): each growth cost a run 5 to 10 ms on the 890M
+    if (narrow) want_bytes = std::max<uint64_t>(want_bytes, kNarrowSlices * kNarrowT * kNarrowN * sizeof(float));
     const int ordinal = core::Runtime::of_queue(q).ordinal();
     const core::BudgetGrant grant = core::PrefillVramBudget::for_device(ordinal).acquire(
         core::BudgetSlot::SplitKWorkspace, want_bytes, min_bytes, 256, &q);

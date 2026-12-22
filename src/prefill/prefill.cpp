@@ -3381,6 +3381,14 @@ int64_t dense_f16_rows() {
     }();
     return v;
 }
+// XESTRATA_PREFILL_R_F16 (0: off): the residual R as FP16 between a prompt chunk's layers, on the devices whose write
+// kernels have the form (hc_residual_f16_ok; Qwen4-35B-A3B's width only).  A write read and wrote 32 KiB of FP32 R a
+// token at each of the 80 halves, a third of what it moves, and the up projection read as much.  The largest value over
+// 39K tokens of Japanese, English and C++ was 131 (layer 39; FP16 holds 65,504, and the writes saturate there).
+bool residual_f16_on(void* stream) {
+    static const bool on = strata::env_auto("PREFILL_R_F16") != 0;
+    return on && strata::kernels::hc_residual_f16_ok(stream);
+}
 // STRATA_PREFILL_HC_MMQ=1 (opt-in): the hyper-connection's down and up from their Q8_0 copies in int8 too (hc_mmq;
 // the loader pads the copies' rows for it).  Measured on the 890M (IQ2_XS, 28 W) and not taken: hc read 190 -> 197 ms
 // on the 523-token prompt, 1,313 -> 1,397 ms on the 3,481-token one, with the int8 rows written by the norm and SiLU
@@ -3821,9 +3829,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             kva_positions += T;
             ++kva_chunks;
         }
+        // set_terminal_first: nobody reads this chunk's rows of the last layer (exact: only its output is left out).
+        // The residual dumps below and the Twindex capture do read them.
+        static const bool last_rows_dumped =
+            strata::env_get("DUMP_RFINAL") != nullptr || strata::env_get("PREFILL_DUMP_R") != nullptr ||
+            strata::env_get("PREFILL_DUMP_R_ALL") != nullptr || core::twindex_capture_enabled();
+        const bool terminal_chunk = !last_rows_dumped && p0 + T <= terminal_first_ && single_stage && LB == 0 && LE == g.n_layers &&
+                                    !(strata::kernels::flash_loop::adapter().loaded() && !loop_bypass_);
         // a layer that will not run its MoE half must not queue expert transfers either: the one place the two meet
         // (not with the loop adapter, whose passes run a layer more than once)
         auto kva_skips_layer = [&](int64_t l) {
+            if (terminal_chunk && l == g.n_layers - 1) return true;
             return kva_approx && !(strata::kernels::flash_loop::adapter().loaded() && !loop_bypass_) && l >= kva_split &&
                    (kva.only == strata::prefill::KvaConfig::Only::All ||
                     (kva.only == strata::prefill::KvaConfig::Only::Gdn) == !core::is_qsa_layer(g, l));
@@ -4193,6 +4209,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bool normed = false;          // F-2: the previous half's write already normed R for this half (rs, xn16)
         bool inj_ready = false;       // E4: the previous write or norm already computed m.inj for this half
         bool hc_mixed_ready = false;  // L2 ring strip: previous write already ran down+silu+up+mix for this half
+        // The residual R held as FP16 between the layers (XESTRATA_PREFILL_R_F16): from the write of layer 1's
+        // attention half (what the PLE block and layer 0 wrote is FP32) to that of the last layer but one, so that the
+        // last layer, and whoever reads R after it, finds FP32 rows.  Only where nothing between them reads R besides
+        // the fused write and gr_upmix: no control vector, no loop adapter, no DFlash2 tap, no dump.
+        bool r_f16 = false;   // what m.R holds now
+        const bool r_f16_chunk = residual_f16_on(m.cs) && hc_fuse && hc_strip_b == 0 && gr_upmix_on(m.cs) && T >= 16 &&
+                                 !loop_on && !kva_approx && tap_rows <= 0 && !strata::kernels::cvec().loaded() &&
+                                 strata::env_get("DUMP_HC") == nullptr;
+        // the form the write of (layer, half) reads and leaves
+        auto residual_form = [&](int64_t l_idx, int h_idx) -> int {
+            using namespace strata::kernels;
+            if (!r_f16_chunk) return 0;
+            if (r_f16) return h_idx == 0 && l_idx == LE - 2 ? kResidualIn16 : kResidualBoth16;
+            return h_idx == 0 && l_idx >= 1 && l_idx < LE - 2 ? kResidualOut16 : 0;
+        };
         auto hc_need_mixed_f32 = [&](int h_idx, int64_t l_idx, int p_idx, const core::LayerView& lv,
                                      int64_t t_gemm_v) -> bool {
             bool mix_skips = false;
@@ -4215,7 +4246,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             // (XeStrata-890M: the attention half's dense int8 products quantize their rows from the FP32 ones,
             // Impl::dense_proj)
-            return ((h_idx != 0) && !mix_skips) || (h_idx == 0 && m.Xqd != nullptr) ||
+            return ((h_idx != 0) && !mix_skips) ||
+                   (h_idx == 0 && m.Xqd != nullptr && t_gemm_v < dense_f16_rows()) ||
                    (loop_on && (la.has_lora(p_idx, l_idx, strata::kernels::flash_loop::Target::Attn) ||
                                 (!core::is_qsa_layer(g, l_idx)
                                      ? la.has_gdn_lora(p_idx, l_idx)
@@ -4310,7 +4342,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // (state-only) form only its state advances and neither half writes the residual; STRATA_KVA_SKIP=moe
             // runs the attention half in full and skips only the MoE half (its experts were not queued above)
             const bool kva_layer = kva_skips_layer(l);
-            const bool kva_moe_only = kva_layer && kva.skip == strata::prefill::KvaConfig::Skip::Moe;
+            const bool kva_moe_only = kva_layer && !(terminal_chunk && l == g.n_layers - 1) &&
+                                      kva.skip == strata::prefill::KvaConfig::Skip::Moe;
             const bool kva_state_only = kva_layer && !kva_moe_only;
             // the core's anchor / previous-pass checkpoints and the pass's entry & mixer, before this step's read
             if (stp.save_anchor_before)
@@ -4422,6 +4455,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.gemm.invalidate_iqr_cache();
                     } else {
                     if (!normed) {
+                        if (r_f16) { err = "prefill: the residual is FP16 where its norm reads FP32"; return false; }
                         gr_norm_rs_inj(m.R, (const float*) wn->data, wi_ok ? (const uint16_t*) wi->data : nullptr, EPS,
                                        m.xn, m.xn16, wi_ok ? m.inj : nullptr, T, m.cs, (int) N);
                         inj_ready = wi_ok;
@@ -4442,7 +4476,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfHcUp, cs);
                     if (upmix) {
                         gr_upmix(m.lo16, nullptr, (const uint16_t*) wuv.data, m.R, m.xn, (const float*) wn->data,
-                                 m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
+                                 mixed_out, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo, r_f16);
                     } else {
                         const bool up_fused =
                             hc_up_fuse_pick(m.gemm, &wuv, m.lo16, m.xn16, m.gated, mixed_out, m.mixed_bf, m.mixed_h,
@@ -6864,6 +6898,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wnn) return false;
                 }
                 bool ring_done = false;
+                const int residual = residual_form(l, half);
+                if (residual != 0 && (!wnn || steered)) {
+                    err = "prefill: the residual is FP16 where its write is not the fused one";
+                    return false;
+                }
                 // Ring strip reuses m.xn16[0..bt*D) and places lo16 in the unused upper tail of m.xn16 so it never
                 // aliases m.region (where deferred MoE dm_bf16 / slot_map / shared / w live).
                 const int64_t ring_xn_elems = (hc_strip_b + 64) * D;
@@ -6981,14 +7020,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               (const float*) wnn->data,
                                                               win_ok ? (const uint16_t*) win->data : nullptr, EPS, m.xn,
                                                               m.xn16, win_ok ? m.inj : nullptr, T, m.cs, (int) N,
-                                                              shared_is_bf16);
+                                                              shared_is_bf16, residual);
                         normed = true;
                         inj_ready = win_ok;
                     } else {
                         moe_combine_gr_write_norm_rs_inj(m.Dm, m.slot_dev, m.w, m.shared, m.sg, (int) K, m.R, m.inj, HC,
                                                          (const float*) wnn->data,
                                                          win_ok ? (const uint16_t*) win->data : nullptr, EPS, m.xn,
-                                                         m.xn16, win_ok ? m.inj : nullptr, T, m.cs, (int) N);
+                                                         m.xn16, win_ok ? m.inj : nullptr, T, m.cs, (int) N, residual);
                         normed = true;
                         inj_ready = win_ok;
                     }
@@ -7007,7 +7046,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             (win != nullptr && win->kind == core::WeightKind::Bf16InF32 && win->data != nullptr);
                         gr_write_norm_rs_inj(m.R, m.bo, m.inj, HC, (const float*) wnn->data,
                                              win_ok ? (const uint16_t*) win->data : nullptr, EPS, m.xn, m.xn16,
-                                             win_ok ? m.inj : nullptr, T, m.cs, (int) N, bo_is_bf16);
+                                             win_ok ? m.inj : nullptr, T, m.cs, (int) N, bo_is_bf16, residual);
                         normed = true;
                         inj_ready = win_ok;
                     } else {
@@ -7026,6 +7065,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
                     inj_ready = false;
                 }
+                if (residual != 0) r_f16 = residual != strata::kernels::kResidualIn16;
                 // the core's materialized checkpoints after this step's write (and LoopCD on the last pass)
                 if (loop_mat) {
                     if (stp.save_anchor_after)

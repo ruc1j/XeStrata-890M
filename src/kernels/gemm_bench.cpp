@@ -5,8 +5,9 @@
 // shapes for a chunk of T rows, FP16 and BF16.  Random values from a fixed seed; `--check` compares every product
 // against a host reference on a few rows, those at the 64- and 128-row tiles' edges among them (a layout change must
 // keep the sums), and checks that nothing past the last row or column was written.  `--acc` adds the products to Y,
-// `--ldy-pad P` gives Y a row stride of N + P (P a multiple of 16), `--f16` leaves BF16 out, `--reps R` times R runs.
-//     gemm_bench [--rows T] [--check] [--acc] [--ldy-pad P] [--f16] [--reps R] [--shape N,K]...
+// `--ldy-pad P` gives Y a row stride of N + P (P a multiple of 16), `--f16` leaves BF16 out, `--reps R` times R runs,
+// `--chain` those runs one after another with one wait at the end (a wait after each adds some 250 us on the 890M).
+//     gemm_bench [--rows T] [--check] [--acc] [--ldy-pad P] [--f16] [--reps R] [--chain] [--shape N,K]...
 //     (default T 2048 and the model's shapes)
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
@@ -59,7 +60,7 @@ template<class T> T* up(const std::vector<T>& v) {
 
 int main(int argc, char** argv) {
     int64_t T = 2048, pad = 0;
-    bool check = false, acc = false, f16_only = false;
+    bool check = false, acc = false, f16_only = false, chain = false;
     int reps = 5;
     std::vector<std::pair<int64_t, int64_t>> shapes;
     for (int i = 1; i < argc; ++i) {
@@ -67,6 +68,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--check")) check = true;
         else if (!std::strcmp(argv[i], "--acc")) acc = true;
         else if (!std::strcmp(argv[i], "--f16")) f16_only = true;
+        else if (!std::strcmp(argv[i], "--chain")) chain = true;
         else if (!std::strcmp(argv[i], "--ldy-pad") && i + 1 < argc) pad = std::strtoll(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--reps") && i + 1 < argc)
             reps = (int) std::max(1L, std::strtol(argv[++i], nullptr, 10));
@@ -81,6 +83,8 @@ int main(int argc, char** argv) {
                   {2560, 640}, {320, 10240}, {10240, 320}, {128, 2560}, {48, 2560}};
     std::printf("gemm_bench: T %lld, xmx_gemm path FP16 %s, BF16 %s\n", (long long) T,
                 strata::kernels::gemm_path(strata::kernels::XmxType::f16), strata::kernels::gemm_path(strata::kernels::XmxType::bf16));
+    strata::gpu::Stream stream = nullptr;   // --chain: a queue of its own, on which a product is launched and not waited for
+    if (chain) stream = strata::gpu::stream_create();
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
     for (int bf = 0; bf < (f16_only ? 1 : 2); ++bf) {
@@ -97,15 +101,23 @@ int main(int argc, char** argv) {
             float* dY = nullptr;
             strata::gpu::alloc_device(&dY, ny * 4);
             const bool ok = strata::kernels::xmx_gemm_ok(dX, dW, dY, N, K, ldy);
+            auto launch = [&] {
+                if (ok) strata::kernels::xmx_gemm(t, dX, dW, dY, T, N, K, ldy, stream, acc);
+                else strata::kernels::gemm_rows(t, dX, dW, dY, T, N, K, ldy, stream, acc);
+            };
             auto run = [&] {
-                if (ok) strata::kernels::xmx_gemm(t, dX, dW, dY, T, N, K, ldy, nullptr, acc);
-                else strata::kernels::gemm_rows(t, dX, dW, dY, T, N, K, ldy, nullptr, acc);
-                strata::gpu::stream_sync(nullptr);
+                launch();
+                strata::gpu::stream_sync(stream);
             };
             run();
             run();
             const auto t0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < reps; ++r) run();
+            if (chain) {
+                for (int r = 0; r < reps; ++r) launch();
+                strata::gpu::stream_sync(stream);
+            } else {
+                for (int r = 0; r < reps; ++r) run();
+            }
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
             const double tflops = 2.0 * (double) T * (double) N * (double) K / us / 1e6;
             std::string verdict;

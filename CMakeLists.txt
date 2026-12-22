@@ -2104,6 +2104,12 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(gr_upmix_parity PRIVATE strata_prefill)
     add_test(NAME gr_upmix_parity COMMAND gr_upmix_parity)
     set_tests_properties(gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # XESTRATA_PREFILL_R_F16: the prompt's residual as FP16 between the layers against the FP32 kernels, bit for bit;
+    # skipped (77) where the device or the compiled shape has no such form
+    add_executable(residual_f16_parity src/prefill/residual_f16_parity.cpp)
+    target_link_libraries(residual_f16_parity PRIVATE strata_prefill)
+    add_test(NAME residual_f16_parity COMMAND residual_f16_parity)
+    set_tests_properties(residual_f16_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     add_executable(gemm_bench src/kernels/gemm_bench.cpp)
     target_link_libraries(gemm_bench PRIVATE strata_kernels)
     # #783 PR-c: the multi-token router against the single one, the combine against its contract's host replay

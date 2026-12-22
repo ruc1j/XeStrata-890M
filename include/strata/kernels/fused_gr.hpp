@@ -129,17 +129,23 @@ bool fused_gr_down_silu_bf16(const uint16_t* xn16, const uint16_t* w_down, uint1
 bool hc_norm_rs_inj_fast(const float* R, const float* w_norm, const uint16_t* w_inj, float eps, float* rs_out,
                          uint16_t* xn16, float* inj_out, int64_t T, void* stream, int n_embd);
 
+/// How a prompt's write kernels hold the residual R (`residual` below, a sum of these; 0: FP32 in and out).  An FP16
+/// row keeps the FP32 row's place, its n_embd halves in the first half of the row's bytes.
+constexpr int kResidualIn16 = 1, kResidualOut16 = 2, kResidualBoth16 = kResidualIn16 + kResidualOut16;
+/// Whether the write kernels below take `residual` != 0 on this queue's device (n_embd: the engine's own).
+bool hc_residual_f16_ok(void* stream);
+
 /// Capability-gated multi-token ESIMD HC write + norm + XMX BF16 DPAS injection. Returns false if unsupported.
 bool hc_write_norm_rs_inj_fast(float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                                const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
                                uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd,
-                               bool bo_bf16 = false);
+                               bool bo_bf16 = false, int residual = 0);
 
 /// Capability-gated multi-token ESIMD MoE combine + HC write + norm + XMX BF16 DPAS injection. Returns false if unsupported.
 bool hc_moe_combine_write_norm_rs_inj_fast(const void* Dm, const int32_t* slot, const float* w_exp, const void* shared,
                                            const float* sg_ptr, int k, float* R, const float* inj_prev, int64_t inj_ld,
                                            const float* w_norm_next, const uint16_t* w_inj_next, float eps,
                                            float* rs_out, uint16_t* xn16, float* inj_next, int64_t T, void* stream,
-                                           int n_embd, bool dm_bf16, bool shared_bf16);
+                                           int n_embd, bool dm_bf16, bool shared_bf16, int residual = 0);
 
 }  // namespace strata::kernels

@@ -3759,8 +3759,16 @@ struct FusedGrUpMixWmKernel {
 // per-stream weight footprint (24 KiB) stays resident in 32 KiB L1 instead of thrashing per-token.
 // MODE: 0=norm+inj, 1=write(f32)+norm+inj, 2=moe_combine(f32/f32)+write+norm+inj,
 //       3=moe_combine(bf16/f32)+write+norm+inj, 4=moe_combine(bf16/bf16)+write+norm+inj, 5=write(bf16)+norm+inj.
-template <int Nt, int MODE>
+// RF: how the residual R is held (kResidualIn16: read as FP16, kResidualOut16: written as FP16).  An FP16 row keeps the
+// FP32 row's place: its Nt halves fill the first half of the row's bytes, so the residual changes its form in place.
+// The norm, the BF16 image and the inject product are taken from the FP32 sum before it is rounded.
+template <int Nt, int MODE, int RF = 0>
 struct HcWriteWmKernel {
+    static constexpr bool kIn16 = RF == kResidualIn16 || RF == kResidualBoth16;
+    static constexpr bool kOut16 = RF == kResidualOut16 || RF == kResidualBoth16;
+    // One work-item's FP16 values lie where another's FP32 values were: where the form changes, a row is written only
+    // after the group has read all of it.
+    static constexpr bool kWriteLate = MODE != 0 && kIn16 != kOut16;
     static constexpr int BM = 4;
     static constexpr int kWg = Nt / 4;       // 512 (Nt=2048) or 640 (Nt=2560)
     static constexpr int kWarps = kWg / 32;  // 16 or 20
@@ -3791,6 +3799,15 @@ struct HcWriteWmKernel {
     sycl::local_accessor<float, 1> sh_w;
     sycl::local_accessor<float, 1> sh_sg;
     sycl::local_accessor<float, 1> sh_sc;
+
+    static void store_r4(float* r_row, int d, const float4& x) {
+        if constexpr (kOut16)
+            *reinterpret_cast<sycl::ushort4*>(reinterpret_cast<uint16_t*>(r_row) + d) =
+                sycl::ushort4(f16_gpu::hf_sat(x.x()), f16_gpu::hf_sat(x.y()), f16_gpu::hf_sat(x.z()),
+                              f16_gpu::hf_sat(x.w()));
+        else
+            *reinterpret_cast<float4*>(r_row + d) = x;
+    }
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
@@ -3930,8 +3947,16 @@ struct HcWriteWmKernel {
             for (int m = 0; m < BM; ++m) {
                 if (m < live) {
                     const int64_t row = (t0 + m) * HC + c;
-                    float* r = R + (size_t) row * Nt + d;
-                    const float4 r4 = *reinterpret_cast<const float4*>(r);
+                    float* const r_row = R + (size_t) row * Nt;
+                    float4 r4;
+                    if constexpr (kIn16) {
+                        const sycl::ushort4 h4 =
+                            *reinterpret_cast<const sycl::ushort4*>(reinterpret_cast<const uint16_t*>(r_row) + d);
+                        r4 = float4(f16_gpu::f32_from_f16(h4.x()), f16_gpu::f32_from_f16(h4.y()),
+                                    f16_gpu::f32_from_f16(h4.z()), f16_gpu::f32_from_f16(h4.w()));
+                    } else {
+                        r4 = *reinterpret_cast<const float4*>(r_row + d);
+                    }
                     float4 x4;
                     if constexpr (MODE == 0) {
                         x4 = r4;
@@ -3939,7 +3964,7 @@ struct HcWriteWmKernel {
                         const float scc = sh_sc[m * HC + c];
                         x4 = float4(sycl::fma(bo4[m].x(), scc, r4.x()), sycl::fma(bo4[m].y(), scc, r4.y()),
                                     sycl::fma(bo4[m].z(), scc, r4.z()), sycl::fma(bo4[m].w(), scc, r4.w()));
-                        *reinterpret_cast<float4*>(r) = x4;
+                        if constexpr (!kWriteLate) store_r4(r_row, d, x4);
                     }
                     vx[m] = x4;
                     float s = sycl::fma(x4.x(), x4.x(), 0.0f);
@@ -3980,6 +4005,7 @@ struct HcWriteWmKernel {
             for (int m = 0; m < BM; ++m) {
                 if (m < live) {
                     const int64_t row = (t0 + m) * HC + c;
+                    if constexpr (kWriteLate) store_r4(R + (size_t) row * Nt, d, vx[m]);
                     const float4 v4 = vx[m] * (rs[m] * w4);
                     const sycl::ushort4 hi4(bf16_from_f32(v4.x()), bf16_from_f32(v4.y()),
                                             bf16_from_f32(v4.z()), bf16_from_f32(v4.w()));
@@ -4039,12 +4065,12 @@ struct HcWriteWmKernel {
     }
 };
 
-template <int Nt, int MODE>
+template <int Nt, int MODE, int RF = 0>
 bool launch_hc_write_wm(sycl::queue& q, const void* Dm, const int32_t* slot, const float* w_exp, const void* shared,
                         const float* sg_ptr, int k, float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                         const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16,
                         float* inj_next, int64_t T, void* stream) {
-    using K = HcWriteWmKernel<Nt, MODE>;
+    using K = HcWriteWmKernel<Nt, MODE, RF>;
     const sycl::device d = q.get_device();
     if (!has_form(d, MatrixForm::wmma) && !has_form(d, MatrixForm::mma_s8)) return false;
     if (!xe::has_sub_group(d, 32)) return false;
@@ -4077,6 +4103,74 @@ bool launch_hc_write_wm(sycl::queue& q, const void* Dm, const int32_t* slot, con
     });
     if (!stream) core::Runtime::get().wait(ev, "hc_write_wm");
     return true;
+}
+
+// The FP16 residual's forms: compiled for the engine's own width, and only Qwen4-35B-A3B's 2,048, where they were
+// measured (the Radeon 890M).  The form changes at the attention half's writes (modes 1 and 5) alone.
+constexpr bool residual_f16_built(int width) { return width == 2048; }
+
+template <int Nt>
+bool launch_hc_write_r16(sycl::queue& q, float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
+                         const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out, uint16_t* xn16,
+                         float* inj_next, int64_t T, void* stream, bool bo_bf16, int residual) {
+    if constexpr (residual_f16_built(Nt)) {
+        auto go = [&](auto rf) {
+            constexpr int RF = decltype(rf)::value;
+            return bo_bf16 ? launch_hc_write_wm<Nt, 5, RF>(q, nullptr, nullptr, nullptr, nullptr, nullptr, 0, R, bo,
+                                                           inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
+                                                           inj_next, T, stream)
+                           : launch_hc_write_wm<Nt, 1, RF>(q, nullptr, nullptr, nullptr, nullptr, nullptr, 0, R, bo,
+                                                           inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
+                                                           inj_next, T, stream);
+        };
+        if (residual == kResidualIn16) return go(std::integral_constant<int, kResidualIn16>{});
+        if (residual == kResidualOut16) return go(std::integral_constant<int, kResidualOut16>{});
+        return go(std::integral_constant<int, kResidualBoth16>{});
+    }
+    return false;
+}
+
+template <int Nt>
+bool launch_hc_moe_write_r16(sycl::queue& q, const void* Dm, const int32_t* slot, const float* w_exp, const void* shared,
+                             const float* sg_ptr, int k, float* R, const float* inj_prev, int64_t inj_ld,
+                             const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
+                             uint16_t* xn16, float* inj_next, int64_t T, void* stream, bool dm_bf16, bool shared_bf16) {
+    if constexpr (residual_f16_built(Nt)) {
+        auto go = [&](auto mode) {
+            return launch_hc_write_wm<Nt, decltype(mode)::value, kResidualBoth16>(
+                q, Dm, slot, w_exp, shared, sg_ptr, k, R, nullptr, inj_prev, inj_ld, w_norm_next, w_inj_next, eps,
+                rs_out, xn16, inj_next, T, stream);
+        };
+        if (k <= 0 || (!dm_bf16 && shared_bf16)) return false;
+        if (!dm_bf16) return go(std::integral_constant<int, 2>{});
+        return shared_bf16 ? go(std::integral_constant<int, 4>{}) : go(std::integral_constant<int, 3>{});
+    }
+    return false;
+}
+
+template <int Nt>
+bool residual_f16_fits(sycl::queue& q) {
+    if constexpr (residual_f16_built(Nt)) {
+        const sycl::device d = q.get_device();
+        if (!has_form(d, MatrixForm::wmma) && !has_form(d, MatrixForm::mma_s8)) return false;
+        if (!xe::has_sub_group(d, 32) ||
+            d.get_info<sycl::info::device::max_work_group_size>() < (size_t) HcWriteWmKernel<Nt, 1>::kWg)
+            return false;
+        auto fits = [&](auto mode, auto rf) {
+            using K = HcWriteWmKernel<Nt, decltype(mode)::value, decltype(rf)::value>;
+            return xe::kernel_work_group<K>(q) >= (size_t) K::kWg;
+        };
+        auto fits_all = [&](auto mode) {
+            return fits(mode, std::integral_constant<int, kResidualIn16>{}) &&
+                   fits(mode, std::integral_constant<int, kResidualOut16>{}) &&
+                   fits(mode, std::integral_constant<int, kResidualBoth16>{});
+        };
+        const std::integral_constant<int, kResidualBoth16> both;
+        return fits_all(std::integral_constant<int, 1>{}) && fits_all(std::integral_constant<int, 5>{}) &&
+               fits(std::integral_constant<int, 2>{}, both) && fits(std::integral_constant<int, 3>{}, both) &&
+               fits(std::integral_constant<int, 4>{}, both);
+    }
+    return false;
 }
 
 template <int N, int LR>
@@ -4318,9 +4412,9 @@ struct HcWriteXe1Args {
 };
 
 [[maybe_unused]] inline float sg_sum8(const sycl::sub_group& sg, float v) {
-    v += sycl::permute_group_by_xor(sg, v, 4);
-    v += sycl::permute_group_by_xor(sg, v, 2);
-    v += sycl::permute_group_by_xor(sg, v, 1);
+    v += strata_shfl_xor(sg, v, 4);
+    v += strata_shfl_xor(sg, v, 2);
+    v += strata_shfl_xor(sg, v, 1);
     return v;
 }
 
@@ -4685,11 +4779,21 @@ bool hc_norm_rs_inj_fast(const float* R, const float* w_norm, const uint16_t* w_
     return false;
 }
 
+bool hc_residual_f16_ok(void* stream) {
+    auto& q = queue_for(stream);
+    static core::PerDevice<bool> per_device;
+    return per_device.get(q.get_device(), [&q] { return residual_f16_fits<N>(q); });
+}
+
 bool hc_write_norm_rs_inj_fast(float* R, const float* bo, const float* inj_prev, int64_t inj_ld,
                                const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
-                               uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd, bool bo_bf16) {
+                               uint16_t* xn16, float* inj_next, int64_t T, void* stream, int n_embd, bool bo_bf16,
+                               int residual) {
     if (T <= 0) return true;
     auto& q = queue_for(stream);
+    if (residual != 0)
+        return n_embd == N && launch_hc_write_r16<N>(q, R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out,
+                                                     xn16, inj_next, T, stream, bo_bf16, residual);
     sycl::event ev;
     if (xe::hc_write_norm_rs_inj_esimd(q, R, bo, inj_prev, inj_ld, w_norm_next, w_inj_next, eps, rs_out, xn16,
                                        inj_next, T, n_embd, ev, bo_bf16)) {
@@ -4732,9 +4836,13 @@ bool hc_moe_combine_write_norm_rs_inj_fast(const void* Dm, const int32_t* slot, 
                                            const float* sg_ptr, int k, float* R, const float* inj_prev, int64_t inj_ld,
                                            const float* w_norm_next, const uint16_t* w_inj_next, float eps,
                                            float* rs_out, uint16_t* xn16, float* inj_next, int64_t T, void* stream,
-                                           int n_embd, bool dm_bf16, bool shared_bf16) {
+                                           int n_embd, bool dm_bf16, bool shared_bf16, int residual) {
     if (T <= 0) return true;
     auto& q = queue_for(stream);
+    if (residual != 0)
+        return n_embd == N && residual == kResidualBoth16 &&
+               launch_hc_moe_write_r16<N>(q, Dm, slot, w_exp, shared, sg_ptr, k, R, inj_prev, inj_ld, w_norm_next,
+                                          w_inj_next, eps, rs_out, xn16, inj_next, T, stream, dm_bf16, shared_bf16);
     sycl::event ev;
     if (xe::hc_moe_combine_write_norm_rs_inj_esimd(q, Dm, slot, w_exp, shared, sg_ptr, k, R, inj_prev, inj_ld,
                                                    w_norm_next, w_inj_next, eps, rs_out, xn16, inj_next, T, n_embd,

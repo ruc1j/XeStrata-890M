@@ -296,6 +296,13 @@ public:
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
 
+    /// The first position whose last-layer output somebody reads (on_chunk's rows; the drafter's window): a chunk that
+    /// ends at or before it stops in the last layer once the layer's state is written - its K/V pages and indexer
+    /// keys, or its recurrence - and skips the queries, the attention and the MoE half.  The state, every other
+    /// layer and the chunks after it are the same as without.  0: every chunk runs whole.  Not in the layer-major
+    /// path, a layer split or with a loop adapter (upstream 0.2.37, whole chunks only).
+    void set_terminal_first(int64_t pos) { terminal_first_ = pos; }
+
     /// The DFlash2 drafter's prompt taps: the completed output (the mean of the hyper-connection streams) of these
     /// layers, for the rows at or after `first_pos`, gathered into a staging of `cap_rows` rows and reported through
     /// on_taps after each chunk (the prefill stream synchronized).  Set before init; empty allocates nothing.
@@ -383,6 +390,7 @@ private:
     int64_t stage_lb_ = 0, stage_le_ = -1;
     std::vector<int> tap_layers_, tap_local_, tap_slot_;   ///< set_taps: the drafter's tap layers (this stage's share)
     int64_t tap_first_ = 0, tap_cap_ = 0, tap_n_ = 0;
+    int64_t terminal_first_ = 0;    ///< set_terminal_first
     int64_t tap_alloc_ = 0;          ///< the rows tap_dev_ holds (set_taps asks for tap_cap_; a chunk writes at most this)
     float* tap_dev_ = nullptr;       ///< [tap_cap_][ntap][n_embd] staging (null: no taps)
     PrefillLink* next_ = nullptr;       ///< set_stage: the next stage, through this link only
