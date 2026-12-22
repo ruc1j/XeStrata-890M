@@ -2342,7 +2342,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                               !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu && lfuse_gate;
         // (decided here, ahead of the fork; the launches themselves are below)
         top10_in_plan = plan_fuse && dec_batch && n > 1 && w_router != nullptr && mix_loader_ == nullptr &&
-                        native_router_takes((int) NE, (int) K) && !(router_publish && !recording_res_) &&
+                        !(router_publish && !recording_res_) &&
                         (device_plan_ || recording_res_) && hits_.d_res != nullptr && route_prior <= 0.0f &&
                         route_resident_cfg().margin <= 0.0f && verify_ecap_cap() <= (int) K &&
                         !(rs_on_ && G == 1 && n <= 8 && T <= 8) && !rt_replay_ &&

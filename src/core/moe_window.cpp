@@ -708,8 +708,8 @@ void MoeWindow::resident_plan(const int32_t* res_layer, int grp, int n, const in
 void MoeWindow::resident_plan_top10(const float* logits, int32_t* ids, float* w, const int32_t* res_layer, int grp,
                                     int tb, int n, uint32_t ring, strata::gpu::Stream cs, int keep, int ser_kmin,
                                     float ser_t, const float* q_x, const strata::kernels::ResidentTail* tail) {
-    strata::kernels::resident_plan_top10(logits, ids, w, n, res_layer, (int) sh_.n_expert, tier_.cache_base,
-                                         slot_off_d_, (long long) tier_.blob, plan_dev(grp),
+    strata::kernels::resident_plan_top10(logits, ids, w, n, (int) sh_.k, res_layer, (int) sh_.n_expert,
+                                         tier_.cache_base, slot_off_d_, (long long) tier_.blob, plan_dev(grp),
                                          (long long) sh_.max_t * sh_.k, skip_ + grp, ring, cs, keep, ser_kmin, ser_t,
                                          q_x, q_x != nullptr ? n : 0, sh_.n_embd, nat_xq(tb), tail);
 }

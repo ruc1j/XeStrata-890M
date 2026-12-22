@@ -700,12 +700,12 @@ inline void score_row_heads(const sycl::sub_group& sg, const int lane, float kp0
         const float* q4 = q + (ptrdiff_t) h * IDX_DIM;
         d[h] = kp0 * q4[0] + kp1 * q4[1] + kp2 * q4[2] + kp3 * q4[3];
     }
-    const float s0 = sycl::permute_group_by_xor(sg, hi16 ? d[0] : d[2], 16);
-    const float s1 = sycl::permute_group_by_xor(sg, hi16 ? d[1] : d[3], 16);
+    const float s0 = strata_shfl_xor(sg, hi16 ? d[0] : d[2], 16);
+    const float s1 = strata_shfl_xor(sg, hi16 ? d[1] : d[3], 16);
     const float a0 = (hi16 ? d[2] : d[0]) + s0, a1 = (hi16 ? d[3] : d[1]) + s1;
-    const float s2 = sycl::permute_group_by_xor(sg, hi8 ? a0 : a1, 8);
+    const float s2 = strata_shfl_xor(sg, hi8 ? a0 : a1, 8);
     c = (hi8 ? a1 : a0) + s2;
-    for (int o = 4; o > 0; o >>= 1) c += sycl::permute_group_by_xor(sg, c, o);
+    for (int o = 4; o > 0; o >>= 1) c += strata_shfl_xor(sg, c, o);
     e1 = sycl::select_from_group(sg, c, 8);
     e2 = sycl::select_from_group(sg, c, 16);
     e3 = sycl::select_from_group(sg, c, 24);
@@ -813,68 +813,145 @@ bool qsa_rows_pays(int n_rows, int64_t blocks, const QsaShapes& s, void* stream)
     return choices.put(q.get_device(), key, on);
 }
 
+namespace {
+constexpr int SCORE_BATCH = WARP / IDX_HEADS;   // blocks a sub-group scores at once: a lane a (block, head) sum
+
+// XeStrata-890M: SCORE_BATCH blocks of one row, all below its tail.  `kp` holds a lane's four values of each block's
+// key.  qsa_block_scores sums each head over the lanes by xor 16, 8, 4, 2, 1, five exchanges a (block, head); here the
+// 32 sums are reduce-scattered over the same pairs: at 16 the high half of the lanes keeps the last 16 sums and the low
+// half the first 16, and so on down to one sum a lane, lane = block * 4 + head.  Every partial sum is the same two
+// operands (a + b == b + a), so the same bits, in 31 exchanges instead of 160.
+inline void score_batch(const sycl::sub_group& sg, const int lane, const float (&kp)[SCORE_BATCH][4],
+                        const float* q, float* out) {
+    float qv[IDX_HEADS][4];
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float* q4 = q + (ptrdiff_t) h * IDX_DIM;
+        qv[h][0] = q4[0]; qv[h][1] = q4[1]; qv[h][2] = q4[2]; qv[h][3] = q4[3];
+    }
+    const auto bit = [ul = (uint32_t) lane](uint32_t b) { return (ul & b) != 0; };
+    const bool hi16 = bit(16), hi8 = bit(8), hi4 = bit(4), hi2 = bit(2), hi1 = bit(1);
+    const auto dot = [&](int i) {   // sum i of the 32: qsa_block_scores' expression
+        const float* k = kp[i / IDX_HEADS];
+        const float* v = qv[i % IDX_HEADS];
+        return k[0] * v[0] + k[1] * v[1] + k[2] * v[2] + k[3] * v[3];
+    };
+    float r8[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {   // the levels 16 and 8, a quarter of the sums at a time (fewer live registers)
+        const float a0 = dot(j), a1 = dot(j + 8), a2 = dot(j + 16), a3 = dot(j + 24);
+        const float b0 = (hi16 ? a2 : a0) + strata_shfl_xor(sg, hi16 ? a0 : a2, 16);
+        const float b1 = (hi16 ? a3 : a1) + strata_shfl_xor(sg, hi16 ? a1 : a3, 16);
+        r8[j] = (hi8 ? b1 : b0) + strata_shfl_xor(sg, hi8 ? b0 : b1, 8);
+    }
+    float r4[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) r4[j] = (hi4 ? r8[j + 4] : r8[j]) + strata_shfl_xor(sg, hi4 ? r8[j] : r8[j + 4], 4);
+    float r2[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) r2[j] = (hi2 ? r4[j + 2] : r4[j]) + strata_shfl_xor(sg, hi2 ? r4[j] : r4[j + 2], 2);
+    const float c = (hi1 ? r2[1] : r2[0]) + strata_shfl_xor(sg, hi1 ? r2[0] : r2[1], 1);
+    // the four heads of a block sit in four neighbouring lanes: added in the heads' order in the first of them
+    const float e1 = strata_shfl_xor(sg, c, 1), e2 = strata_shfl_xor(sg, c, 2), e3 = strata_shfl_xor(sg, e1, 2);
+    if (!bit(3)) {
+        float score = 0.0f;
+        score += c > 0.0f ? c : 0.0f;
+        score += e1 > 0.0f ? e1 : 0.0f;
+        score += e2 > 0.0f ? e2 : 0.0f;
+        score += e3 > 0.0f ? e3 : 0.0f;
+        out[lane / IDX_HEADS] = score;
+    }
+}
+
+// Whether the device is an integrated GPU on the HIP backend: the 890M's paths, measured there alone, are chosen by it.
+bool hip_igpu(const sycl::device& dev) {
+    static core::PerDevice<bool> known;
+    return known.get(dev, [&dev] {
+        return dev.get_backend() == sycl::backend::ext_oneapi_hip && core::integrated_gpu(dev);
+    });
+}
+
+// qsa_block_scores_rows' launch, BATCH blocks a sub-group at once: SCORE_BATCH (score_batch above) or 1.
+template <int BATCH>
+sycl::event block_scores_rows(sycl::queue& queue, const float* pooled, const float* dead, const float* q_idx,
+                              const int32_t* steps, int64_t nq, int64_t max_blocks, float* scores) {
+    static_assert(IDX_DIM == WARP * 4 && IDX_HEADS == 4, "the scatter is for 4 heads of 4 values a lane");
+    static_assert(BATCH == 1 || BATCH == SCORE_BATCH);
+    // a fixed grid: each sub-group strides over the blocks, BATCH at a time
+    const size_t gx = score_grid(queue, (max_blocks + BATCH - 1) / BATCH);
+    const int64_t stride = (int64_t) gx * SCORE_WARPS * BATCH;
+    return queue.parallel_for(
+        sycl::nd_range<1>(gx * (size_t) (SCORE_WARPS * WARP), (size_t) (SCORE_WARPS * WARP)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(SCORE_WARPS * WARP), sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t first = (int64_t(it.get_group(0)) * SCORE_WARPS + int64_t(sg.get_group_linear_id())) * BATCH;
+            const int64_t top = steps[(nq - 1) * kStepCount + kStepNBid];   // the last row's: the largest
+            // the last row selects every cell, so every row does (the width is the cells up to a fixed count, and the
+            // rows' cells rise): qsa_block_topk writes the identity without reading a score
+            if (steps[(nq - 1) * kStepCount + kStepNKv] <= steps[(nq - 1) * kStepCount + kStepWidth]) return;
+            int64_t low = top;   // the smallest row's
+            if constexpr (BATCH > 1)
+                for (int64_t qi = 0; qi < nq - 1; ++qi) low = sycl::min(low, int64_t(steps[qi * kStepCount + kStepNBid]));
+            const int lane = int(sg.get_local_linear_id());
+            const int lane4 = lane * 4;   // a lane's 4 of the 128 dims
+            for (int64_t b0 = first; b0 <= top && b0 < max_blocks; b0 += stride) {   // uniform over the sub-group
+                if constexpr (BATCH > 1) {
+                    if (b0 + BATCH <= low) {   // every block completed in every row
+                        float kp[BATCH][4];
+                        const float* key = pooled + b0 * IDX_DIM + lane4;
+#pragma unroll
+                        for (int i = 0; i < BATCH; ++i) {
+                            const float* k4 = key + (ptrdiff_t) i * IDX_DIM;
+                            kp[i][0] = k4[0]; kp[i][1] = k4[1]; kp[i][2] = k4[2]; kp[i][3] = k4[3];
+                        }
+                        for (int64_t qi = 0; qi < nq; ++qi)
+                            score_batch(sg, lane, kp, q_idx + qi * IDX_HEADS * IDX_DIM + lane4,
+                                        scores + qi * max_blocks + b0);
+                        continue;
+                    }
+                }
+                for (int64_t b = b0; b < b0 + BATCH && b <= top && b < max_blocks; ++b) {
+                    const float* kpool = pooled + b * IDX_DIM + lane4;
+                    float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+                    if (b < top) { k0 = kpool[0]; k1 = kpool[1]; k2 = kpool[2]; k3 = kpool[3]; }   // a completed block's key
+                    for (int64_t qi = 0; qi < nq; ++qi) {
+                        const int32_t* st = steps + qi * kStepCount;
+                        const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
+                        if (b > n_bid) continue;   // uniform
+                        float kp0 = k0, kp1 = k1, kp2 = k2, kp3 = k3;
+                        if (b == n_bid) {   // this row's tail block: the dead key
+                            const float* kd = dead + lane4;
+                            kp0 = kd[0]; kp1 = kd[1]; kp2 = kd[2]; kp3 = kd[3];
+                        }
+                        bool hi16 = false, hi8 = false;
+                        float c = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+                        score_row_heads(sg, lane, kp0, kp1, kp2, kp3, q_idx + qi * IDX_HEADS * IDX_DIM + lane4, hi16, hi8,
+                                        c, e1, e2, e3);
+                        if (lane == 0) {
+                            float score = 0.0f;
+                            score += c > 0.0f ? c : 0.0f;
+                            score += e1 > 0.0f ? e1 : 0.0f;
+                            score += e2 > 0.0f ? e2 : 0.0f;
+                            score += e3 > 0.0f ? e3 : 0.0f;
+                            if (b == n_bid && n_kv % R != 0) score += 1e9f;
+                            scores[qi * max_blocks + b] = score;
+                        }
+                    }
+                }
+            }
+        });
+}
+}  // namespace
+
 void qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                            int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
     if (nq <= 0) return;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R)
         throw core::DeviceError("qsa_block_scores_rows: unsupported indexer geometry");
-    static_assert(IDX_DIM == WARP * 4 && IDX_HEADS == 4, "the scatter below is for 4 heads of 4 values a lane");
     auto& queue = queue_for(stream);
-    const size_t gx = score_grid(queue, max_blocks);   // a fixed grid: each sub-group strides over the blocks
-    const int64_t stride = (int64_t) gx * SCORE_WARPS;
-    const auto e = queue.parallel_for(
-        sycl::nd_range<1>(gx * (size_t) (SCORE_WARPS * WARP), (size_t) (SCORE_WARPS * WARP)),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(SCORE_WARPS * WARP), sycl::reqd_sub_group_size(WARP)]] {
-            const sycl::sub_group sg = it.get_sub_group();
-            const int64_t first = int64_t(it.get_group(0)) * SCORE_WARPS + int64_t(sg.get_group_linear_id());
-            const int64_t top = steps[(nq - 1) * kStepCount + kStepNBid];   // the last row's: the largest
-            // the last row selects every cell, so every row does (the width is the cells up to a fixed count, and the
-            // rows' cells rise): qsa_block_topk writes the identity without reading a score
-            if (steps[(nq - 1) * kStepCount + kStepNKv] <= steps[(nq - 1) * kStepCount + kStepWidth]) return;
-            const int lane = int(sg.get_local_linear_id());
-            const bool hi16 = (lane & 16) != 0, hi8 = (lane & 8) != 0;
-            for (int64_t b = first; b <= top && b < max_blocks; b += stride) {   // uniform over the sub-group
-                const float* kpool = pooled + b * IDX_DIM + (ptrdiff_t) lane * 4;
-                float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
-                if (b < top) { k0 = kpool[0]; k1 = kpool[1]; k2 = kpool[2]; k3 = kpool[3]; }   // a completed block's key
-                for (int64_t qi = 0; qi < nq; ++qi) {
-                    const int32_t* st = steps + qi * kStepCount;
-                    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
-                    if (b > n_bid) continue;   // uniform
-                    float kp0 = k0, kp1 = k1, kp2 = k2, kp3 = k3;
-                    if (b == n_bid) {   // this row's tail block: the dead key
-                        const float* kd = dead + (ptrdiff_t) lane * 4;
-                        kp0 = kd[0]; kp1 = kd[1]; kp2 = kd[2]; kp3 = kd[3];
-                    }
-                    const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + (ptrdiff_t) lane * 4;
-                    float d[IDX_HEADS];
-                    for (int h = 0; h < IDX_HEADS; ++h) {
-                        const float* q4 = q + (ptrdiff_t) h * IDX_DIM;
-                        d[h] = kp0 * q4[0] + kp1 * q4[1] + kp2 * q4[2] + kp3 * q4[3];   // qsa_block_scores' expression
-                    }
-                    // qsa_block_scores sums each head over the lanes by xor 16, 8, 4, 2, 1.  The same pairs here, with the
-                    // heads spread: at 16 the low half keeps heads 0 and 1 and the high half 2 and 3, at 8 one head a
-                    // lane, then 4, 2, 1 - every partial sum is the same two operands (a + b == b + a), so the same bits
-                    const float s0 = sycl::permute_group_by_xor(sg, hi16 ? d[0] : d[2], 16);
-                    const float s1 = sycl::permute_group_by_xor(sg, hi16 ? d[1] : d[3], 16);
-                    const float a0 = (hi16 ? d[2] : d[0]) + s0, a1 = (hi16 ? d[3] : d[1]) + s1;
-                    const float s2 = sycl::permute_group_by_xor(sg, hi8 ? a0 : a1, 8);
-                    float c = (hi8 ? a1 : a0) + s2;   // head (hi16 ? 2 : 0) + (hi8 ? 1 : 0)
-                    for (int o = 4; o > 0; o >>= 1) c += sycl::permute_group_by_xor(sg, c, o);
-                    const float e1 = sycl::select_from_group(sg, c, 8), e2 = sycl::select_from_group(sg, c, 16),
-                                e3 = sycl::select_from_group(sg, c, 24);
-                    if (lane == 0) {
-                        float score = 0.0f;
-                        score += c > 0.0f ? c : 0.0f;
-                        score += e1 > 0.0f ? e1 : 0.0f;
-                        score += e2 > 0.0f ? e2 : 0.0f;
-                        score += e3 > 0.0f ? e3 : 0.0f;
-                        if (b == n_bid && n_kv % R != 0) score += 1e9f;
-                        scores[qi * max_blocks + b] = score;
-                    }
-                }
-            }
-        });
+    const auto e = hip_igpu(queue.get_device())
+        ? block_scores_rows<SCORE_BATCH>(queue, pooled, dead, q_idx, steps, nq, max_blocks, scores)
+        : block_scores_rows<1>(queue, pooled, dead, q_idx, steps, nq, max_blocks, scores);
     finish(stream, e, "qsa_block_scores_rows");
 }
 
@@ -889,16 +966,23 @@ template<bool Fast>
 sycl::event block_scores_simt(sycl::queue& q, const float* pooled, const float* q_idx, const int32_t* steps, int64_t nq,
                               int64_t max_blocks, int64_t reach, float* out) {
     const size_t gb = (size_t) ((reach + SM_NB - 1) / SM_NB), gq = (size_t) ((nq + SM_QT - 1) / SM_QT);
+    // XeStrata-890M: the work-groups' order.  All the blocks of a query tile before the next tile's read every key from
+    // the DRAM once a tile (200K cells: 25.6 MB of keys, 64 tiles a 2,048-token chunk); `band` tiles at a time, block
+    // column by block column, share a column's keys in the L2.  890M (2 MiB of L2), 2,048 tokens: 64K cells 18.58 ->
+    // 18.21 ms, 131K 37.41 -> 36.55, 262K 74.80 -> 72.43; 16 tiles measured the same (2026-12-22).
+    const size_t band = hip_igpu(q.get_device()) ? 8 : 1;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> qs(sycl::range<1>((size_t) SM_KC * SM_QS), h);
         sycl::local_accessor<float, 1> ks(sycl::range<1>((size_t) SM_KC * SM_KS), h);
-        h.parallel_for(sycl::nd_range<2>({gq, gb * 256}, {1, 256}),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, 256)]] {
-            const int64_t q0 = (int64_t) it.get_group(0) * SM_QT, b0 = (int64_t) it.get_group(1) * SM_NB;
+        h.parallel_for(sycl::nd_range<1>(gq * gb * 256, 256),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(256)]] {
+            const size_t at = it.get_group(0), first = at / (band * gb) * band;   // the band's first query tile
+            const size_t in_band = at - first * gb, tiles = sycl::min(band, gq - first);
+            const int64_t q0 = (int64_t) (first + in_band % tiles) * SM_QT, b0 = (int64_t) (in_band / tiles) * SM_NB;
             const int64_t qlast = (q0 + SM_QT < nq ? q0 + SM_QT : nq) - 1;
             const int64_t last_block = steps[qlast * kStepCount + kStepNBid];
             if (b0 >= last_block) return;   // n_bid rises with the position: the whole group
-            const int tid = (int) it.get_local_id(1), tx = tid & 15, ty = tid >> 4;
+            const int tid = (int) it.get_local_id(0), tx = tid & 15, ty = tid >> 4;
             // Spread simultaneous reads from each lane's 8 query rows and 4 key columns over the banks.
             // Only local-memory addresses change: each accumulator still takes the same ordered FP32 FMAs.
             auto q_col = [](int r) { return Fast ? ((r & 7) * 16 + (r >> 3)) : r; };
@@ -1160,11 +1244,8 @@ static bool scores_tc(const float* pooled, const float* dead, const float* q_idx
     // XeStrata-890M: the automatic choice (STRATA_SELECT_WMMA unset) leaves an integrated GPU on the HIP backend on the
     // FP32 tiled scorer: on the 890M the six products ran slower than it (32K context, 2,048 queries: 12.8 against
     // 10.1 ms).  STRATA_SELECT_WMMA=1 still forces WMMA there (gfx1150: qsa_block_scores_wmma's three products, above)
-    static core::PerDevice<bool> hip_igpu;
     const sycl::device dev = q.get_device();
-    const bool wmma_auto = !hip_igpu.get(dev, [&dev] {
-        return dev.get_backend() == sycl::backend::ext_oneapi_hip && core::integrated_gpu(dev);
-    });
+    const bool wmma_auto = !hip_igpu(dev);
     const bool use_wmma = wmma_env != 0 && xe::amd_wmma(dev) &&
                           dev.get_info<sycl::info::device::local_mem_size>() >=
                               sizeof(uint16_t) * 3 * IDX_HEADS * WQT * WMMA_QS + sizeof(int) * WQT &&

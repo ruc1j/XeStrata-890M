@@ -178,13 +178,13 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, int keep = 0, float* w = nullptr,
                    int ser_kmin = 0, float ser_t = 0.0f, const ResidentTail* tail = nullptr);
-/// native_router_top10_multi(logits, ids, w, n_tok) and resident_plan(ids, n_tok * 10, 10, ..., keep, w, ser_kmin,
+/// router_top10(logits, n_tok, n_expert, k, ids, w) and resident_plan(ids, n_tok * k, k, ..., keep, w, ser_kmin,
 /// ser_t, tail) in one launch: the same ids, weights, plan and *skip (XeStrata-890M: a launch a layer less in the window
-/// graph).  resident_plan_top10_takes: 1..8 tokens, the native router's shapes (256 or 512 experts, top 10).
+/// graph).  resident_plan_top10_takes: 1..8 tokens, 256 or 512 experts, top 10 (Qwen3.8-Flash-Next) or 8 (Qwen4).
 /// With q_x: quantize_q8_1(q_x, q_y, q_cols, q_rows, Q81Rule::Canon) as more work-groups of the same launch (q_cols a
 /// multiple of 256; q8_1_rows_item.hpp's work-items): the experts' q8_1 image of the layer's input.
 bool resident_plan_top10_takes(int n_tok, int n_expert, int k);
-void resident_plan_top10(const float* logits, int32_t* ids, float* w, int n_tok, const int32_t* res_layer,
+void resident_plan_top10(const float* logits, int32_t* ids, float* w, int n_tok, int k, const int32_t* res_layer,
                          int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                          int32_t* plan, long long capx, uint32_t* skip, uint32_t ring, void* stream, int keep = 0,
                          int ser_kmin = 0, float ser_t = 0.0f, const float* q_x = nullptr, int64_t q_rows = 0,

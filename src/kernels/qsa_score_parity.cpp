@@ -11,15 +11,20 @@
 //   * the rows form writes nothing while the last row selects every cell (n_kv <= width).
 // The launches take the grid a window graph takes (no reach given): contexts below, at and above one sub-group a
 // block, and max_blocks far above the context.
+//
+// --bench [ROUNDS]: no checks; the milliseconds a launch of both scorers and of the top-k behind them (qsa_block_topk)
+// takes, for windows of 1..8 rows at 8K..256K cells, ten layers' keys in turn as a window reads them.
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
 
 #include "parity_device.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -34,10 +39,69 @@ template <typename T> T* up(const std::vector<T>& h) {
     return p;
 }
 
+int bench(int rounds) {
+    using namespace strata::kernels;
+    using clock = std::chrono::steady_clock;
+    const QsaShapes s = qsa_real_shapes();
+    const int64_t D = s.idx_dim, H = s.idx_n_head, R = s.idx_block, max_blocks = 65538, cap = 2051;
+    const int kLayers = 10, kRows = 8;
+    std::mt19937 rng(7);  // NOLINT(bugprone-random-generator-seed): reproducible fixtures.
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<float> keys((size_t) (max_blocks * D)), dead((size_t) D), q((size_t) (kRows * H * D));
+    for (auto& v : keys) v = gauss(rng);
+    for (auto& v : dead) v = gauss(rng);
+    for (auto& v : q) v = gauss(rng);
+    std::vector<float*> pooled((size_t) kLayers);
+    for (float*& p : pooled) p = up(keys);
+    const float* d_dead = up(dead);
+    const float* d_q = up(q);
+    auto* d_scores = static_cast<float*>(P::alloc_bytes((size_t) (kRows * max_blocks) * sizeof(float)));
+    auto* d_ids = static_cast<int32_t*>(P::alloc_bytes((size_t) (kRows * cap) * sizeof(int32_t)));
+    void* st = P::stream();
+    std::printf("   cells rows | a row a launch |  one launch |  the top-k   (us a layer, best of %d)\n", rounds);
+    for (const int64_t n_kv : {(int64_t) 8192, (int64_t) 32768, (int64_t) 81920, (int64_t) 131072, (int64_t) 262000}) {
+        for (const int nq : {1, 2, 3, 4, 5, 8}) {
+            std::vector<int32_t> steps((size_t) nq * kStepCount);
+            for (int qi = 0; qi < nq; ++qi) {
+                steps[(size_t) qi * kStepCount + kStepPos] = (int32_t) (n_kv + qi - 1);
+                steps[(size_t) qi * kStepCount + kStepNKv] = (int32_t) (n_kv + qi);
+                steps[(size_t) qi * kStepCount + kStepNBid] = (int32_t) ((n_kv + qi) / R);
+                steps[(size_t) qi * kStepCount + kStepWidth] = (int32_t) qsa_selection_width(n_kv + qi, s);
+            }
+            const int32_t* d_steps = up(steps);
+            const auto one = [&](int l) {
+                qsa_block_scores(pooled[(size_t) l], d_dead, d_q, d_steps, nq, max_blocks, s, d_scores, st);
+            };
+            const auto rows = [&](int l) {
+                qsa_block_scores_rows(pooled[(size_t) l], d_dead, d_q, d_steps, nq, max_blocks, s, d_scores, st);
+            };
+            const auto topk = [&](int) { qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, d_ids, st); };
+            double best[3] = {1e9, 1e9, 1e9};
+            const auto timed = [&](double& b, const auto& launch) {
+                const auto t0 = clock::now();
+                for (int rep = 0; rep < 5; ++rep)
+                    for (int l = 0; l < kLayers; ++l) launch(l);
+                P::sync();
+                b = std::min(b, std::chrono::duration<double, std::micro>(clock::now() - t0).count() / (5 * kLayers));
+            };
+            for (int r = 0; r < rounds; ++r) {
+                timed(best[0], one);
+                timed(best[1], rows);
+                timed(best[2], topk);
+            }
+            std::printf("%8lld %4d | %14.1f | %11.1f | %10.1f\n", (long long) n_kv, nq, best[0], best[1], best[2]);
+            std::fflush(stdout);
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace strata::kernels;
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0)
+        return bench(argc > 2 ? (int) std::strtol(argv[2], nullptr, 10) : 5);
     std::mt19937 rng(2051);  // NOLINT(bugprone-random-generator-seed): reproducible fixtures.
     std::normal_distribution<float> gauss(0.0f, 1.0f);
     const QsaShapes s = qsa_real_shapes();

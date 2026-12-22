@@ -1578,12 +1578,13 @@ ResidentPlan resident_plan_args(const int32_t* ids, int n, int k, const int32_t*
             ser_t, mir, usage};
 }
 
-// XeStrata-890M: the router's top-10 of n_tok tokens (router.cpp's top10_token, one sub-group a token) and their plan
+// XeStrata-890M: the router's top K (10, or Qwen4's 8) of n_tok tokens (router.cpp's top10_token, one sub-group a
+// token) and their plan
 // in one work-group: the first n_tok sub-groups write ids and w, and behind a barrier the group builds the plan from
 // them as resident_plan does.  WG: whole sub-groups for the tokens (128 work-items for up to 4, 256 for up to 8).
 // With q_n8 > 0 the launch has more work-groups, which write the experts' q8_1 image of q_x (q_n8 * 8 values, rows of
 // whole 256s) to q_y: the canon rule's work-items (q8_1_rows_item.hpp; quantize_q8_1's Q81Rule::Canon).
-template <int WG, int NPL, class Plan>
+template <int WG, int NPL, int K, class Plan>
 sycl::event launch_resident_plan_top10(sycl::queue& q, const float* logits, int32_t* ids, float* w, int n_tok,
                                        const Plan& a, const float* q_x, long long q_n8, uint8_t* q_y) {
     const size_t q_groups = q_n8 > 0 ? (size_t) ((q_n8 + WG - 1) / WG) : 0;
@@ -1600,9 +1601,8 @@ sycl::event launch_resident_plan_top10(sycl::queue& q, const float* logits, int3
             const sycl::sub_group sg = it.get_sub_group();
             const int tk = (int) sg.get_group_linear_id();
             if (tk < n_tok)
-                router_detail::top10_token<NPL>(sg, logits + (size_t) tk * NPL * 32, ids + (size_t) tk * 10, w + (size_t) tk * 10,
-                                                nullptr,
-                                                nullptr);
+                router_detail::top10_token<NPL>(sg, logits + (size_t) tk * NPL * 32, ids + (size_t) tk * K,
+                                                w + (size_t) tk * K, nullptr, nullptr, NPL * 32, K);
             sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
             sycl::group_barrier(it.get_group());
             sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
@@ -1688,29 +1688,33 @@ void resident_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_e
 }
 
 bool resident_plan_top10_takes(int n_tok, int n_expert, int k) {
-    return n_tok >= 1 && n_tok <= 8 && k == 10 && (n_expert == 512 || n_expert == 256);
+    return n_tok >= 1 && n_tok <= 8 && (k == 10 || k == 8) && (n_expert == 512 || n_expert == 256);
 }
 
-void resident_plan_top10(const float* logits, int32_t* ids, float* w, int n_tok, const int32_t* res, int n_expert,
-                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* pl,
+void resident_plan_top10(const float* logits, int32_t* ids, float* w, int n_tok, int k, const int32_t* res,
+                         int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* pl,
                          long long capx, uint32_t* skip, uint32_t ring, void* stream, int keep, int ser_kmin,
                          float ser_t, const float* q_x, int64_t q_rows, int64_t q_cols, void* q_y,
                          const ResidentTail* tail) {
-    if (!resident_plan_top10_takes(n_tok, n_expert, 10) || logits == nullptr || ids == nullptr || w == nullptr)
-        throw std::invalid_argument("resident_plan_top10: 1..8 tokens, 256 or 512 experts, top 10");
+    if (!resident_plan_top10_takes(n_tok, n_expert, k) || logits == nullptr || ids == nullptr || w == nullptr)
+        throw std::invalid_argument("resident_plan_top10: 1..8 tokens, 256 or 512 experts, top 8 or 10");
     const long long q_n8 = q_x != nullptr ? (long long) q_rows * q_cols / 8 : 0;
     if (q_n8 > 0 && (q_cols % 256 != 0 || q_y == nullptr))
         throw std::invalid_argument("resident_plan_top10: the q8_1 image takes rows of whole 256s");
     uint8_t* const qy = static_cast<uint8_t*>(q_y);
-    const ResidentPlan plan = resident_plan_args(ids, n_tok * 10, 10, res, n_expert, cache_base, slot_off, blob, pl,
+    const ResidentPlan plan = resident_plan_args(ids, n_tok * k, k, res, n_expert, cache_base, slot_off, blob, pl,
                                                  capx, skip, ring, keep, w, ser_kmin, ser_t);
     auto& q = Q(stream);
-    const auto sized = [&](const auto& a) {
+    const auto of_k = [&](auto kc, const auto& a) {
+        constexpr int K = decltype(kc)::value;
         return n_expert == 512
-            ? (n_tok <= 4 ? launch_resident_plan_top10<128, 16>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy)
-                          : launch_resident_plan_top10<256, 16>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy))
-            : (n_tok <= 4 ? launch_resident_plan_top10<128, 8>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy)
-                          : launch_resident_plan_top10<256, 8>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy));
+            ? (n_tok <= 4 ? launch_resident_plan_top10<128, 16, K>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy)
+                          : launch_resident_plan_top10<256, 16, K>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy))
+            : (n_tok <= 4 ? launch_resident_plan_top10<128, 8, K>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy)
+                          : launch_resident_plan_top10<256, 8, K>(q, logits, ids, w, n_tok, a, q_x, q_n8, qy));
+    };
+    const auto sized = [&](const auto& a) {
+        return k == 8 ? of_k(std::integral_constant<int, 8>{}, a) : of_k(std::integral_constant<int, 10>{}, a);
     };
     const auto e = tail != nullptr ? sized(ResidentPlanTail{plan, *tail}) : sized(plan);
     done(stream, e, "resident_plan_top10");

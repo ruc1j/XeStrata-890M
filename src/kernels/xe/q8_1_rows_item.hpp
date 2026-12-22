@@ -10,6 +10,7 @@
 
 #include "strata/kernels/canon_math.hpp"
 #include "strata/kernels/q8_act.hpp"
+#include "strata/kernels/xe_shuffle.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -28,9 +29,10 @@ inline void q8_1_rows_item(const sycl::sub_group& sg, long long j, long long n8,
         a = sycl::fmax(a, sycl::fabs(v[q]));
         sum += v[q];
     }
-    const float amax = sycl::reduce_over_group(sg, a, sycl::maximum<float>());   // 32 lanes: 256 values
-    sum += sycl::permute_group_by_xor(sg, sum, 1);
-    sum += sycl::permute_group_by_xor(sg, sum, 2);
+    float amax = a;   // over the 32 lanes: 256 values (no lane's is a NaN: fmax from 0 leaves them out)
+    for (unsigned o = 16; o > 0; o >>= 1) amax = sycl::fmax(amax, strata_shfl_xor(sg, amax, o));
+    sum += strata_shfl_xor(sg, sum, 1);
+    sum += strata_shfl_xor(sg, sum, 2);
     if (!in) return;
     const float d = canon::q8_scale(amax), id = canon::q8_inv(d);
     const long long ib = j / 4, o = 8 * (j % 4);

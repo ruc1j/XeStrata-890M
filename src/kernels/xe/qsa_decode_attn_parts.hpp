@@ -92,13 +92,13 @@ inline float warp_max(const sycl::sub_group& sg, float v) {
 template <int SG>
 [[maybe_unused]] inline float warp_sum_sg(const sycl::sub_group& sg, float v) {
 #pragma unroll
-    for (int o = SG / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+    for (int o = SG / 2; o > 0; o >>= 1) v += strata_shfl_xor(sg, v, o);
     return v;
 }
 template <int SG>
 [[maybe_unused]] inline float warp_max_sg(const sycl::sub_group& sg, float v) {
 #pragma unroll
-    for (int o = SG / 2; o > 0; o >>= 1) v = sycl::fmax(v, sycl::permute_group_by_xor(sg, v, o));
+    for (int o = SG / 2; o > 0; o >>= 1) v = sycl::fmax(v, strata_shfl_xor(sg, v, o));
     return v;
 }
 inline float h2f(uint16_t bits) { return (float) sycl::bit_cast<sycl::half>(bits); }
@@ -150,21 +150,21 @@ template <int SG>
 [[maybe_unused]] inline float reduce4_sg(const sycl::sub_group& sg, float p0, float p1, float p2, float p3, int lane) {
     if constexpr (SG == 32) {
         const bool hi16 = (lane & 16) != 0;
-        const float r2_0 = (hi16 ? p2 : p0) + sycl::permute_group_by_xor(sg, hi16 ? p0 : p2, 16);
-        const float r2_1 = (hi16 ? p3 : p1) + sycl::permute_group_by_xor(sg, hi16 ? p1 : p3, 16);
+        const float r2_0 = (hi16 ? p2 : p0) + strata_shfl_xor(sg, hi16 ? p0 : p2, 16);
+        const float r2_1 = (hi16 ? p3 : p1) + strata_shfl_xor(sg, hi16 ? p1 : p3, 16);
         const bool hi8 = (lane & 8) != 0;
-        float r = (hi8 ? r2_1 : r2_0) + sycl::permute_group_by_xor(sg, hi8 ? r2_0 : r2_1, 8);
-        r += sycl::permute_group_by_xor(sg, r, 4);
-        r += sycl::permute_group_by_xor(sg, r, 2);
-        return r + sycl::permute_group_by_xor(sg, r, 1);
+        float r = (hi8 ? r2_1 : r2_0) + strata_shfl_xor(sg, hi8 ? r2_0 : r2_1, 8);
+        r += strata_shfl_xor(sg, r, 4);
+        r += strata_shfl_xor(sg, r, 2);
+        return r + strata_shfl_xor(sg, r, 1);
     } else {
         const bool hi8 = (lane & 8) != 0;
-        const float r2_0 = (hi8 ? p2 : p0) + sycl::permute_group_by_xor(sg, hi8 ? p0 : p2, 8);
-        const float r2_1 = (hi8 ? p3 : p1) + sycl::permute_group_by_xor(sg, hi8 ? p1 : p3, 8);
+        const float r2_0 = (hi8 ? p2 : p0) + strata_shfl_xor(sg, hi8 ? p0 : p2, 8);
+        const float r2_1 = (hi8 ? p3 : p1) + strata_shfl_xor(sg, hi8 ? p1 : p3, 8);
         const bool hi4 = (lane & 4) != 0;
-        float r = (hi4 ? r2_1 : r2_0) + sycl::permute_group_by_xor(sg, hi4 ? r2_0 : r2_1, 4);
-        r += sycl::permute_group_by_xor(sg, r, 2);
-        return r + sycl::permute_group_by_xor(sg, r, 1);
+        float r = (hi4 ? r2_1 : r2_0) + strata_shfl_xor(sg, hi4 ? r2_0 : r2_1, 4);
+        r += strata_shfl_xor(sg, r, 2);
+        return r + strata_shfl_xor(sg, r, 1);
     }
 }
 template <int SG>
@@ -1923,20 +1923,20 @@ struct ChunkMqNvKernel {
                         sc = sum * scale_log2;
                     }
                     float mx = sc;
-                    mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, 8));
-                    mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, 4));
-                    mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, 2));
-                    mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, 1));
+                    mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, 8));
+                    mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, 4));
+                    mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, 2));
+                    mx = sycl::fmax(mx, strata_shfl_xor(sg, mx, 1));
                     const float rm = srm[r];
                     const float m2 = sycl::fmax(rm, mx);
                     const float alpha_s = (rm == -FLT_MAX || m2 == -FLT_MAX) ? 0.0f : ex2_ftz_attn(rm - m2);
                     const float e = (valid && mx != -FLT_MAX) ? ex2_ftz_attn(sc - m2) : 0.0f;
                     s_p_raw[(size_t) r * KV_CH + col] = sycl::half(e);
                     float l_sub = e;
-                    l_sub += sycl::permute_group_by_xor(sg, l_sub, 8);
-                    l_sub += sycl::permute_group_by_xor(sg, l_sub, 4);
-                    l_sub += sycl::permute_group_by_xor(sg, l_sub, 2);
-                    l_sub += sycl::permute_group_by_xor(sg, l_sub, 1);
+                    l_sub += strata_shfl_xor(sg, l_sub, 8);
+                    l_sub += strata_shfl_xor(sg, l_sub, 4);
+                    l_sub += strata_shfl_xor(sg, l_sub, 2);
+                    l_sub += strata_shfl_xor(sg, l_sub, 1);
                     if (col == 0) {
                         srm[r] = m2;
                         srl[r] = srl[r] * alpha_s + l_sub;
@@ -2428,10 +2428,10 @@ struct ChunkMqNvFastKernel {
                 x0 = sycl::fmax(x0, sycl::fmax(s[j][0], s[j][1]));
                 x1 = sycl::fmax(x1, sycl::fmax(s[j][2], s[j][3]));
             }
-            x0 = sycl::fmax(x0, sycl::permute_group_by_xor(sg, x0, 1));
-            x0 = sycl::fmax(x0, sycl::permute_group_by_xor(sg, x0, 2));
-            x1 = sycl::fmax(x1, sycl::permute_group_by_xor(sg, x1, 1));
-            x1 = sycl::fmax(x1, sycl::permute_group_by_xor(sg, x1, 2));
+            x0 = sycl::fmax(x0, strata_shfl_xor(sg, x0, 1));
+            x0 = sycl::fmax(x0, strata_shfl_xor(sg, x0, 2));
+            x1 = sycl::fmax(x1, strata_shfl_xor(sg, x1, 1));
+            x1 = sycl::fmax(x1, strata_shfl_xor(sg, x1, 2));
             const float m0_new = sycl::fmax(m0, x0);
             const float m1_new = sycl::fmax(m1, x1);
             const float c0 = (m0 == -FLT_MAX || m0_new == -FLT_MAX) ? 0.0f : ex2_ftz_attn(m0 - m0_new);
@@ -2448,10 +2448,10 @@ struct ChunkMqNvFastKernel {
                 r0s += s[j][0] + s[j][1];
                 r1s += s[j][2] + s[j][3];
             }
-            r0s += sycl::permute_group_by_xor(sg, r0s, 1);
-            r0s += sycl::permute_group_by_xor(sg, r0s, 2);
-            r1s += sycl::permute_group_by_xor(sg, r1s, 1);
-            r1s += sycl::permute_group_by_xor(sg, r1s, 2);
+            r0s += strata_shfl_xor(sg, r0s, 1);
+            r0s += strata_shfl_xor(sg, r0s, 2);
+            r1s += strata_shfl_xor(sg, r1s, 1);
+            r1s += strata_shfl_xor(sg, r1s, 2);
             l0 = l0 * c0 + r0s;
             l1 = l1 * c1 + r1s;
             if (sycl::any_of_group(sg, c0 != 1.0f || c1 != 1.0f)) {

@@ -11,9 +11,9 @@
 // and the skip word (ring when the plan was built; 0 and the plan untouched when an expert was not resident).
 // Every word of the plan the host pool would read is compared with memcmp. GPU, synthetic, no model.
 //
-// XeStrata-890M: resident_plan_top10 (the router's top-10 and the plan in one launch) against the two launches it
-// replaces, native_router_top10_multi and resident_plan: the ids, the weights, the whole plan and the skip word, for
-// windows of 1..8 tokens of 512 and of 256 experts, the tokens' logits near each other (shared experts) or apart.
+// XeStrata-890M: resident_plan_top10 (the router's top k and the plan in one launch) against the two launches it
+// replaces, router_top10 and resident_plan: the ids, the weights, the whole plan and the skip word, for windows of 1..8
+// tokens of 512 and of 256 experts, top 10 and top 8, the tokens' logits near each other (shared experts) or apart.
 // The same launch with the experts' q8_1 image as more work-groups: quantize_q8_1 (Q81Rule::Canon)'s bytes, for rows
 // of 2560 values with a zero row and with a row that has infinities and a NaN among them.
 //
@@ -22,6 +22,7 @@
 // the device's division need not round as the host's), the left-out picks' negated weights and the counters.
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -33,6 +34,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -160,7 +162,7 @@ int main() {
         auto* d_qa = dalloc<uint8_t>(q_bytes);
         auto* d_qb = dalloc<uint8_t>(q_bytes);
         std::normal_distribution<float> g(0.0f, 1.0f);
-        for (const int ne : {512, 256}) {
+        for (const auto [ne, kk] : {std::pair{512, 10}, std::pair{256, 10}, std::pair{256, 8}, std::pair{512, 8}}) {
             for (int n_tok = 1; n_tok <= 8; ++n_tok) {
                 for (int variant = 0; variant < 6; ++variant) {
                     // variant 0..2: the tokens share most of their experts (noise on one row); 3..5: independent rows
@@ -170,7 +172,7 @@ int main() {
                         for (int e = 0; e < ne; ++e)
                             logits[(size_t) t * ne + e] = variant < 3 ? row[(size_t) e] + 0.3f * (float) variant * g(rng)
                                                                       : 3.0f * g(rng);
-                    const int n = n_tok * K;
+                    const int n = n_tok * kk;
                     const bool use_off = (n_tok + variant) % 2 == 1;
                     P::copy_bytes_in(d_logits, logits.data(), logits.size() * 4);
                     std::vector<int32_t> ids_a(n), ids_b(n), plan_a(plan_words), plan_b(plan_words);
@@ -195,8 +197,8 @@ int main() {
                     // the two launches
                     P::copy_bytes_in(d_plan, fill.data(), plan_words * 4);
                     P::copy_bytes_in(d_skip, &zero, 4);
-                    k::native_router_top10_multi(d_logits, d_ids, d_w, n_tok, st, ne);
-                    k::resident_plan(d_ids, n, K, d_res, ne, cache_base, use_off ? d_off : nullptr, blob, d_plan, capx,
+                    k::router_top10(d_logits, n_tok, ne, kk, d_ids, d_w, st);
+                    k::resident_plan(d_ids, n, kk, d_res, ne, cache_base, use_off ? d_off : nullptr, blob, d_plan, capx,
                                      d_skip, 9u, st, 0, d_w);
                     P::sync();
                     P::copy_bytes_out(ids_a.data(), d_ids, (size_t) n * 4);
@@ -211,20 +213,20 @@ int main() {
                     P::copy_bytes_in(d_skip, &zero, 4);
                     // (every other case also writes the q8_1 image)
                     const bool with_q = (n_tok + variant) % 2 == 0 || variant == 1 || variant == 2;
-                    k::resident_plan_top10(d_logits, d_ids, d_w, n_tok, d_res, ne, cache_base, use_off ? d_off : nullptr,
-                                           blob, d_plan, capx, d_skip, 9u, st, 0, 0, 0.0f, with_q ? d_qx : nullptr,
+                    k::resident_plan_top10(d_logits, d_ids, d_w, n_tok, kk, d_res, ne, cache_base,
+                                           use_off ? d_off : nullptr, blob, d_plan, capx, d_skip, 9u, st, 0, 0, 0.0f, with_q ? d_qx : nullptr,
                                            n_tok, QN, d_qb);
                     P::sync();
                     P::copy_bytes_out(q_a.data(), d_qa, qn);
                     P::copy_bytes_out(q_b.data(), d_qb, qn);
                     if (with_q && q_a != q_b) {
-                        std::printf("    *** %d experts, %d tokens, variant %d: the q8_1 image differs from "
-                                    "quantize_q8_1 (Canon)'s ***\n", ne, n_tok, variant);
+                        std::printf("    *** %d experts, top %d, %d tokens, variant %d: the q8_1 image differs from "
+                                    "quantize_q8_1 (Canon)'s ***\n", ne, kk, n_tok, variant);
                         ++bad;
                     }
                     if (!with_q && std::memcmp(q_b.data(), qjunk.data(), qn) != 0) {
-                        std::printf("    *** %d experts, %d tokens, variant %d: the launch without the image wrote "
-                                    "it ***\n", ne, n_tok, variant);
+                        std::printf("    *** %d experts, top %d, %d tokens, variant %d: the launch without the image "
+                                    "wrote it ***\n", ne, kk, n_tok, variant);
                         ++bad;
                     }
                     P::copy_bytes_out(ids_b.data(), d_ids, (size_t) n * 4);
@@ -235,8 +237,8 @@ int main() {
                                     std::memcmp(w_a.data(), w_b.data(), (size_t) n * 4) == 0 && plan_a == plan_b;
                     ++cases;
                     if (!ok) {
-                        std::printf("    *** %d experts, %d tokens, variant %d: the one launch differs from the two "
-                                    "(skip %u / %u) ***\n", ne, n_tok, variant, skip_a, skip_b);
+                        std::printf("    *** %d experts, top %d, %d tokens, variant %d: the one launch differs from the "
+                                    "two (skip %u / %u) ***\n", ne, kk, n_tok, variant, skip_a, skip_b);
                         ++bad;
                     }
                 }
@@ -255,8 +257,8 @@ int main() {
         P::copy_bytes_in(d_plan, fill.data(), plan_words * 4);
         const uint32_t nine = 9;
         P::copy_bytes_in(d_skip, &nine, 4);
-        k::resident_plan_top10(d_logits, d_ids, d_w, 3, d_res, NE, cache_base, nullptr, blob, d_plan, capx, d_skip, 9u,
-                               st);
+        k::resident_plan_top10(d_logits, d_ids, d_w, 3, K, d_res, NE, cache_base, nullptr, blob, d_plan, capx, d_skip,
+                               9u, st);
         P::sync();
         P::copy_bytes_out(ids_b.data(), d_ids, (size_t) 30 * 4);
         P::copy_bytes_out(plan.data(), d_plan, plan_words * 4);
@@ -344,8 +346,8 @@ int main() {
                         k::resident_plan(d_ids, n, K, d_res, NE, cache_base, nullptr, blob, d_plan, capx, d_skip, 5u, st,
                                          0, d_w, 0, 0.0f, &tail);
                     } else {
-                        k::resident_plan_top10(d_logits, d_ids, d_w, n_tok, d_res, NE, cache_base, nullptr, blob, d_plan,
-                                               capx, d_skip, 5u, st, 0, 0, 0.0f, nullptr, 0, 0, nullptr, &tail);
+                        k::resident_plan_top10(d_logits, d_ids, d_w, n_tok, K, d_res, NE, cache_base, nullptr, blob,
+                                               d_plan, capx, d_skip, 5u, st, 0, 0, 0.0f, nullptr, 0, 0, nullptr, &tail);
                     }
                     P::sync();
                     std::vector<int32_t> plan(plan_words);

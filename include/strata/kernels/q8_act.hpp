@@ -266,8 +266,8 @@ inline void q8_1_block16(const sycl::sub_group& sg, const float x0, const float 
     float s = x0 + x1;
 #pragma unroll
     for (int o = 8; o > 0; o >>= 1) {
-        a = sycl::fmax(a, sycl::permute_group_by_xor(sg, a, o));
-        s += sycl::permute_group_by_xor(sg, s, o);
+        a = sycl::fmax(a, strata_shfl_xor(sg, a, o));
+        s += strata_shfl_xor(sg, s, o);
     }
     const float d = Rule::scale(a);
     const float id = Rule::inv(d);

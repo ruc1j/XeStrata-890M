@@ -795,11 +795,11 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
 template<int SG>
 inline float mmvq_sg_sum(sycl::sub_group sg, float v) {
     static_assert(SG == 16 || SG == 32, "mmvq sub-group width");
-    if constexpr (SG == 32) v += sycl::permute_group_by_xor(sg, v, 16u);
-    v += sycl::permute_group_by_xor(sg, v, 8u);
-    v += sycl::permute_group_by_xor(sg, v, 4u);
-    v += sycl::permute_group_by_xor(sg, v, 2u);
-    v += sycl::permute_group_by_xor(sg, v, 1u);
+    if constexpr (SG == 32) v += strata_shfl_xor(sg, v, 16u);
+    v += strata_shfl_xor(sg, v, 8u);
+    v += strata_shfl_xor(sg, v, 4u);
+    v += strata_shfl_xor(sg, v, 2u);
+    v += strata_shfl_xor(sg, v, 1u);
     return v;
 }
 

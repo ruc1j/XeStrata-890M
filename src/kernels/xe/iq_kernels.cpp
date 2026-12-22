@@ -1212,13 +1212,13 @@ inline void seg_dot_canon(const sycl::sub_group& sg, const uint8_t* row, const A
                 float c = 0.0f;
                 int t = 0;
                 if (on) F::S::parts(wd, x.at(e) + xo, iqs, c, t);
-                for (int o = KG / 2; o > 0; o >>= 1) t += sycl::permute_group_by_xor(sg, t, o);
+                for (int o = KG / 2; o > 0; o >>= 1) t += strata_shfl_xor(sg, t, o);
                 if (on) s[e] = canon::fma(c, (float) t, s[e]);
             }
     }
 #pragma unroll
     for (int e = 0; e < NE; ++e) {
-        for (int o = LPR / 2; o >= KG; o >>= 1) s[e] += sycl::permute_group_by_xor(sg, s[e], o);
+        for (int o = LPR / 2; o >= KG; o >>= 1) s[e] += strata_shfl_xor(sg, s[e], o);
         out[e] = s[e];
     }
 }
@@ -1241,7 +1241,7 @@ inline int fx_row_top(const sycl::sub_group& sg, const uint8_t* row, int nb, int
     using F = Fmt<TY>;
     int top = canon::kFxNone;
     for (int b = seg_lane; b < nb; b += LPR) top = sycl::max(top, canon::fx_exp(F::S::block_d(block_at<F>(row, b))));
-    for (int o = LPR / 2; o > 0; o >>= 1) top = sycl::max(top, sycl::permute_group_by_xor(sg, top, o));
+    for (int o = LPR / 2; o > 0; o >>= 1) top = sycl::max(top, strata_shfl_xor(sg, top, o));
     return nb > 0 ? canon::fx_row_top(canon::fx_exp(F::S::block_d(block_at<F>(row, 0))), top) : top;
 }
 // The same where no block's d is past its first block's span (fx_row_top's usual case): the first block's d alone.
@@ -1260,7 +1260,7 @@ inline int fx_act_top(const sycl::sub_group& sg, const block_q8_1* x, int nb_all
     int top = canon::kFxNone;
     for (int b = seg_lane * step; b < n32; b += LPR * step)
         top = sycl::max(top, canon::fx_exp(low_half(x[b].ds)));
-    for (int o = LPR / 2; o > 0; o >>= 1) top = sycl::max(top, sycl::permute_group_by_xor(sg, top, o));
+    for (int o = LPR / 2; o > 0; o >>= 1) top = sycl::max(top, strata_shfl_xor(sg, top, o));
     return canon::fx_row_top(canon::fx_exp(low_half(x[0].ds)), top);   // the activation's part, as the weights'
 }
 // The activation's part where no scale is past its first block's span (fx_first_top's, for the activation)
@@ -1302,7 +1302,7 @@ inline void seg_dot_canon_fx(const sycl::sub_group& sg, const uint8_t* row, cons
                     float c = 0.0f;
                     int t = 0;
                     if (on) F::S::parts(wd, xe, iqs, c, t);
-                    for (int o = KG / 2; o > 0; o >>= 1) t += sycl::permute_group_by_xor(sg, t, o);
+                    for (int o = KG / 2; o > 0; o >>= 1) t += strata_shfl_xor(sg, t, o);
                     const canon::FxPart ap = canon::fx_part(F::S::act_d(xe, iqs));
                     over = over || (on && ap.e > ta[e]);
                     if (on) s[e] += (int64_t) canon::fx_scale(ap, wp, top[e]) * t;
@@ -1318,7 +1318,7 @@ inline void seg_dot_canon_fx(const sycl::sub_group& sg, const uint8_t* row, cons
         sums(fx_row_top<TY, LPR>(sg, row, nb, seg_lane), again);
     }
     for (int e = 0; e < NE; ++e) {
-        for (int o = LPR / 2; o >= KG; o >>= 1) s[e] += sycl::permute_group_by_xor(sg, s[e], o);
+        for (int o = LPR / 2; o >= KG; o >>= 1) s[e] += strata_shfl_xor(sg, s[e], o);
         out[e] = canon::fx_value(s[e], top[e], F::S::kFxLog2);
     }
 }
@@ -3940,7 +3940,7 @@ inline void bih3_direct_row(const sycl::sub_group& sg, const Bih3R1q2Layer& L, c
     const float base = valid ? half_at(bases + (size_t) row * 2) * (1.f / 8192.f) : 0.f;
     for (int e = 0; e < NE; ++e) {
         float v = s[e];
-        for (int o = LPR / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+        for (int o = LPR / 2; o > 0; o >>= 1) v += strata_shfl_xor(sg, v, o);
         out[e] = v * base;
     }
 }
@@ -5326,7 +5326,7 @@ bool native_expert_canon_rows(void* stream) { return !apu_rows(queue_for(stream)
 
 namespace {
 inline float bf16_warp_sum(const sycl::sub_group& sg, float v) {
-    for (int o = 16; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += strata_shfl_xor(sg, v, o);
     return v;
 }
 
