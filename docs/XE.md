@@ -10,14 +10,14 @@ This document records how XeStrata's engine runs on Intel GPUs and how that was 
 How to use it is in the [README](../README.md) and the [details](DETAILS.md); how to build it, what setup does and the packages it needs, in [BUILD](BUILD.md).
 The Japanese version ([XE.ja.md](XE.ja.md)) is the original; this is its translation.
 
-XeStrata xe0.2.36.1-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream
+XeStrata xe0.2.37-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream
 version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an
 upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a
 version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on:
 xe0.1.40.2.1).
 It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this
-fork up to upstream Strata 0.2.36.1 (engine 0.1.88, `5e99cab`)
-(the sections from [Integration through Strata 0.1.88](#integration-through-strata-0188) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
+fork up to upstream Strata 0.2.37 (engine 0.1.89, `7c98495`)
+(the sections from [Integration through Strata 0.1.89](#integration-through-strata-0189) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
 The same SYCL code is compiled with intel/llvm for NVIDIA GPUs as well (the contrib-llvm build, [Build and run](BUILD.md#build-and-run)).
 Upstream's CUDA build is retired and its sources are removed.
 Upstream Strata (`3ce2523`) keeps them, and each Xe source names the CUDA file it ports in a comment.
@@ -404,6 +404,93 @@ Three interleaved rounds (24,576 slots, cooled between runs): the MTP 31.6 / 31.
 The tokens accepted a round are about the MTP's (about 2.5), but the drafter itself takes 7.8 ms a round (mostly the time the 890M's bandwidth needs to read the 5 layers' 0.5 GB of Q4_0 weights), longer than the MTP's about 4 ms, so decode is 6 to 7% slower. Where upstream measured DFlash2 4 to 12% faster than the MTP on AMD HIP, the cards (Strix Halo, the R9700) have 2.5 to 6 times the bandwidth. Issue #23's estimate (2026-10-24: the drafter's weight reads exceed the MTP's 4 ms, +2 to 3% at best) held. The drafter changes only the drafts; the verify decides the answers.
 
 The attention kernel upstream took from Strata-rdna3 (d31256b79) is here as well, opt-in (`STRATA_DF2_ATTN=3`). It stages Q, K and the transposed V as FP16 in local memory and computes S = Q K^T and O += P V on RDNA's matrix instructions (WMMA). Against a float64 reference it differs by 0.2 to 0.4% of the output's RMS (`dflash2_attention_parity`). Three interleaved rounds on the 890M (six chats, greedy, 400 tokens): the drafter went from 7.89 / 7.72 / 7.72 ms to 7.61 / 7.57 / 7.56 ms a round, and decode was 36.23 / 36.96 / 36.92 against 36.75 / 37.01 / 37.01 tok/s. The MTP in the same rounds: 40.81 / 42.27 / 42.02 tok/s. The answers were the MTP's in all three rounds. Most of the drafter's time is reading its weights, so a faster attention does not close the gap to the MTP. The default stays the FP32 kernel.
+
+## Integration through Strata 0.1.89
+
+Upstream's Strata 0.2.37 (engine version 0.1.89, 2026-12-21, 7c98495a3) rebuilds the Qwen4-35B-A3B engine. There are 7
+commits since 0.2.36.1 (merges left out), and nearly all of the change is in one of them (642d27b6a). The list, change
+by change, is `.upstream-0189.md` (the repository root, outside git).
+
+<!-- upstream-name: off -->
+
+For speed, upstream's HIP build was made for gfx1150 and measured interleaved with the fork on the 890M under Linux
+(Qwen4-35B-A3B, SC117's abliterated GSQ-RCO IQ3_XXS, greedy, two runs, tok/s). The table for the 890M on Windows was
+passed in environment variables, and the last column adds the switches that are new in 0.2.37. The fork's column is a
+build from the middle of this work.
+
+| Item | Fork | Upstream (Linux defaults) | Upstream (Windows' 890M table) | Upstream (new switches too) |
+| --- | ---: | ---: | ---: | ---: |
+| decode with MTP | 63.8 / 64.8 | 36.6 / 37.2 | 35.5 / 35.3 | 33.0 / 35.6 |
+| prefill, 3,389 tokens | 829.1 / 829.5 | — | 730.0 / 730.9 | 755.9 / 755.2 |
+| prefill, 14,468 tokens | 789.2 / 790.6 | — | 735.0 / 736.8 | 757.0 / 757.8 |
+
+The fork is faster, so no kernel was taken for speed. These changes were taken.
+
+- The last layer does not compute prompt rows that nothing reads later. Only the MTP drafter reads the last layer's
+  output, and it looks at about the last 32,768 tokens. A chunk that lies wholly before them leaves the last layer once
+  its K/V and index keys are written. The answers are the same. Prefill went from 744 to 754 tok/s over 54,806 tokens,
+  and from 669 to 681 tok/s over the 59,800 tokens read after them (`XESTRATA_PREFILL_TERMINAL_SKIP=0` turns it off).
+- When a greedy request repeated itself and the loop guard applied a penalty, the engine stopped with
+  `penalty_last_n 128 needs a history`. This is fixed.
+- serve (Qwen4 only): when a client returns a tool call the model wrote, its arguments go back into the prompt in the
+  order and spelling the model used (`XESTRATA_TOOL_ARGS_AS_WRITTEN=0` turns it off), so less of a conversation is read
+  again.
+- serve: the text added when the thinking budget runs out now has the form Qwen4's template renders in the next request.
+  This, too, saves reading again.
+- serve: a tool call whose value quotes an unclosed `<function=…>` was lost; it is now read as a call. The piece of a
+  closing tag (`</`) left behind a call no longer reaches the answer.
+- `tools/q4geo_synth.py`: the synthetic models' tensor types now follow the real Qwen4-35B-A3B files (BF16 for the
+  hyper-connections and the PLE values, Q2_0 for the PLE key, F16 for the PLE convolution).
+
+Scoring the QSA index from an INT8 copy was not taken: decode would gain about 3% at 131K tokens of context and 0.7% at
+32K, and the scores become approximate, which changes the answers. Keeping the GDN state in BF16 was not taken either:
+on the 890M it is worth less than 1% of decode.
+
+<!-- upstream-name: on -->
+
+### Short reads, prefill and decode on the 890M (xe0.2.37-1)
+
+Apart from the integration, xe0.2.37-1 makes Qwen4-35B-A3B faster on the 890M. The engine's changes are chosen on an
+integrated GPU on HIP, or on an integrated GPU that holds every expert. Qwen3.8-Flash-Next's paths are unchanged.
+
+The table compares the release before (xe0.2.36.1-1) with this one, measured in turns, each with its own server and
+started with the GPU below 50 °C. decode and prefill are means of three runs, the rest medians of two or more.
+
+| Item | xe0.2.36.1-1 | xe0.2.37-1 |
+| --- | ---: | ---: |
+| decode, greedy, with MTP | 64.1 tok/s | 64.9 tok/s |
+| decode, temperature 0.7, with MTP | 62.5 tok/s | 63.0 tok/s |
+| prefill, 3,389 tokens | 776.6 tok/s | 838.7 tok/s |
+| prefill, 14,468 tokens | 741.5 tok/s | 800.8 tok/s |
+| reading 57 tokens | 504 ms | 339 ms |
+| until the next reply starts (where the 160-token reply before it was read again) | 494 ms | 213 ms |
+
+- Reading a reply again (serve): a model sometimes writes a text in tokens cut differently from the tokenizer's, and
+  in Japanese often. The next request's prompt is made from the text, so it left the engine's tokens in the middle of
+  the reply, and Qwen4, whose state cannot go back to a position, read the whole reply again. The server now remembers
+  the reply in the tokens the model wrote and uses them in the next prompt of the same conversation. This also holds
+  for a reply that was stopped, a saved conversation and a restarted server. The text does not change.
+  `XESTRATA_REPLY_TOKENS_AS_WRITTEN=0` turns it off. It is not used for Qwen3.8-Flash-Next, nor when the config's
+  `model_name` does not tell the model.
+- Short reads: when only some tens of tokens are read, the engine chooses between the verify windows and the batched
+  path, and that choice was corrected. It used to estimate a window's cost from its token count alone, so the 3-token
+  read at the head of each turn made an 8-row window look about twice as expensive as it is. The fixed cost of a window
+  is now estimated apart from the cost of its rows, and the limit used before anything is measured went from 64 to 28
+  tokens. Reads of 36 to 69 tokens take 16 to 37% less time.
+- The prompt chunk: `--prefill auto` reads 4,096 tokens at a time instead of 2,048 ([details](DETAILS.md)).
+- The prompt's streams: from the first layer to the last but one, the hyper-connection streams are held in FP16
+  instead of FP32. The idea is upstream XeStrata's (0b22431da, c897d2958); `gr_upmix`, which reads them on the 890M,
+  got an FP16 form as well. At 4,096 tokens the attention write went from 4.77 to 3.57 ms, the experts' write from
+  6.37 to 5.96 ms and the read from 3.77 to 3.26 ms. The rounding differs, so answers can change;
+  `XESTRATA_PREFILL_R_F16=0` goes back to FP32.
+- Narrow products: products of up to 256 columns and 512 rows, such as the hyper-connection reads and the router, have
+  only a few tiles and used part of the GPU. They are now split along K and computed side by side (256 x 8192 with 128
+  rows: 330 to 122 us).
+- decode: in the verify window, picking the router's top 8 and deciding how to read the experts take one launch
+  (before, only the top-10 form did). Scoring the QSA blocks takes 31 exchanges within a sub-group instead of 160. Both
+  give the same output to the bit.
+- Preparing a long conversation: what each request rebuilt from the whole conversation (the lookup index, the tokens'
+  text, the thinning of the checkpoints) is now brought up to date from what changed since the request before.
 
 ## Integration through Strata 0.1.88
 
