@@ -82,12 +82,18 @@ inline SamplingPhase phase_after_tokens(const PhaseSampling& ps, const Tok* toke
     return p;
 }
 
+inline bool has_penalties(const strata::kernels::SamplerParams& sp) noexcept {
+    return sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f;
+}
+
 /// Largest penalty window needed across all reachable phases of a request so history buffers are always staged
-/// before entering a penalised phase (such as Think-only presence_penalty).
+/// before entering a penalised phase (such as Think-only presence_penalty).  A greedy request's own penalties count
+/// too: the pick is the largest penalised logit, and the loop guard sends such a request after a loop
+/// (repetition_penalty 1.15 at temperature 0).  Without its history the penalty did nothing, and the first window
+/// with a token mask or a bias stopped the engine ("penalty_last_n 128 needs a history").
 inline int max_phase_penalty_last_n(const strata::kernels::SamplerParams& base, const PhaseSampling& ps) noexcept {
-    if (base.greedy || base.temperature <= 0.0f) return 0;
-    const bool base_pen = base.penalty_repeat != 1.0f || base.penalty_freq != 0.0f || base.penalty_present != 0.0f;
-    int max_n = (base_pen && base.penalty_last_n > 0) ? base.penalty_last_n : 0;
+    int max_n = (has_penalties(base) && base.penalty_last_n > 0) ? base.penalty_last_n : 0;
+    if (base.greedy || base.temperature <= 0.0f) return max_n;   // (the phases leave a greedy request as it is)
     if (ps.think_penalty_present > 0.0f) {
         const int think_n = base.penalty_last_n > 0 ? base.penalty_last_n : 64;
         max_n = std::max(max_n, think_n);
@@ -96,12 +102,16 @@ inline int max_phase_penalty_last_n(const strata::kernels::SamplerParams& base, 
 }
 
 /// Effective SamplerParams for `phase` and `grammar_active`.  Greedy requests and requests with neither phase
-/// configuration nor EDT return `base` unchanged so existing runs remain bit-identical.
+/// configuration nor EDT keep `base` so existing runs remain bit-identical; a penalty window without a penalty, which
+/// changes no logit but asks the sampler for a history nobody stages, is dropped from it.
 inline strata::kernels::SamplerParams resolve_phase_sampling(const strata::kernels::SamplerParams& base,
                                                              const PhaseSampling& ps, SamplingPhase phase,
                                                              bool grammar_active, int staged_hist_n = -1) noexcept {
-    if (base.greedy || base.temperature <= 0.0f || (!ps.active() && !base.edt)) return base;
     strata::kernels::SamplerParams sp = base;
+    if (base.greedy || base.temperature <= 0.0f || (!ps.active() && !base.edt)) {
+        if (!has_penalties(base)) sp.penalty_last_n = 0;
+        return sp;
+    }
     if (grammar_active || (ps.active() && phase == SamplingPhase::Tool)) {
         const float target = ps.tool_temperature >= 0.0f ? ps.tool_temperature : (0.25f * base.temperature);
         sp.temperature = std::min(target, base.temperature);
@@ -119,8 +129,7 @@ inline strata::kernels::SamplerParams resolve_phase_sampling(const strata::kerne
         }
         sp.edt = false;
     }
-    const bool has_pen = sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f;
-    if (!has_pen || staged_hist_n == 0 || sp.greedy) sp.penalty_last_n = 0;
+    if (!has_penalties(sp) || staged_hist_n == 0 || sp.greedy) sp.penalty_last_n = 0;
     else if (staged_hist_n > 0 && sp.penalty_last_n > staged_hist_n) sp.penalty_last_n = staged_hist_n;
     return sp;
 }
