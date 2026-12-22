@@ -133,6 +133,34 @@ void unit_tests() {
         check(d.propose(3, out) == 0, "propose after propose_after");
         check(d.propose_after(nullptr, 0, 3, out) == d.propose(3, out), "propose_after with no drafts == propose");
     }
+    {   // assign(): a chat's next prompt keeps the index of the last one, any other prompt builds it anew; either way
+        // the proposals are those of a drafter that read the prompt from the start
+        SuffixDrafter kept(3, 32, 256);
+        uint64_t rng = 0x9E3779B97F4A7C15ull;
+        auto next = [&rng] { rng ^= rng << 13u; rng ^= rng >> 7u; rng ^= rng << 17u; return rng; };
+        std::vector<int64_t> prompt;
+        bool same = true;
+        for (int turn = 0; turn < 400; ++turn) {
+            const int kind = (int) (next() % 4);
+            if (kind == 0) prompt.resize(prompt.size() / 2);          // an edited history
+            else if (kind == 1 && turn % 3 == 0) prompt.clear();      // another chat
+            const size_t more = 1 + next() % 60;
+            for (size_t i = 0; i < more && prompt.size() < 400; ++i) prompt.push_back((int64_t) (next() % 9));
+            kept.assign(prompt.data(), prompt.size());
+            SuffixDrafter fresh(3, 32, 256);
+            for (const int64_t t : prompt) fresh.append((int32_t) t);
+            for (int step = 0; step < 6; ++step) {
+                int32_t a[8] = {}, b[8] = {};
+                const int na = kept.propose(7, a), nb = fresh.propose(7, b);
+                same = same && na == nb && std::memcmp(a, b, sizeof(a)) == 0 && kept.last_match() == fresh.last_match();
+                const auto t = (int32_t) (next() % 9);
+                kept.append(t);
+                fresh.append(t);
+                if (kind == 2 && prompt.size() < 400) prompt.push_back(t);   // the answer comes back in the next prompt
+            }
+        }
+        check(same, "assign() proposes what a fresh drafter proposes");
+    }
     {   // randomized soundness (run under ASan/UBSan in CI-like builds): small vocabularies repeat a lot, tiny tables fill up,
         // propose_after is interleaved; every proposal must be a real earlier continuation of the matched suffix
         uint64_t rng = 0x243F6A8885A308D3ull;

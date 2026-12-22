@@ -38,6 +38,16 @@ public:
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
+    /// The history becomes `tokens` (a request's prompt): as reset() and append(), but the tokens already indexed stay
+    /// when the history is a prefix of them, as in a chat whose next prompt repeats the last one and its answer.
+    template<typename T>
+    void assign(const T* tokens, size_t n) {
+        bool prefix = hist_.size() <= n;
+        for (size_t i = 0; prefix && i < hist_.size(); ++i) prefix = hist_[i] == (int32_t) tokens[i];
+        if (prefix) forget_last();
+        else reset();
+        for (size_t i = hist_.size(); i < n; ++i) append((int32_t) tokens[i]);
+    }
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     int propose(int max_k, int32_t* out);
@@ -64,17 +74,20 @@ public:
 
 private:
     struct Slot {
-        uint64_t key = 0;             // trigram hash + 1 (0 = empty)
+        uint64_t key = 0;             // trigram hash
         uint32_t pos[WAYS] = {};      // end positions, most recent first
         uint8_t n = 0;
+        uint32_t gen = 0;             // the reset() it was written after: an older one's slot is empty
     };
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
+    void forget_last();   // the last proposal and the copy cursor
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
     size_t mask_ = 0;
+    uint32_t gen_ = 1;
     int last_match_ = 0;
     bool last_contiguous_ = false;
     size_t last_source_pos_ = 0;

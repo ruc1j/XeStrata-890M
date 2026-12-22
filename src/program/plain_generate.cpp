@@ -34,6 +34,7 @@
 #include "strata/core/kv_grow_hold.hpp"
 #include "strata/core/conversation_disk.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/live_divergence.hpp"
 #include "strata/core/prefix_cache.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/device.hpp"
@@ -2713,6 +2714,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             from_check = checks[(size_t) live_ck].snap;
             checks[(size_t) live_ck].used = ++check_clock;
         }
+        // (for the log, below: a parked, saved or slot's conversation taken instead has a longer `resume`)
+        const size_t live_len = live.size();
+        const int64_t live_resume = resume;
+        const int64_t left_live_at = live_ck >= 0 ? strata::core::live_divergence(keys, live, resume) : -1;
         // the live conversation set aside before a request that does not continue it overwrites it, as far as the
         // budget, the slots and the RAM let it (the least recently used ones dropped first)
         auto park_live = [&](std::list<ConversationCache::Entry>::iterator keep) {
@@ -3032,6 +3037,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             return 1;
         }
         live_prompt = n;
+        if (left_live_at >= 0 && resume == live_resume)
+            strata::core::log_live_divergence(("xestrata (" + arch + ")").c_str(), (size_t) n, live_len, left_live_at,
+                                              resume);
         std::printf("RESUME %lld\n", (long long) resume);
         std::fflush(stdout);
         model.set_phase_sampling(base_sp, req_ps, cur_phase, grammar.active(), max_pen_n);
@@ -3428,8 +3436,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                    ? opt.draft_conf
                                    : (model.spec().n_expert == 0 ? 0.0 : strata::spec::df2_default_conf(model.slots()));
         if (spec && !done_after_first && sfx_active) {
-            sfx.reset();
-            sfx.append(ids.data(), ids.size());
+            sfx.assign(ids.data(), ids.size());
             sfx.append(next);
         }
         if (spec && !done_after_first && ngram_on) {

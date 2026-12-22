@@ -65,6 +65,7 @@
 #include "strata/core/script_guard.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/live_divergence.hpp"
 #include "strata/core/park_pool_policy.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -15741,6 +15742,10 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            // (for the log, below: a parked, saved or slot's conversation taken instead has a longer `resume`)
+            const int64_t live_len = (int64_t) live.size(), live_resume = resume;
+            const int64_t left_live_at =
+                o.prompt_cache > 0 && live_ok && !from_live ? strata::core::live_divergence(ids, live, resume) : -1;
             // the next turn of the live conversation itself: it resumes at that conversation's last checkpoint, past
             // which the session holds only the last reply as the client no longer sends it (its thinking dropped from
             // the history) or a reply it asks again
@@ -16236,6 +16241,8 @@ int main(int argc, char** argv) {
                 part_at.clear();
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
+            if (left_live_at >= 0 && resume == live_resume)
+                strata::core::log_live_divergence("xestrata serve", (size_t) n, (size_t) live_len, left_live_at, resume);
             std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
             strata::core::progress_at("reading the prompt, from token", read_from);
             std::fflush(stdout);
@@ -17103,10 +17110,7 @@ int main(int argc, char** argv) {
             const bool copy_edit_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
                                       strata::spec::CopyEditDrafter::edit_copy_enabled();
             strata::spec::WideCopyController wide_ctrl(wide_calib, S);
-            if (sfx_on) {
-                sfx.reset();
-                for (int64_t t : ids) sfx.append((int32_t) t);
-            }
+            if (sfx_on) sfx.assign(ids.data(), ids.size());
             if (ngram_on) {
                 ngram_chain.reset();
                 for (int64_t t : ids) ngram_chain.append((int32_t) t);

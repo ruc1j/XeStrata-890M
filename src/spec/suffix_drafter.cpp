@@ -29,7 +29,15 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 
 void SuffixDrafter::reset() {
     hist_.clear();
-    std::fill(table_.begin(), table_.end(), Slot{});
+    // the slots of the generations before are empty: the table (48 MiB at the default capacity) is not written
+    if (++gen_ == 0) {
+        std::fill(table_.begin(), table_.end(), Slot{});
+        gen_ = 1;
+    }
+    forget_last();
+}
+
+void SuffixDrafter::forget_last() {
     last_match_ = 0;
     last_contiguous_ = false;
     last_source_pos_ = 0;
@@ -46,12 +54,14 @@ uint64_t SuffixDrafter::key_at(size_t end) const {
 SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
     for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
         Slot& s = table_[i];
-        if (s.key == key) return &s;
-        if (s.key == 0) {
+        if (s.gen != gen_) {
             if (!insert) return nullptr;
+            s = Slot{};
             s.key = key;
+            s.gen = gen_;
             return &s;
         }
+        if (s.key == key) return &s;
     }
     return nullptr;                                         // table full: the history outgrew its capacity
 }
