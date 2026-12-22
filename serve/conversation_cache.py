@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import heapq
 import os
 import stat
 import threading
@@ -20,6 +21,7 @@ import time
 from typing import Any, Callable, NamedTuple
 
 from serve import envvars
+from serve.session_tokens import recall_session
 
 
 # ------------------------------------------------------------------ #17: mid-prompt edit checkpoint reuse
@@ -97,15 +99,40 @@ def longest_common_prefix(a: list[int], b: list[int], limit: int | None = None) 
         return 0
     if a[:n] == b[:n]:
         return n
-    # Binary search for the first mismatch: O(log n) slice comparisons (C-level list equality in CPython)
+    # Binary search for the first mismatch: O(log n) slice comparisons (C-level list equality in CPython), each of the
+    # part not yet known to match alone, so a long prompt is read about twice and not log n times
     lo, hi = 0, n
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if a[:mid] == b[:mid]:
+        if a[lo:mid] == b[lo:mid]:
             lo = mid
         else:
             hi = mid - 1
     return lo
+
+
+class IdText:
+    """A prompt's ids as the engine's text line has them ("12,345,..."), keeping the last prompt's text in blocks: a
+    conversation's next turn repeats all but its end, and the whole of 250K ids takes some 30 ms to write out again."""
+
+    BLOCK = 4096
+
+    def __init__(self) -> None:
+        self._blocks: list[tuple[list[int], str]] = []
+
+    def join(self, ids: list[int]) -> str:
+        """`",".join(str(int(t)) for t in ids)`; a bad id raises as that does."""
+        ids = list(ids)
+        blocks = [ids[i:i + self.BLOCK] for i in range(0, len(ids), self.BLOCK)]
+        kept = self._blocks   # (a request on another thread: each works on the list it read, the last one stays)
+        out = []
+        for i, block in enumerate(blocks):
+            if i < len(kept) and kept[i][0] == block:
+                out.append(kept[i])
+            else:
+                out.append((block, ",".join([str(int(t)) for t in block])))
+        self._blocks = out
+        return ",".join([text for _, text in out])
 
 
 def turn_boundaries(ids: list[int], turn_id: int, limit: int | None = None) -> list[int]:
@@ -113,7 +140,15 @@ def turn_boundaries(ids: list[int], turn_id: int, limit: int | None = None) -> l
     if turn_id < 0 or not ids:
         return []
     hi = len(ids) if limit is None else min(len(ids), max(0, limit))
-    return [i for i in range(1, hi) if ids[i] == turn_id]
+    out: list[int] = []
+    i = 0
+    while i + 1 < hi:
+        try:
+            i = ids.index(turn_id, i + 1, hi)   # (the list's own search: a loop over the ids is several times slower)
+        except ValueError:
+            break
+        out.append(i)
+    return out
 
 
 def spread_prune(points: list[int], cap: int, pinned: set[int] | None = None) -> list[int]:
@@ -123,25 +158,39 @@ def spread_prune(points: list[int], cap: int, pinned: set[int] | None = None) ->
     if cap <= 0 or len(pts) <= cap:
         return pts
     pin = pinned or set()
-    while len(pts) > cap:
-        if len(pts) < 3 or cap < 2:
-            pts.pop(0)
-            continue
+    if cap < 2:
+        return pts[-cap:]
+    # The victim is the point whose removal leaves the smallest gap for its distance from the newest (the lowest of
+    # equal ones).  A removal changes its two neighbours' gaps alone, so the gaps wait in a heap: a gap a neighbour's
+    # removal replaced is told by its number in `gap_of`.
+    before = {p: pts[i - 1] for i, p in enumerate(pts) if i > 0}
+    after = {p: pts[i + 1] for i, p in enumerate(pts[:-1])}
+    newest = pts[-1]
+    gap_of: dict[int, float] = {}
+
+    def gap(p: int) -> float:
+        denom = float(newest - before[p])
+        gap_of[p] = float(after[p] - before[p]) / denom if denom > 0 else 0.0
+        return gap_of[p]
+
+    heap = [(gap(p), p) for p in pts[1:-1] if p not in pin]
+    heapq.heapify(heap)
+    kept = set(pts)
+    while len(kept) > cap:
         victim = -1
-        best_gap = float("inf")
-        newest = pts[-1]
-        for i in range(1, len(pts) - 1):
-            if pts[i] in pin:
-                continue
-            denom = float(newest - pts[i - 1])
-            gap = float(pts[i + 1] - pts[i - 1]) / denom if denom > 0 else 0.0
-            if gap < best_gap:
-                best_gap = gap
-                victim = i
+        while heap and victim < 0:
+            g, p = heapq.heappop(heap)
+            if p in kept and gap_of[p] == g:
+                victim = p
         if victim < 0:
-            victim = 1
-        pts.pop(victim)
-    return pts
+            victim = after[pts[0]]   # every point between is pinned: the lowest of them
+        kept.discard(victim)
+        lo, hi = before[victim], after[victim]
+        after[lo], before[hi] = hi, lo
+        for p in (lo, hi):
+            if p not in (pts[0], newest) and p not in pin:
+                heapq.heappush(heap, (gap(p), p))
+    return sorted(kept)
 
 
 def match_cached_prefix(
@@ -653,6 +702,7 @@ class ConversationCacheExchange:
                 "bytes": r["bytes"],
                 "ms": r["ms"],
             }
+        recall_session(svc, path)
         return 200, {
             "action": "load",
             "filename": filename,

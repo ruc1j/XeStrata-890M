@@ -25,6 +25,7 @@ import struct
 import sys
 import unicodedata
 import threading
+from typing import NamedTuple
 
 import regex
 
@@ -930,6 +931,18 @@ def plain_agree_until(a, b, limit: int) -> int:
     return limit
 
 
+class KeptPrompt(NamedTuple):
+    """One entry of PromptEncoder: a prompt, with the reply that followed it once `remember` had it."""
+    text: str
+    plain: tuple            # the spans whose special tokens are quoted text
+    ids: list[int]
+    ends: list[int]         # where each special token ends in `text`
+    counts: list[int]       # and in `ids`
+    asked: int              # the length of the prompt alone
+    turn: int = -1          # the mark a prompt must share to take this entry's place (-1: any)
+    was: "KeptPrompt | None" = None     # the entry whose place it took, until the reply is there (`forget`)
+
+
 class PromptEncoder:
     """`tok.encode(text, parse_special=True, plain=...)` for chat prompts, reusing the ids of an earlier prompt.
 
@@ -953,52 +966,143 @@ class PromptEncoder:
     entry), so a second client does not evict the first.  `encode(..., store=False)` reads the kept prompts without
     writing one (a token count is not a conversation's turn).  The tokenizer needs `encode_marked` and
     `max_special_len`.
+
+    THE MODEL'S OWN TOKENS (`as_written`).  A model does not always write a text in the tokens the encoder gives it: one
+    word in two pieces instead of one, now and then in English and often in Japanese.  The next turn's prompt, encoded
+    from the text, then leaves the tokens the engine holds inside the last reply, and an engine whose state cannot be
+    rolled back to a position (Qwen4's linear attention) reads the whole reply again.  So `remember` puts the reply, in
+    the tokens the engine holds, into the kept prompt it answered, up to the token that ends the turn; the next prompt
+    takes them from there as it takes the rest, only where its text is the same from the first character on.  A next
+    prompt usually goes on right after that end, with fewer characters than the margin: the margin is not needed after a
+    match no other special token contains (a longer match that starts before its end would contain it).
     """
 
-    def __init__(self, tok, keep: int = 4):
+    def __init__(self, tok, keep: int = 4, as_written: bool = False, stops=()):
         self.tok, self.keep = tok, keep
-        # (text, plain spans, ids, mark ends, mark counts)
-        self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
+        # as_written: every special token's text, those no other one contains, and `stops`, those that end a turn
+        names = {i: t for t, i in (getattr(tok, "special_tokens", None) or {}).items()} if as_written else {}
+        self.names: dict[int, str] = names
+        self.closed = frozenset(i for i, t in names.items() if not any(t != o and t in o for o in names.values()))
+        self.stops = frozenset(stops)
+        self.literal = regex.compile("|".join(map(regex.escape, sorted(names.values(), key=len, reverse=True))) or "$^")
+        self.entries: list[KeptPrompt] = []             # the last used first
         self.lock = threading.Lock()
-        self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
+        self.last_reused = 0                            # characters a kept prompt took from an earlier one (tests)
+
+    def _boundary(self, e: KeptPrompt, same: int) -> int:
+        """The entry's last resume point that a text sharing its first `same` characters has too (-1: none)."""
+        safe = same - (self.tok.max_special_len - 1)
+        k = bisect.bisect_right(e.ends, same) - 1
+        while k >= 0 and e.ends[k] > safe and e.ids[e.counts[k] - 1] not in self.closed:
+            k -= 1
+        return k
 
     def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
         plain = tuple(sorted(plain))
         with self.lock:
             entries = self.entries                      # replaced, never changed in place
-        margin = self.tok.max_special_len - 1
-        src, cut_k = None, -1
+        src: KeptPrompt | None = None
+        cut_k = -1
         for e in entries:
-            same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
-            k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
-            if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
+            k = self._boundary(e, plain_agree_until(e.plain, plain, common_prefix_len(e.text, text)))
+            if k >= 0 and (src is None or e.ends[k] > src.ends[cut_k]):
                 src, cut_k = e, k
         if src is None:
             ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
             ends, counts = [m[0] for m in marks], [m[1] for m in marks]
-            self.last_reused = 0
         else:
-            c, n = src[3][cut_k], src[4][cut_k]
+            c, n = src.ends[cut_k], src.counts[cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
             tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
-            ids = src[2][:n] + tail
-            ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
-            counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
-            self.last_reused = c
+            ids = src.ids[:n] + tail
+            ends = src.ends[:cut_k + 1] + [c + m[0] for m in marks]
+            counts = src.counts[:cut_k + 1] + [n + m[1] for m in marks]
         if not store:
             return ids
+        reused = src.ends[cut_k] if src is not None else 0
+        self.last_reused = reused
         # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
-        # prompts one conversation: only the entry whose text is mostly reused is replaced
-        old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
-        with self.lock:
-            kept = [e for e in self.entries if e is not old][:self.keep - 1]
-            self.entries = [(text, plain, ids, ends, counts)] + kept
+        # prompts one conversation: only the entry whose text is mostly reused is replaced, and one with a reply
+        # (`remember`) only by a prompt that has the turn it answered
+        old = src if src is not None and 2 * reused > src.asked and cut_k >= src.turn else None
+        was = old._replace(was=None) if old is not None and self.names else None
+        self._store(KeptPrompt(text, plain, ids, ends, counts, len(text), was=was), old)
         return list(ids)
 
-    def forget(self, ids: list[int]) -> None:
-        """The prompt with these ids was refused: it is not kept."""
+    def _store(self, entry: KeptPrompt, old: KeptPrompt | None) -> None:
+        """Puts the entry first, in the place of `old`.  When there are too many, the last used goes: with replies in
+        them, first of the entries of the new one's own conversation (a chat whose client asks for a title after each
+        turn leaves one a turn), so that another chat does not lose its replies to them."""
         with self.lock:
-            self.entries = [e for e in self.entries if e[2] != ids]
+            kept = [e for e in self.entries if e is not old]
+            while len(kept) >= self.keep:
+                own = [i for i, e in enumerate(kept)
+                       if 2 * common_prefix_len(e.text, entry.text) > e.asked] if self.names else []
+                del kept[own[-1] if own else -1]
+            self.entries = [entry] + kept
+
+    def remember(self, held: list[int]) -> None:
+        """`held`: the tokens the engine holds after an answer, a prompt's and the reply's as the model wrote it.  The
+        kept prompt they start with goes on with the reply; without one (a saved conversation) they are a new entry."""
+        if not self.names or not held:
+            return
+        held = self._one_pad(held)
+        with self.lock:
+            entries = self.entries
+        old = max((e for e in entries if len(e.ids) <= len(held) and e.ids == held[:len(e.ids)]),
+                  key=lambda e: len(e.ids), default=None)
+        kept = old if old is not None else KeptPrompt("", (), [], [], [], 0)
+        ends, counts = list(kept.ends), list(kept.counts)
+        at, pos = (counts[-1], ends[-1]) if ends else (0, 0)    # the prompt's last stretch goes on in the reply
+        opened, parts = kept.text[pos:], [kept.text[:pos]]
+        spans = [p for p in kept.plain if p[1] <= pos]
+        turn = next((t for t in reversed(held) if t in self.stops), None)
+        ids = held if held[-1] in self.names or turn is None else held + [turn]     # cut by max_tokens: the turn ends
+        while at < len(ids):
+            end = at
+            while end < len(ids) and ids[end] not in self.names:
+                end += 1
+            try:
+                piece = self.tok.decode(ids[at:end], errors="strict")
+            except (UnicodeDecodeError, LookupError):   # cut inside a character: no client can send this text back
+                break
+            if not piece.startswith(opened):            # a tokenizer that changes the text (a normalization)
+                return
+            opened = ""
+            spans += [(pos + m.start(), pos + m.end()) for m in self.literal.finditer(piece)]   # quoted, not written
+            parts.append(piece)
+            pos += len(piece)
+            if end < len(ids):
+                parts.append(self.names[ids[end]])
+                pos += len(parts[-1])
+                ends.append(pos)
+                counts.append(end + 1)
+            at = end + 1
+        ids = ids[:at]
+        if not ends:
+            return
+        # a request that leaves the conversation before the turn this reply answered does not take the entry's place:
+        # that turn is over at the mark after its stop token (GLM's stop token opens the user's turn)
+        turn_k = max((k + 1 for k, n in enumerate(counts[:-1]) if ids[n - 1] in self.stops), default=-1)
+        asked = kept.asked or ends[max(turn_k, 0)]
+        self._store(KeptPrompt("".join(parts), tuple(spans), ids, ends, counts, asked, turn_k), old)
+
+    def _one_pad(self, ids: list[int]) -> list[int]:
+        """The template's one <|image_pad|> of a picture for the run of them the engine reads."""
+        pad, start = (self.tok.special_tokens.get(t) for t in ("<|image_pad|>", "<|vision_start|>"))
+        if pad is None or start is None or pad not in ids:
+            return ids
+        out: list[int] = []
+        for t in ids:
+            if not (t == pad and len(out) > 1 and out[-1] == pad and out[-2] == start):
+                out.append(t)
+        return out
+
+    def forget(self, ids: list[int]) -> None:
+        """The prompt with these ids was refused: it is not kept, and the one whose place it took is back."""
+        with self.lock:
+            back = [e.was if e.ids == ids else e for e in self.entries]
+            self.entries = [e for e in back if e is not None]
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory

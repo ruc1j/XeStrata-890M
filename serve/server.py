@@ -123,6 +123,7 @@ from serve import idle_watch  # noqa: E402
 from serve import disk_watch  # noqa: E402
 from serve import line_process  # noqa: E402
 from serve import conversation_cache  # noqa: E402
+from serve.session_tokens import recall_saved, recall_session  # noqa: E402
 from serve import deep_sleep  # noqa: E402
 from serve import reader_room  # noqa: E402
 from serve import winjob  # noqa: E402
@@ -1462,6 +1463,7 @@ class StrataEngine:
     # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     gpu_busy = None
     last_err: str | None = None          # #997: an ERR that was its last stdout line (death_note says it)
+    id_text: conversation_cache.IdText | None = None   # the last prompt's ids as text (generate)
     _ctl_mode = _RequestOwned()          # the request that has the control lines: solo / batch (see _RequestOwned)
     _ctl_result = _RequestOwned()
     _yielded = _RequestOwned()
@@ -3676,7 +3678,9 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        if getattr(self, "id_text", None) is None:
+            self.id_text = conversation_cache.IdText()
+        line = f"{head} {self.id_text.join(ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
@@ -6332,6 +6336,10 @@ class ByteTokenizer:
         return max(len(s) for s in self.SPECIALS)
 
     @property
+    def special_tokens(self):
+        return {s: 256 + k for k, s in enumerate(self.SPECIALS)}
+
+    @property
     def control_tokens(self):
         return [s for s in self.SPECIALS if s not in self.ALWAYS]
 
@@ -6733,8 +6741,16 @@ class Service:
             # PROMPT_KEEP_MAX (the slots' default, 9999, leaves the count to the engine's RAM budget; a kept prompt
             # is its token list, which grows with the conversation); the encoder's own default without the setting
             slots = conversation_slots(engine)
-            self.prompts = PromptEncoder(tokenizer, keep=min(slots, PROMPT_KEEP_MAX)) \
-                if slots is not None and slots > 0 else PromptEncoder(tokenizer)
+            keep = {"keep": min(slots, PROMPT_KEEP_MAX)} if slots is not None and slots > 0 else {}
+            # a reply comes back in the next prompt in the tokens the model wrote (PromptEncoder.remember): the engine
+            # goes on from where it is.  Not for Qwen3.8-Flash-Next, whose prompts stay as they were (frozen), nor for
+            # a name that does not tell the model (None)
+            as_written = (envvars.get("REPLY_TOKENS_AS_WRITTEN") != "0"
+                          and card_family({"model_name": model_name}, template) not in ("qwen4exp", None))
+            if as_written and slots is None:                # a lazy start: the engine's own default, 9999
+                keep = {"keep": PROMPT_KEEP_MAX}
+            self.prompts = PromptEncoder(tokenizer, as_written=as_written, stops=self.stop_ids, **keep)
+            recall_saved(self.prompts, engine)
 
     # #28: the running server (main) sets it: a request's image URLs are fetched only from public addresses
     public_urls = False
@@ -6860,6 +6876,7 @@ class Service:
         if action == "save":
             return 200, {"id_slot": 0, "filename": filename, "n_saved": r["tokens"], "n_written": r["bytes"],
                          "timings": {"save_ms": r["ms"]}}
+        recall_session(self, path)
         return 200, {"id_slot": 0, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
                      "timings": {"restore_ms": r["ms"]}}
 
@@ -7504,11 +7521,13 @@ class Service:
 
     def _clear_prompt_caches(self) -> None:
         """upstream b7357be0d: an unloaded model keeps no prompt texts and no tokenizer pieces in RAM (the next request
-        encodes its prompt whole; the engine's own conversation cache is not touched)."""
+        encodes its prompt whole; the engine's own conversation cache is not touched).  The conversations it saved on
+        the disk come back in the tokens they were written in, so those are read again (recall_saved)."""
         prompts = getattr(self, "prompts", None)
         if prompts is not None and getattr(prompts, "entries", None) is not None:
             with prompts.lock:
-                prompts.entries.clear()
+                prompts.entries = []
+            recall_saved(prompts, self.engine)
         clear = getattr(getattr(self, "tok", None), "clear_caches", None)
         if callable(clear):
             clear()
@@ -7524,7 +7543,8 @@ class Service:
             if not self.loaded():
                 # POST /unload gives the card back even when the engine already died (#4352)
                 self._release_orphan_encoder()
-                self._clear_prompt_caches()
+                if idle_for is None:                    # (the idle watcher comes here every 30 s: cleared at the unload)
+                    self._clear_prompt_caches()
                 if getattr(self, "deep_sleep", None) is not None:
                     self.deep_sleep.on_unload()
                 return "not loaded"
@@ -8708,10 +8728,10 @@ class Service:
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
                 text = text[:cut]
-            if changed:
-                text, plain = unmark_think_literals(text, self.literals)
-                return self.tok.encode(text, parse_special=True, plain=plain)
-            return self.tok.encode(text, parse_special=True)
+            text, plain = unmark_think_literals(text, self.literals) if changed else (text, ())
+            if self.prompts is not None:                    # the replies in it as the prompt has them (_keep_reply)
+                return self.prompts.encode(text, plain, store=False)
+            return self.tok.encode(text, parse_special=True, plain=plain)
 
         def safe_head_ids(msgs):
             """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request
@@ -8762,6 +8782,11 @@ class Service:
         if path is not None:
             Path(path).unlink(missing_ok=True)
 
+    def _keep_reply(self, held: list) -> None:
+        """The prompt encoder is told what the engine holds after a reply, whole or stopped (PromptEncoder.remember)."""
+        if self.prompts is not None:
+            self.prompts.remember(held)
+
     def _next_pass(self, ids: list, nxt: list, raw_ids: list) -> list:
         """The next pass's prompt after the server wrote into the reply (a thinking budget's wrap-up, the thinking
         closed, a forced call's opening, the loop guard's note): the reply's text encoded whole, as the template
@@ -8769,8 +8794,9 @@ class Service:
         last token and the inserted text can split differently ("  \n" + "\n\n" against "  \n\n\n"): the
         engine's state then is not the prompt the next turn sends, and a recurrent model reads that turn again
         from its checkpoint at the prompt (Mainplane, the chat's segments: 11,269 tokens after one wrap-up).
-        `nxt` as it is where the reply is not exactly `raw_ids` after the prompt (a pass that cut it)."""
-        if nxt[len(ids):] != raw_ids:
+        `nxt` as it is where the reply is not exactly `raw_ids` after the prompt (a pass that cut it), and where the
+        next turn's prompt takes the pieces themselves (_keep_reply): nothing is read again then."""
+        if nxt[len(ids):] != raw_ids or (self.prompts is not None and self.prompts.names):
             return nxt
         return ids + list(self.tok.encode(self.tok.decode(raw_ids), parse_special=True))
 
@@ -9414,6 +9440,7 @@ class Service:
                     if live is not None:
                         live.state = "prompt"
                     prompt, thought, wraps, pass_n = ids, 0, 0, 0  # thought: reasoning tokens; wraps: wrap-ups
+                    seg: list[int] = []                 # this pass's tokens
                     think_fences, think_fence_carry = 0, ""        # --thinking-max-codeblocks counter
                     answer_now_done = False                        # POST /v1/answer_now already applied once
                     asked_answer_now, codeblock_capped = False, False
@@ -9435,6 +9462,7 @@ class Service:
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
+                        seg = []
                         if isinstance((sampling or {}).get("strata_grammar"), dict) and (raw_ids or written):
                             # a pass that continues the reply (a budget's wrap-up, a forced call's opening, the
                             # thinking closed): the grammar goes on from what the reply holds so far
@@ -9503,7 +9531,7 @@ class Service:
                         stream = loop_guard.HeldStream(guard, gen, self.stop_ids, n) if guard is not None else None
                         recover_prompt = None
                         loop_close_think = False        # #12: passage-level thinking repetition auto-close
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        wrap, leaving = False, False    # the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         media_retry = False             # SVM1 manifest miss: rewrite legacy SVE1 and retry once
@@ -10029,6 +10057,7 @@ class Service:
                             finish = "stop"
                             break
                         prompt = self._next_pass(ids, prompt + seg + extra, raw_ids)
+                    self._keep_reply(prompt + seg)
                     if cancel.is_set():
                         finish = "cancel"
                     elif not emb and hasattr(self, "conv_checkpoints"):
@@ -10065,6 +10094,7 @@ class Service:
                     raise
                 except GeneratorExit:                   # the client disconnected mid-stream
                     finish = "disconnect"
+                    self._keep_reply(prompt + seg)
                     raise
                 finally:
                     # #266: settle this request's status, history and totals while still holding the fifo: once

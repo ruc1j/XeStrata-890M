@@ -66,6 +66,12 @@ class TokenizerAndServe(unittest.TestCase):
         self.assertEqual(svc.unload(), "unloaded")
         self.assertEqual(len(svc.prompts.entries), 0)
         self.assertEqual(len(tok._piece_ids), 0)
+        # the idle watcher calls on while the model is away: what a request encodes meanwhile stays
+        svc.encode_prompt([{"role": "user", "content": "the next request"}], None, {})
+        self.assertEqual(svc.unload(idle_for=300), "not loaded")
+        self.assertEqual(len(svc.prompts.entries), 1)
+        self.assertEqual(svc.unload(), "not loaded")
+        self.assertEqual(len(svc.prompts.entries), 0)
 
     def test_the_bounded_json_is_the_cut_of_the_whole(self):
         for payload in ({"messages": [{"role": "user", "content": "short héllo 🚀"}]},
