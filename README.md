@@ -41,8 +41,8 @@ Measured with SC117 abliterated GSQ-RCO IQ3_XXS plus Enpitsu-JA v2's `Q8_0` outp
 
 | Benchmark | `xe0.2.36.1-1` | `xe0.2.37-1` |
 | --- | ---: | ---: |
-| decode (6 short chats, 200 tokens, greedy, mean of 3 rounds) | 64.1 tok/s | **64.9 tok/s (+1.1%)** |
-| decode (6 short chats, 400 tokens, temp 0.7, mean of 3 rounds) | 62.5 tok/s | **63.0 tok/s (+0.8%)** |
+| decode (6 short chats, 200 tokens, greedy, mean of 3 rounds) | 64.1 tok/s | 64.9 tok/s (about the same, within noise) |
+| decode (6 short chats, 400 tokens, temp 0.7, mean of 3 rounds) | 62.5 tok/s | 63.0 tok/s (about the same, within noise) |
 | prefill 3,389 tokens (mean of 3) | 4.36 s (777 tok/s) | **4.04 s (839 tok/s, +8.0%)** |
 | prefill 14,468 tokens (mean of 3) | 19.5 s (742 tok/s) | **18.1 s (801 tok/s, +8.0%)** |
 
