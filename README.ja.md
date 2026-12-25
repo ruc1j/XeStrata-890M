@@ -32,12 +32,13 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 
 SC117 abliterated GSQ-RCO IQ3_XXS に Enpitsu-JA v2 の `Q8_0` 出力ヘッド（540 MB）を移植し、MTP ブロックを有効にした構成での測定です。
 
-| 項目 | `xe0.2.36.1-1` | `xe0.2.37-1` |
+| 項目 | `xe0.2.37-1` | `xe0.2.42-1` |
 | --- | ---: | ---: |
-| decode（短い会話 6 つ、200 トークン、greedy、3 周平均） | 64.1 tok/s | 64.9 tok/s（ほぼ同じ、揺れの範囲） |
-| decode（短い会話 6 つ、400 トークン、temp 0.7、3 周平均） | 62.5 tok/s | 63.0 tok/s（ほぼ同じ、揺れの範囲） |
-| prefill 3,389 トークン（3 回平均） | 4.36 s（777 tok/s） | **4.04 s（839 tok/s、+8.0%）** |
-| prefill 14,468 トークン（3 回平均） | 19.5 s（742 tok/s） | **18.1 s（801 tok/s、+8.0%）** |
+| decode（短い会話 6 つ、200 トークン、greedy、3 周平均） | 64.3 tok/s | 64.2 tok/s（ほぼ同じ、揺れの範囲） |
+| decode（短い会話 6 つ、400 トークン、temp 0.7、3 周平均） | 62.7 tok/s | 62.1 tok/s（ほぼ同じ、揺れの範囲） |
+| prefill 3,389 トークン（3 回平均） | 4.10 s（827 tok/s） | **3.91 s（867 tok/s、+4.8%）** |
+| prefill 14,468 トークン（3 回平均） | 18.1 s（798 tok/s） | **16.8 s（862 tok/s、+8.0%）** |
+| 長い会話の prefill（124,625〜175,900 トークン目、1 回） | 82.7 s（620 tok/s） | **66.5 s（771 tok/s、+24%）** |
 
 > **目次:** [XeStrata-890M とは](#xestrata-890m-とは) · [必要なもの](#必要なもの) · [モデル](#モデル) ·
 > [インストール](#インストール)（[Releases](https://github.com/ruc1j/XeStrata-890M/releases)） · [使い方](#使い方) · [困ったとき](#困ったとき) · [しくみ](#しくみ) ·
@@ -47,7 +48,7 @@ SC117 abliterated GSQ-RCO IQ3_XXS に Enpitsu-JA v2 の `Q8_0` 出力ヘッド�
 
 XeStrata は [Strata](https://github.com/Niko1221/Strata) の GPU 計算をオープン標準の SYCL へ書き直した推論エンジンです。AMD GPU では intel/llvm（DPC++）の HIP ターゲットで SYCL コードをコンパイルし、ROCm 上で実行します。
 
-このフォークは、自由ソフトウェアのみの **free 方式**（oneMKL・CUDA 不使用、ROCm は自由ソフトウェア）で Radeon 890M 向けに計算経路とメモリ運用を再設計しています。元の XeStrata の `xe0.2.23-3`（2026-12-10）および upstream Strata 0.2.37（エンジン 0.1.89）までのエンジン・serve・setup の変更を取り込んでおり（[docs/XE.ja.md](docs/XE.ja.md)）、画像生成・SVG 変換・動画拡大・翻訳・LoRA 学習・各種テキストモデルもそのまま利用できます。
+このフォークは、自由ソフトウェアのみの **free 方式**（oneMKL・CUDA 不使用、ROCm は自由ソフトウェア）で Radeon 890M 向けに計算経路とメモリ運用を再設計しています。元の XeStrata の `xe0.2.23-3`（2026-12-10）および upstream Strata 0.2.42（エンジン 0.1.94）までのエンジン・serve・setup の変更と、`xe0.2.23-4` の一部を取り込んでおり（[docs/XE.ja.md](docs/XE.ja.md)）、画像生成・SVG 変換・動画拡大・翻訳・LoRA 学習・各種テキストモデルもそのまま利用できます。
 
 ### 890M のハードウェア特性と最適化の柱
 
@@ -102,7 +103,7 @@ Radeon 890M には 4 つの明確な制約と強みがあり、このフォー�
 
 - **推奨構成**: [SC117 abliterated GSQ-RCO IQ3_XXS](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF)（または [ISTA-DASLab GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)）+ [Enpitsu-JA v2](https://huggingface.co/yasono-enpitsu/Qwen4-35B-A3B-Enpitsu-JA-v2) の `Q8_0` 出力ヘッド（`tools/qwen4_output_head.py --out` で異型ヘッドを移植）+ PLE 表（Unsloth シャード 2、11.5 GB）+ MTP ブロック。
 - Enpitsu-JA v2 ヘッドを使うと、日本語での簡体字・ハングル混入を防ぎつつ（スクリプトガード OFF でも 0/30 問）、日→韓・日→簡体字中国語を含む翻訳も正常にこなせます。
-- 890M 実測（全 10,240 エキスパート常駐、xe0.2.37-1）: greedy **64.9 tok/s**、temp 0.7 **63.0 tok/s**、3.4K prefill **839 tok/s**。
+- 890M 実測（全 10,240 エキスパート常駐、xe0.2.42-1）: greedy **64.2 tok/s**、temp 0.7 **62.1 tok/s**、3.4K prefill **867 tok/s**。
 
 ### 画像の生成（任意）
 
@@ -118,7 +119,7 @@ Fedora 44 では rpm がもっとも簡単です。rpm・Podman・ソースの�
 
 ### 1. rpm（Fedora 44）
 
-1. [Releases](https://github.com/ruc1j/XeStrata-890M/releases/latest) から `xestrata-free-0.2.37-1.fc44.x86_64.rpm` と `SHA256SUMS` をダウンロードし、チェックサムを確認します。
+1. [Releases](https://github.com/ruc1j/XeStrata-890M/releases/latest) から `xestrata-free-0.2.42-1.fc44.x86_64.rpm` と `SHA256SUMS` をダウンロードし、チェックサムを確認します。
 
    ```bash
    sha256sum -c SHA256SUMS --ignore-missing
@@ -127,7 +128,7 @@ Fedora 44 では rpm がもっとも簡単です。rpm・Podman・ソースの�
 1. パッケージをインストールし、自分のユーザーを `render` / `video` グループへ追加してログインし直します。ROCm ライブラリ（HIP・rocBLAS・hipBLASLt）は推奨依存として一緒に入ります。
 
    ```bash
-   sudo dnf install ./xestrata-free-0.2.37-1.fc44.x86_64.rpm
+   sudo dnf install ./xestrata-free-0.2.42-1.fc44.x86_64.rpm
    sudo usermod -aG render,video $USER
    ```
 

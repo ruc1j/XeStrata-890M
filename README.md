@@ -39,12 +39,13 @@ all 24,576 experts resident in RAM (host USM).
 
 Measured with SC117 abliterated GSQ-RCO IQ3_XXS plus Enpitsu-JA v2's `Q8_0` output head (540 MB) and MTP block.
 
-| Benchmark | `xe0.2.36.1-1` | `xe0.2.37-1` |
+| Benchmark | `xe0.2.37-1` | `xe0.2.42-1` |
 | --- | ---: | ---: |
-| decode (6 short chats, 200 tokens, greedy, mean of 3 rounds) | 64.1 tok/s | 64.9 tok/s (about the same, within noise) |
-| decode (6 short chats, 400 tokens, temp 0.7, mean of 3 rounds) | 62.5 tok/s | 63.0 tok/s (about the same, within noise) |
-| prefill 3,389 tokens (mean of 3) | 4.36 s (777 tok/s) | **4.04 s (839 tok/s, +8.0%)** |
-| prefill 14,468 tokens (mean of 3) | 19.5 s (742 tok/s) | **18.1 s (801 tok/s, +8.0%)** |
+| decode (6 short chats, 200 tokens, greedy, mean of 3 rounds) | 64.3 tok/s | 64.2 tok/s (about the same, within noise) |
+| decode (6 short chats, 400 tokens, temp 0.7, mean of 3 rounds) | 62.7 tok/s | 62.1 tok/s (about the same, within noise) |
+| prefill 3,389 tokens (mean of 3) | 4.10 s (827 tok/s) | **3.91 s (867 tok/s, +4.8%)** |
+| prefill 14,468 tokens (mean of 3) | 18.1 s (798 tok/s) | **16.8 s (862 tok/s, +8.0%)** |
+| prefill of a long conversation (tokens 124,625 to 175,900, one run) | 82.7 s (620 tok/s) | **66.5 s (771 tok/s, +24%)** |
 
 > **Contents:** [About XeStrata-890M](#about-xestrata-890m) · [What you need](#what-you-need) ·
 > [The model](#the-model) · [Install](#install) ([Releases](https://github.com/ruc1j/XeStrata-890M/releases)) ·
@@ -59,9 +60,9 @@ On AMD GPUs, SYCL code is compiled via intel/llvm (DPC++) targeting HIP and exec
 
 This fork builds strictly in the free-software **free** mode (no oneMKL or CUDA; ROCm is free software) and
 redesigns both compute kernels and memory management for the Radeon 890M. It integrates original XeStrata up to
-`xe0.2.23-3` (2026-12-10) and upstream Strata 0.2.37 (engine 0.1.89) engine, serve, and setup updates
-([docs/XE.md](docs/XE.md)), keeping image generation, SVG vectorization, video upscaling, translation, LoRA
-training, and other text models intact.
+`xe0.2.23-3` (2026-12-10), parts of `xe0.2.23-4`, and upstream Strata 0.2.42 (engine 0.1.94) engine, serve, and
+setup updates ([docs/XE.md](docs/XE.md)), keeping image generation, SVG vectorization, video upscaling,
+translation, LoRA training, and other text models intact.
 
 ### 890M Hardware Characteristics and Core Optimizations
 
@@ -152,8 +153,8 @@ instructions.
   11.5 GB) + MTP block.
 - Using the Enpitsu-JA v2 head eliminates Japanese script leakage (0/30 leaks even with `script_guard` off) while
   preserving clean translation into Korean and Simplified Chinese.
-- Measured on 890M (all 10,240 experts resident, xe0.2.37-1): greedy **64.9 tok/s**, temp 0.7 **63.0 tok/s**,
-  3.4K prefill **839 tok/s**.
+- Measured on 890M (all 10,240 experts resident, xe0.2.42-1): greedy **64.2 tok/s**, temp 0.7 **62.1 tok/s**,
+  3.4K prefill **867 tok/s**.
 
 ### Image generation (optional)
 
@@ -174,7 +175,7 @@ writes [the settings for the 890M](#the-settings-for-the-890m) automatically.
 
 ### 1. rpm (Fedora 44)
 
-1. Download `xestrata-free-0.2.37-1.fc44.x86_64.rpm` and `SHA256SUMS` from
+1. Download `xestrata-free-0.2.42-1.fc44.x86_64.rpm` and `SHA256SUMS` from
    [Releases](https://github.com/ruc1j/XeStrata-890M/releases/latest) and verify the checksum:
 
    ```bash
@@ -185,7 +186,7 @@ writes [the settings for the 890M](#the-settings-for-the-890m) automatically.
    libraries (HIP, rocBLAS, hipBLASLt) come in as recommended dependencies:
 
    ```bash
-   sudo dnf install ./xestrata-free-0.2.37-1.fc44.x86_64.rpm
+   sudo dnf install ./xestrata-free-0.2.42-1.fc44.x86_64.rpm
    sudo usermod -aG render,video $USER
    ```
 

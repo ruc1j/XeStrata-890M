@@ -47,7 +47,7 @@
   },
   "ALLOWED_HOSTS": {
    "reads": [
-    "serve/server.py:18132"
+    "serve/server.py:18139"
    ]
   },
   "ALLOW_UNPINNED": {
@@ -58,8 +58,8 @@
   },
   "API_KEY": {
    "reads": [
-    "serve/server.py:17594",
-    "serve/server.py:18099",
+    "serve/server.py:17601",
+    "serve/server.py:18106",
     "setup.py:12022",
     "tools/diagnose.py:170",
     "tools/image/lora_caption.py:103",
@@ -169,7 +169,7 @@
   "BATCH_ATTN_ROWS": {
    "reads": [
     "src/core/verify.cpp:2136",
-    "src/core/verify.cpp:4436"
+    "src/core/verify.cpp:4439"
    ]
   },
   "BATCH_DECODE_SHARE": {
@@ -263,7 +263,7 @@
   },
   "BLOCKING_CONSOLE": {
    "reads": [
-    "serve/server.py:17519"
+    "serve/server.py:17526"
    ]
   },
   "CACHE_DIR": {
@@ -336,12 +336,12 @@
   },
   "COMMIT_BATCH": {
    "reads": [
-    "src/core/verify.cpp:3577"
+    "src/core/verify.cpp:3582"
    ]
   },
   "COMMIT_SYNC": {
    "reads": [
-    "src/core/verify.cpp:5344"
+    "src/core/verify.cpp:5347"
    ]
   },
   "CONTEXT_COMPRESS": {
@@ -432,7 +432,7 @@
   },
   "DBG_NAN": {
    "reads": [
-    "src/core/verify.cpp:4041",
+    "src/core/verify.cpp:4043",
     "src/prefill/prefill.cpp:5097",
     "src/prefill/prefill.cpp:5300",
     "src/prefill/prefill.cpp:5313",
@@ -444,8 +444,8 @@
   "DEBUG": {
    "reads": [
     "serve/mcp.py:166",
-    "serve/server.py:10192",
-    "serve/server.py:10586"
+    "serve/server.py:10199",
+    "serve/server.py:10593"
    ]
   },
   "DECODE_TIMING": {
@@ -891,7 +891,7 @@
   },
   "FORCE_FAULT": {
    "reads": [
-    "src/core/verify.cpp:5273"
+    "src/core/verify.cpp:5276"
    ]
   },
   "FORCE_PROBE_KERNEL": {
@@ -980,11 +980,11 @@
     "serve/images.py:2977",
     "serve/images.py:6667",
     "serve/lora_train.py:400",
-    "serve/server.py:17793",
-    "serve/server.py:18032",
-    "serve/server.py:18037",
-    "serve/server.py:18040",
-    "serve/server.py:18255",
+    "serve/server.py:17800",
+    "serve/server.py:18039",
+    "serve/server.py:18044",
+    "serve/server.py:18047",
+    "serve/server.py:18262",
     "serve/server.py:5415",
     "serve/server.py:6236",
     "src/core/device.cpp:220",
@@ -1148,7 +1148,7 @@
   },
   "HTTP_BACKLOG": {
    "reads": [
-    "serve/server.py:15974"
+    "serve/server.py:15981"
    ]
   },
   "HUNYUANIMAGE3_HOST_ENDS": {
@@ -1241,7 +1241,7 @@
   },
   "INKLING_PROMPT_CKPT": {
    "reads": [
-    "serve/server.py:9534"
+    "serve/server.py:9541"
    ]
   },
   "INKLING_SHARED_PREFIX": {
@@ -1640,7 +1640,7 @@
   },
   "LAYER_SPLIT": {
    "reads": [
-    "serve/server.py:17823",
+    "serve/server.py:17830",
     "serve/server.py:5846",
     "serve/server.py:6182",
     "serve/server.py:6308"
@@ -1716,7 +1716,7 @@
   },
   "LOGPOS_TOPK": {
    "reads": [
-    "src/core/verify.cpp:5292"
+    "src/core/verify.cpp:5295"
    ]
   },
   "LOOKAHEAD": {
@@ -1738,7 +1738,7 @@
   },
   "LOOP_GUARD": {
    "reads": [
-    "serve/server.py:16722"
+    "serve/server.py:16729"
    ]
   },
   "LOOP_GUARD_THINK_PENALTIES": {
@@ -1768,7 +1768,7 @@
   },
   "MAX_BODY_MIB": {
    "reads": [
-    "serve/server.py:12231"
+    "serve/server.py:12238"
    ]
   },
   "MEMORY_LIMIT_MIB": {
@@ -2044,12 +2044,12 @@
   },
   "NAN_GUARD": {
    "reads": [
-    "src/core/verify.cpp:5198"
+    "src/core/verify.cpp:5201"
    ]
   },
   "NAN_INJECT": {
    "reads": [
-    "src/core/verify.cpp:5209"
+    "src/core/verify.cpp:5212"
    ]
   },
   "NEMOTRON_DUMP_GEN": {
@@ -2087,7 +2087,7 @@
   },
   "NO_FAULTHANDLER": {
    "reads": [
-    "serve/server.py:17372"
+    "serve/server.py:17379"
    ]
   },
   "NO_INT8_MMA": {
@@ -2211,7 +2211,7 @@
   "ORPHAN_IMG_SPLICE": {
    "reads": [
     "include/strata/core/conversation_cache.hpp:68",
-    "serve/server.py:17830",
+    "serve/server.py:17837",
     "serve/server.py:4283",
     "serve/server.py:8552"
    ]
@@ -2827,7 +2827,7 @@
   },
   "QSA_EAGER": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:618"
+    "src/kernels/xe/qsa_select.cpp:619"
    ]
   },
   "QSA_GQA_PL": {
@@ -2884,9 +2884,9 @@
   },
   "QSA_SELECT_FAST": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1627",
-    "src/kernels/xe/qsa_select.cpp:1647",
-    "src/kernels/xe/qsa_select.cpp:1698"
+    "src/kernels/xe/qsa_select.cpp:1630",
+    "src/kernels/xe/qsa_select.cpp:1650",
+    "src/kernels/xe/qsa_select.cpp:1701"
    ]
   },
   "QSA_SPLIT": {
@@ -2978,7 +2978,7 @@
   },
   "REASONING_LOOP_RECOVERY": {
    "reads": [
-    "serve/server.py:18245"
+    "serve/server.py:18252"
    ]
   },
   "REASONING_NO_REOPEN": {
@@ -3008,7 +3008,7 @@
   },
   "REPLICA_START": {
    "reads": [
-    "serve/server.py:16837"
+    "serve/server.py:16844"
    ]
   },
   "REPLY_TOKENS_AS_WRITTEN": {
@@ -3117,14 +3117,14 @@
   },
   "SELECT_SIMT": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1380"
+    "src/kernels/xe/qsa_select.cpp:1383"
    ]
   },
   "SELECT_WMMA": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1371",
-    "src/kernels/xe/qsa_select.cpp:1383",
-    "src/kernels/xe/qsa_select.cpp:1470"
+    "src/kernels/xe/qsa_select.cpp:1374",
+    "src/kernels/xe/qsa_select.cpp:1386",
+    "src/kernels/xe/qsa_select.cpp:1473"
    ]
   },
   "SELF_MMAP_RECLAIM_CREDIT": {
@@ -3443,7 +3443,7 @@
   },
   "STOP_ON_STDIN_EOF": {
    "reads": [
-    "serve/server.py:17411"
+    "serve/server.py:17418"
    ]
   },
   "STRATA_NO_XMX": {
@@ -3547,18 +3547,18 @@
   },
   "TOPK_OLD": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1573",
-    "src/kernels/xe/qsa_select.cpp:1629",
-    "src/kernels/xe/qsa_select.cpp:1649",
-    "src/kernels/xe/qsa_select.cpp:1700"
+    "src/kernels/xe/qsa_select.cpp:1576",
+    "src/kernels/xe/qsa_select.cpp:1632",
+    "src/kernels/xe/qsa_select.cpp:1652",
+    "src/kernels/xe/qsa_select.cpp:1703"
    ]
   },
   "TOPK_SAMPLE": {
    "reads": [
-    "src/kernels/xe/qsa_select.cpp:1574",
-    "src/kernels/xe/qsa_select.cpp:1628",
-    "src/kernels/xe/qsa_select.cpp:1648",
-    "src/kernels/xe/qsa_select.cpp:1699"
+    "src/kernels/xe/qsa_select.cpp:1577",
+    "src/kernels/xe/qsa_select.cpp:1631",
+    "src/kernels/xe/qsa_select.cpp:1651",
+    "src/kernels/xe/qsa_select.cpp:1702"
    ]
   },
   "TOP_PROB_SPLIT": {
@@ -3724,7 +3724,7 @@
   },
   "UNDECLARED_TOOL_CALLS": {
    "reads": [
-    "serve/server.py:17337"
+    "serve/server.py:17344"
    ]
   },
   "UPDATE_CHECK": {
@@ -3761,7 +3761,7 @@
   },
   "VERIFY_NODES": {
    "reads": [
-    "src/core/verify.cpp:3362"
+    "src/core/verify.cpp:3367"
    ]
   },
   "VERIFY_PROFILE": {
@@ -3793,7 +3793,7 @@
   },
   "VISION_SYNC_STARTUP": {
    "reads": [
-    "serve/server.py:17844"
+    "serve/server.py:17851"
    ]
   },
   "VMM_HOME_PIN": {
