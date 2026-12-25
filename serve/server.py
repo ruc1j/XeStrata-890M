@@ -8932,6 +8932,15 @@ class Service:
     def _qwen4_template(self) -> bool:
         return bool(getattr(self.template, "qwen4", False))
 
+    def _think_end_token(self) -> int | None:
+        """The token of its own a Qwen4 model ends its thinking with, else None (upstream 046799b28).  A `</think>` the
+        model only quotes is written in ordinary tokens; a tokenizer whose tag is an ordinary token too
+        (Qwen3.8-Flash-Next's) gives the same tokens either way, and there the parser reads the text around the tag."""
+        if not self._qwen4_template():
+            return None
+        own = self.tok.encode("</think>", parse_special=True)
+        return own[0] if len(own) == 1 and own != self.tok.encode("</think>", parse_special=False) else None
+
     def _thinking_opener_token(self, parser: Any, inkling: bool = False) -> int | None:
         """Single-token thinking opener id for the active template, or None if none or multi-token."""
         opener = getattr(parser, "think_open", None) or getattr(self.template, "think_open", None)
@@ -9250,6 +9259,7 @@ class Service:
                     phase_ids = self._phase_token_ids(parser, inkling=inkling)
                     if phase_ids:
                         sampling = {**phase_ids, **sampling}
+        think_end_token = self._think_end_token()
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         # the loop guard (serve/loop_guard.py): every id goes through it before the parser; it holds back a short
@@ -9592,7 +9602,8 @@ class Service:
                                               f"{sg.rewinds} rewinds, or part of it was sent)", flush=True)
                                     sg.follow(was_pending, piece, detok.pending(), len(raw_ids) - 1)
                                 tail = (tail + piece)[-2:]
-                                evs = cut(parser.feed(piece))
+                                evs = cut(parser.feed(piece) if t != think_end_token else
+                                          parser.feed_token(piece, think_end=True))
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:

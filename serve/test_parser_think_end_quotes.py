@@ -4,7 +4,9 @@
 """#5605 / #6218: whether a `</think>` right after a quote ends the thinking or is the model quoting its own tag.
 - #5605: a quote that CLOSES a sentence (`said "Reply with the number only."</think>2`) does not open a quotation the
 tag is in: the thinking ends there
-  (the answer was kept as reasoning, so it came back empty).
+  (the answer was kept as reasoning, so it came back empty).  The same holds when the answer opens with that quote:
+  Qwen4 ended `KEY = "x"` and answered `"x"`.  #8084: a backtick that closes the line's inline code (`` `f();` ``) or a
+  fence ends the thinking too.
 - #6218: a tag on its own line inside a backtick span the model opened and closes after it (`the marker `, line break,
 tag, line break, backtick) is quoted.
 - the pinned cases stay: `returns "</think>\\n\\n2"`, `` `</think>` ``, `'</think>'`, `("</think>...` are quotes;
@@ -38,6 +40,76 @@ class ThinkEndQuotes(unittest.TestCase):
                    'The user said "Reply with the number only."', "2")
         self.check("It is `x`" + END + "answer", "It is `x`", "answer")
         self.check("she said 'go.'" + END + "ok", "she said 'go.'", "ok")
+
+    def test_an_answer_that_opens_with_the_quote_the_reasoning_closed(self):
+        self.check('KEY = "_keep"' + END + '"_keep"', 'KEY = "_keep"', '"_keep"')
+        self.check("It is `x`" + END + "`x`", "It is `x`", "`x`")
+        code = "```python\ndef f():\n    return 1\n```"
+        self.check(code + END + "```python\ndef f(): pass\n```", code, "```python\ndef f(): pass\n```")
+        self.check("use ``" + END + "`` here\n" + END + "\n\nok", "use ``" + END + "`` here\n", "ok")
+        # the value ends in `:` or `=`, which before a quote would mean an opening one: the line's second quote closes
+        self.check('HEADER = "x-billing-header:"' + END + "`x-billing-header:`", 'HEADER = "x-billing-header:"',
+                   "`x-billing-header:`")
+        self.check('START = "<parameter="' + END + '"<parameter="', 'START = "<parameter="', '"<parameter="')
+
+    def test_a_backtick_that_closes_inline_code_or_a_fence_8084(self):
+        self.check("delete `this.sound.tearOff();`" + END + "now `GameEngine`", "delete `this.sound.tearOff();`",
+                   "now `GameEngine`")
+        code = "```js\nf();\n```"
+        self.check(code + END + "`onModalAction` gets a branch", code, "`onModalAction` gets a branch")
+        # a stray backtick earlier on the line does not turn the one that quotes the tag into a closing one
+        self.check("use `run then `" + END + "` and on\n" + END + "\n\nok", "use `run then `" + END + "` and on\n",
+                   "ok")
+
+    def test_a_stray_think_end_token_without_thinking_is_dropped(self):
+        def run(*pieces):
+            p = OutputParser(thinking=False)
+            ev = [e for x in pieces for e in p.feed_token(x, think_end=x == END)] + p.finish("stop")
+            return "".join(e.text for e in ev if e.kind == "content")
+
+        self.assertEqual(run(END, "\n\n", "Sunny."), "Sunny.")
+        self.assertEqual(run("Sunny.\n", END, "Warm."), "Sunny.\nWarm.")
+        self.assertEqual(run("the `", END, "` tag"), "the `" + END + "` tag")        # named in the answer's text
+        p = OutputParser(thinking=False)
+        ev = p.feed("\n" + END + "x") + p.finish("stop")                    # ordinary tokens: the text as it is
+        self.assertEqual("".join(e.text for e in ev), "\n" + END + "x")
+        # a stray token inside a line stays, and a tag quoted later stays too
+        code = "\n\nWrite it as:\n```\n" + END + "\n```\nDone."
+        p = OutputParser(thinking=False)
+        ev = p.feed("Sure.") + p.feed_token(END, think_end=True) + p.feed(code) + p.finish("stop")
+        self.assertEqual("".join(e.text for e in ev), "Sure." + END + code)
+
+    def test_a_string_prefix_opens_a_quote_and_an_escaped_quote_closes_none(self):
+        for text in ('match r"' + END + '" there\n', "(b'" + END + "' too)\n", 'say \\"x "' + END + '" now\n'):
+            self.check(text + END + "\n\nok", text, "ok")
+        for text in ('x = ""', 'PATH = "use r"', 'a "b\\"c"'):
+            self.check(text + END + "ok", text, "ok")
+
+    def test_a_code_block_right_behind_the_tag_is_the_answer(self):
+        """upstream 046799b28: the thinking ends in a stray backtick, an opening quote or inline code of another form,
+        and the answer is a code block written right behind the tag."""
+        f3 = "`" * 3
+        code = f3 + "python\ndef f(): pass\n" + f3
+        for text in ("Note: check `foo\n", "Use `foo `", "Use `` `foo` ``", f3 + "python\n# note `a:`", 'Output: "'):
+            answer = ("\n" if text.endswith("\n") else "") + code
+            with self.subTest(text=text):
+                self.check(text + END + answer, text, code)
+                self.check_every_split(text + END + answer, text, code)
+        self.check("Use `` `foo` ``" + END + "Answer.", "Use `` `foo` ``", "Answer.")
+
+    def test_the_models_own_think_end_token_ends_the_thinking(self):
+        """upstream 046799b28: Qwen4's `</think>` is a token of its own.  The tag spelt in ordinary tokens is a quote
+        where the text says so; the token ends the thinking after an open quote or backtick as well."""
+        for tail, answer in (('" and draft `foo', "```python\nprint(1)\n```"), (' and the marker "', "ok go"),
+                             (" in `", "x` more")):
+            p = OutputParser(thinking=True)
+            ev = p.feed_token('Quote: "') + p.feed_token(END) + p.feed_token(tail)
+            self.assertEqual(p.state, "reasoning")
+            ev += p.feed_token(END, think_end=True)
+            self.assertEqual(p.state, "content")
+            ev += p.feed_token(answer) + p.finish("stop")
+            got = {k: "".join(e.text for e in ev if e.kind == k) for k in ("reasoning", "content")}
+            self.assertEqual(got, {"reasoning": 'Quote: "' + END + tail, "content": answer})
 
     def test_the_end_after_a_quote_and_a_line_break_still_ends(self):
         self.check('she said "yes"' + END + "\n\nanswer", 'she said "yes"', "answer")
@@ -162,6 +234,22 @@ class ThinkEndQuotes(unittest.TestCase):
             self.assertEqual([e.kind for e in ev if e.kind == "tool_call"], [], step)
             self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "answer", step)
 
+    def test_the_models_own_token_ends_a_thinking_with_an_opener_still_arriving(self):
+        for text in ("The wrong form:<tool_call>```", 'the form\n<tool_call>``` "', "see\n<function=ed", "a <toolca",
+                     'x\n<tool_call>\n<function=tools>\n"', "plain <function=", "quoted `" + END):
+            for step in (1, 100000):
+                with self.subTest(text=text, step=step):
+                    p = OutputParser(thinking=True, tools=self.TOOLS, recover=True)
+                    ev = [e for k in range(0, len(text), step) for e in p.feed_token(text[k:k + step])]
+                    ev += p.feed_token(END, think_end=True)
+                    self.assertEqual(p.state, "content")
+                    ev += p.feed_token("The answer is 42.") + p.finish("stop")
+                    got = {k: "".join(e.text for e in ev if e.kind == k) for k in ("reasoning", "content")}
+                    self.assertEqual(got, {"reasoning": text, "content": "The answer is 42."})
+        p = OutputParser(thinking=True, tools=self.TOOLS, recover=True)          # a whole call before it stays a call
+        ev = p.feed("edit it\n" + self.CALL.strip() + "\n") + p.feed_token(END, think_end=True) + p.finish("stop")
+        self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit"])
+
     def test_a_partial_opener_after_the_tag_is_held_until_it_is_known(self):
         # the text ends inside `<tool_ca` after a quote: no event for it before the next characters
         p = OutputParser(thinking=True, tools=self.TOOLS, recover=True)
@@ -170,9 +258,10 @@ class ThinkEndQuotes(unittest.TestCase):
         self.assertEqual("".join(e.text for e in ev if e.kind == "content"), "")
 
     def test_without_declared_tools_nothing_changes(self):
-        text = "plan `x;`" + END + "<tool_call>"
+        # an opening quote before the tag; a closed span (`x;`) there would end the thinking
+        text = "plan `" + END + "<tool_call>"
         for step in (1, 7, 100000):
-            self.assertEqual(split(text, step), {"reasoning": "plan `x;`" + END + "<tool_call>", "content": ""}, step)
+            self.assertEqual(split(text, step), {"reasoning": "plan `" + END + "<tool_call>", "content": ""}, step)
 
 
 if __name__ == "__main__":

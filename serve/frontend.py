@@ -2716,6 +2716,9 @@ class HarmonyParser:
         return out
 
 
+_ESCAPED = re.compile(r"\\.", re.S)               # a backslash and what it escapes
+_STRING_PREFIX = re.compile(r"(?<!\w)(?:rb|br|fr|rf|r|b|u|f)$", re.I)     # r"...", b"...": what stands before the quote
+
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning held while waiting for its end (#804)
 
 # a parser's `final` where the turn did not end by itself (max tokens, a cancel): true, but a quote the output leaves
@@ -2830,6 +2833,8 @@ class OutputParser:
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final: int = False     # #4701: the turn has ended: a call held for what might follow it is decided now
         self.server_close = False    # the next </think> is the server's own (Service._reasoning_close_text), no quote
+        # where the model's own </think> token stands, from the end of self.buf (feed_token); None: no such token
+        self._think_token: int | None = None
         # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._held = ""
         self._reset_scan()
@@ -2972,7 +2977,7 @@ class OutputParser:
         wrapper (start of a line, outside code)
         -> (position, decided), None for none; a name still arriving is undecided."""
         b, decided = self._bare_opener()
-        return (b, decided) if b >= 0 else None
+        return (b, decided) if b >= 0 and (decided or self._think_token is None) else None
 
     @property
     def line(self) -> str:
@@ -3142,23 +3147,47 @@ class OutputParser:
             line_now, ticks_now = self.line, self.ticks
             self._restore(snap)
             if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
-                if not after.strip():
-                    return None
-                return after.lstrip().startswith("`")
+                after_s = after.lstrip()
+                if not after_s or not self._final and after_s in ("`", "``"):
+                    return None             # wait for a third character: a ``` that opens the answer closes no span
+                return after_s.startswith("`") and not after_s.startswith("```")
             return False
         # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the
         # opening of a quotation the tag is in: a quote right after a non-space character (a full stop, a letter)
         # closes one.  A quote after a space, a bracket, an `=` or at the start of a line opens one, as in
-        # `returns "</think>`.  (Two upstream lanes fixed #5605; both rules are kept: the pair rule, then the
-        # closing-quote rule.)
+        # `returns "</think>`.
+        # upstream 642d27b6a, 046799b28: whether the quote before the tag closes something comes first.  A thinking
+        # that ends on a quoted value while the answer opens with the same quote (`KEY = "x"` + tag + `"x"`; inline
+        # code, then the same name) ended there, and the old rule (the same quote on both sides: quoted) kept the whole
+        # answer as reasoning.  A run of quotes or backticks is judged by the character before the run; a double quote
+        # that is the line's second (fourth, ...) closes whatever stands before it, as in `START = "<parameter="`, and
+        # so does a backtick that closes the line's inline code (#8084).
         if not after:
             return None
-        if after[0] == before:                       # "</think>" / `</think>`: the tag inside a pair of quotes
-            return True
-        prev = head[-2:-1]
-        if prev and not prev.isspace() and prev not in "([{<=:,;":
+        after_s = after.lstrip(" \t")
+        if not self._final and after_s in ("`", "``"):
+            return None                              # wait for a third character, as above
+        if after_s.startswith("```"):
+            return False                             # a code fence right behind the tag is the answer, no closing quote
+        run = len(head) - len(head.rstrip(before))
+        prev = head[-run - 1:-run] if len(head) > run else ""
+        snap = self._snap()
+        self._track(self.buf[:i])
+        fence, ticks, last = self.fence, self.ticks, self.line
+        self._restore(snap)
+        opened = False                               # the quote opens a string with a prefix: r"</think>"
+        if before == "`":
+            closes = run < 3 and not fence and (ticks + last.count("`")) % 2 == 0 and (
+                bool(prev) and not prev.isspace() or run == 2 and last.count("`") > run)
+        else:
+            if run % 2 == 0:
+                return False                         # `x = ""`: the run closes itself
+            closes = _ESCAPED.sub("", last).count(before) % 2 == 0 and bool(prev) and not prev.isspace()
+            if not closes and prev and (m := _STRING_PREFIX.search(head[:-run])):
+                prev, opened = head[:m.start()][-1:], True
+        if closes or not opened and prev and not prev.isspace() and prev not in "([{<=:,;":
             return False
-        return after[0] not in "\r\n"
+        return after[0] not in "\r\n"                # an opening quote: "</think>" and `</think>` are quotes
 
     def _stray_think_at(self) -> int:
         """#4077: where self.buf has a `</think>` at the start of a line, in the answer of a turn whose reasoning
@@ -3608,9 +3637,26 @@ class OutputParser:
         if self._held:
             delta, self._held = self._held + delta, ""
         self.buf += delta
-        if self.schemas and delta:
+        if self.schemas and delta and self._think_token is None:    # (an opener the thinking ends in is no call)
             self._held = self._prefixed(len(delta))
         return self._feed()
+
+    def feed_token(self, piece: str, think_end: bool = False) -> list[Event]:
+        """`feed` for the text of one token.  `think_end`: it is the model's own `</think>` token, which a tag quoted in
+        its text is not made of, so the thinking ends at it whatever stands before it (upstream 046799b28), a call's
+        opener that was still arriving too.  In an answer without thinking it is a stray one at the start of a line, as
+        after a thinking that ended (#4077)."""
+        if not think_end or THINK_END not in piece:
+            return self.feed(piece)
+        answering, after, strays = self.state == "content", self.after_think, self.stray_think
+        self.after_think = after or answering
+        self._think_token = len(piece) - piece.index(THINK_END)
+        try:
+            return self.feed(piece)
+        finally:
+            self._think_token = None
+            if answering and self.stray_think == strays:
+                self.after_think = after             # it stayed in the answer: a tag quoted later stays too
 
     def _feed(self) -> list[Event]:
         out: list[Event] = []
@@ -3701,7 +3747,7 @@ class OutputParser:
                     if self.recover and not self._ok_at(tool):
                         # upstream #10174: a call written right behind prose, on the same line
                         inline = self._inline_open(tool)
-                        if inline is None:
+                        if inline is None and self._think_token is None:
                             return out               # held, prose and tag, until its `<function=` has arrived
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
@@ -3720,7 +3766,9 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = self._quoted_think_end(i)
+                quoted = len(self.buf) - i != self._think_token and self._quoted_think_end(i)
+                if quoted is None and self._think_token is not None:
+                    quoted = True                    # spelt in the text, and the model's own token comes after it
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))

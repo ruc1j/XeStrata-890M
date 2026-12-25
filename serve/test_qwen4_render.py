@@ -47,6 +47,26 @@ class Recording(MockEngine):
         yield from super().generate(ids, max_new, sampling, cancel, embeddings)
 
 
+class TagTokenizer(ByteTokenizer):
+    """The byte tokenizer with `</think>` as a token of its own, as Qwen4's tokenizer has it."""
+    TAG, END = "</think>", 248069
+
+    def encode(self, text, parse_special=False, plain=()):
+        if not parse_special:
+            return super().encode(text)
+        out = []
+        for k, part in enumerate(text.split(self.TAG)):
+            out += ([self.END] if k else []) + super().encode(part, parse_special=True)
+        return out
+
+    def decode(self, ids, *args, **kwargs):
+        ids, out = list(ids), ""
+        while self.END in ids:
+            k = ids.index(self.END)
+            out, ids = out + super().decode(ids[:k], *args, **kwargs) + self.TAG, ids[k + 1:]
+        return out + super().decode(ids, *args, **kwargs)
+
+
 class Qwen4Service(unittest.TestCase):
     """A Service whose template is Qwen4-35B-A3B's (and one with Qwen3.8-Flash-Next's beside it)."""
 
@@ -313,6 +333,19 @@ class Http(Qwen4Service):
         for want in ("temperature=1.0", "top_p=0.95", "top_k=20"):                  # the card's thinking set
             self.assertIn(want, keys)
         self.assertNotIn("penalty_present", keys)
+
+    def test_the_models_think_end_token_ends_the_thinking_after_an_open_quote(self):
+        """upstream 046799b28: the tag spelt in ordinary tokens stays a quote, the model's token ends the thinking."""
+        self.assertIsNone(self.svc._think_end_token())          # no such token: the text decides
+        self.svc.tok = self.engine.tok = tok = TagTokenizer()
+        self.assertEqual(self.svc._think_end_token(), tok.END)
+        plain = tok.encode('Quote "</think>" and the marker "')
+        self.engine.scripts = [plain + [tok.END] + tok.encode("ok go") + self.engine.scripts[0][-1:]]
+        self.engine.script = self.engine.scripts[0]
+        out = self.post("/v1/chat/completions", messages=[USER], reasoning_effort="medium")
+        message = out["choices"][0]["message"]
+        self.assertEqual((message.get("reasoning_content"), message["content"]),
+                         ('Quote "</think>" and the marker "', "ok go"))
 
     def test_chat_completions_without_thinking(self):
         self.engine.scripts = [self.tok.encode("Sunny.", parse_special=True) + self.engine.scripts[0][-1:]]
