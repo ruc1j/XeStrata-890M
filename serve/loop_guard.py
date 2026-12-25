@@ -184,14 +184,17 @@ class LoopGuard:
     `hold` of them (at most HOLD_MAX), and do what an Action says: drop its repeats not sent yet, close the thinking,
     or end; then resume() with what is kept and sampling() for each engine call after it.  `piece(id)` is the id's
     text (a server Detokenizer's push), `pieces()` makes a fresh one (rewind); without it the thinking is followed
-    only through `in_think` as given.  `can_close`: the server can close this model's thinking (not Harmony's)."""
+    only through `in_think` as given.  `can_close`: the server can close this model's thinking (not Harmony's).
+    `think_end`: the token the model ends its thinking with, where it is one of its own (Qwen4): the tag it only names
+    is ordinary text there, so the text's markers are not read."""
 
     def __init__(self, in_think: bool = False, detector: LoopDetector | None = None,
                  pieces: Callable[[], Callable[[int], str]] | None = None, can_close: bool = True,
-                 think_penalties: int | None = None):
+                 think_penalties: int | None = None, think_end: int | None = None):
         self.det = detector or LoopDetector()
         self.pieces = pieces
         self.can_close = can_close
+        self.think_end = think_end
         self.think_penalties = THINK_PENALTIES if think_penalties is None else max(0, int(think_penalties))
         self.hits = {"thinking": 0, "answer": 0}
         self.events: list[Action] = []
@@ -205,11 +208,14 @@ class LoopGuard:
         self.in_think = self.in_think0
         self.tail = ""
 
+    def _edge(self, buf: str) -> re.Match[str] | None:
+        return None if self.think_end is not None else (_THINK_CLOSE if self.in_think else _THINK_OPEN).search(buf)
+
     def _scan(self, text: str) -> None:
         """Follow the markers in the text (the thinking's edges here, the tool calls' too in ToolSafeGuard)."""
         buf = self.tail + text
         while True:
-            m = (_THINK_CLOSE if self.in_think else _THINK_OPEN).search(buf)
+            m = self._edge(buf)
             if m is None:
                 break
             self.in_think = not self.in_think
@@ -218,6 +224,8 @@ class LoopGuard:
 
     def follow(self, t: int) -> None:
         """A token the guard does not judge (one the server wrote itself: a wrap-up, a closing tag): its text only."""
+        if t == self.think_end:
+            self.in_think = False
         if self.piece is not None:
             self._scan(self.piece(t) or "")
 
@@ -303,7 +311,7 @@ class ToolSafeGuard(LoopGuard):
     def _scan(self, text: str) -> None:
         buf = self.tail + text
         while True:                             # the thinking's edges and the calls', in the order they come
-            think = (_THINK_CLOSE if self.in_think else _THINK_OPEN).search(buf)
+            think = self._edge(buf)
             tool = (_TOOL_CLOSE if self.in_tool else _TOOL_OPEN).search(buf)
             m = min((x for x in (think, tool) if x is not None), key=lambda x: x.start(), default=None)
             if m is None:

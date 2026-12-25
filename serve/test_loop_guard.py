@@ -112,6 +112,18 @@ class Policy(unittest.TestCase):
         g.rewind(tok.encode("still planning"))                   # what was kept: back in the thinking
         self.assertTrue(g.in_think)
 
+    def test_a_thinking_that_ends_with_a_token_of_its_own(self):
+        tok, end = ByteTokenizer(), 1 << 20
+        for kind in (LG.LoopGuard, LG.ToolSafeGuard):
+            g = kind(in_think=True, pieces=lambda: lambda t: "" if t == end else tok.decode([t]), think_end=end)
+            for t in tok.encode("the </think> tag"):
+                g.push(t)
+            self.assertTrue(g.in_think)
+            g.push(end)
+            for t in tok.encode("the <think> tag"):
+                g.push(t)
+            self.assertFalse(g.in_think)
+
     def test_never_inside_a_tool_call(self):
         tok = ByteTokenizer()
         call = '<tool_call>\n<function=read>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>\n'

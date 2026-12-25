@@ -97,6 +97,22 @@ class ThinkEndQuotes(unittest.TestCase):
                 self.check_every_split(text + END + answer, text, code)
         self.check("Use `` `foo` ``" + END + "Answer.", "Use `` `foo` ``", "Answer.")
 
+    def test_a_quoted_tag_in_a_quote_in_brackets_or_in_a_text_without_spaces(self):
+        """The rules above read these as the end (upstream v0.2.42 as well): the rest of the thinking came out as the
+        answer."""
+        for text in ('User asks: "`' + END + '` means', "ユーザーは`" + END + "`の意味を聞いている", "タグ「`" + END + "`」は",
+                     "「" + END + "」というタグ", "用户问`" + END + "`是什么", '質問は"' + END + '"について', "“" + END + "” means",
+                     "the tag (" + END + ") closes", "**`" + END + "`** closes", "`<think>`と`" + END + "`の組",
+                     "`<think>`/`" + END + "` pair", "`<think>..." + END + "` pairs", "<think>/" + END + " pair",
+                     "次の文:「モデルは" + END + "を書いてから答える」"):
+            with self.subTest(text=text):
+                self.check(text + ".\nDone.\n" + END + "\n\nok", text + ".\nDone.\n", "ok")
+                self.check_every_split(text + "\n" + END + "\n\nok", text + "\n", "ok")
+        for text, answer in (("答えは「はい」", "「はい」です"), ("答えは`9.9`", "`9.9`"), ('なので"Tokyo"', '"Tokyo"'),
+                             ('he said "foo\nbar."', '"foo"'), ("値は「`x`」", "`x`"), ("**`x`**", "**`x`**")):
+            with self.subTest(text=text):
+                self.check(text + END + answer, text, answer)
+
     def test_the_models_own_think_end_token_ends_the_thinking(self):
         """upstream 046799b28: Qwen4's `</think>` is a token of its own.  The tag spelt in ordinary tokens is a quote
         where the text says so; the token ends the thinking after an open quote or backtick as well."""
@@ -110,6 +126,26 @@ class ThinkEndQuotes(unittest.TestCase):
             ev += p.feed_token(answer) + p.finish("stop")
             got = {k: "".join(e.text for e in ev if e.kind == k) for k in ("reasoning", "content")}
             self.assertEqual(got, {"reasoning": 'Quote: "' + END + tail, "content": answer})
+
+    def test_a_model_with_a_token_of_its_own_ends_the_thinking_with_nothing_else(self):
+        call = ("<tool_call>\n<function=edit>\n<parameter=filePath>\na" + END + "b\n</parameter>\n</function>\n"
+                "</tool_call>")
+        for text in ("splits on " + END + "\n", END + "\n\n", 'x"' + END + '"y', "```\n" + END + "\n```\n",
+                     "in " + call[:60], "say <tool_call>" + END):
+            for step in (1, 100000):
+                with self.subTest(text=text, step=step):
+                    p = OutputParser(thinking=True, tools=[{"name": "edit", "parameters": {"properties": {
+                        "filePath": {"type": "string"}}}}], recover=True)
+                    p.own_think_end = True
+                    ev = [e for k in range(0, len(text), step) for e in p.feed(text[k:k + step])]
+                    ev += p.feed_token(END, think_end=True) + p.feed("\n\n" + END + "\nok") + p.finish("stop")
+                    got = {k: "".join(e.text for e in ev if e.kind == k) for k in ("reasoning", "content")}
+                    self.assertEqual(got, {"reasoning": text, "content": END + "\nok"})
+        p = OutputParser(thinking=True, tools=[{"name": "edit", "parameters": {"properties": {
+            "filePath": {"type": "string"}}}}], recover=True)
+        p.own_think_end = True
+        ev = p.feed("do it\n" + call + "\n") + p.feed_token(END, think_end=True) + p.finish("stop")
+        self.assertEqual([e.call.arguments for e in ev if e.kind == "tool_call"], [{"filePath": "a" + END + "b"}])
 
     def test_the_end_after_a_quote_and_a_line_break_still_ends(self):
         self.check('she said "yes"' + END + "\n\nanswer", 'she said "yes"', "answer")

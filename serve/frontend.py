@@ -2782,6 +2782,8 @@ class HarmonyParser:
 
 
 _ESCAPED = re.compile(r"\\.", re.S)               # a backslash and what it escapes
+_BRACKETS = {"(": ")", "[": "]", "{": "}", "「": "」", "『": "』", "《": "》", "〈": "〉", "（": "）", "“": "”", "‘": "’"}
+_THINK_PAIR = re.compile(r"<think>(?:/|\.\.\.|…)$")     # what stands before the tag in `<think>/</think>`
 _STRING_PREFIX = re.compile(r"(?<!\w)(?:rb|br|fr|rf|r|b|u|f)$", re.I)     # r"...", b"...": what stands before the quote
 
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning held while waiting for its end (#804)
@@ -2897,6 +2899,11 @@ class OutputParser:
         self.rbare = False           # #5804: the call held in the reasoning ("rcall") opened with <function= alone
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final: int = False     # #4701: the turn has ended: a call held for what might follow it is decided now
+        # The model ends its thinking with a token of its own (feed_token): the tag spelt in ordinary tokens is then
+        # never the end.  Qwen4-35B-A3B, asked about its own tag 16 times (890M, 2026-12-25), ended every thinking with
+        # the token and wrote every tag it named in ordinary ones; the rules that judge by the text took 7 of those for
+        # the end, and the rest of the thinking came out as the answer.
+        self.own_think_end = False
         self.server_close = False    # the next </think> is the server's own (Service._reasoning_close_text), no quote
         # where the model's own </think> token stands, from the end of self.buf (feed_token); None: no such token
         self._think_token: int | None = None
@@ -3198,6 +3205,15 @@ class OutputParser:
             # of the tag.  Quoting the tag in inline code is one backtick; the pair rule below made the answer
             # reasoning and the reply empty.
             return False
+        here = head.rsplit("\n", 1)[-1]
+        inside = any(here.count(a) > here.count(b) for a, b in ("「」", "『』", "“”"))
+        if before and before in _BRACKETS or inside or _THINK_PAIR.search(head):
+            # XeStrata: the tag alone in brackets (`(</think>)`), in a quotation still open on the line (「 or “), or
+            # behind the tag that opens (`<think>/</think>`): no thinking ends so
+            if not after:
+                return None
+            if inside or before not in _BRACKETS or after[0] == _BRACKETS[before]:
+                return after[0] not in "\r\n"
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside,
             # written on its own line: "the marker `" + line break + tag + line break + "`" - the backtick after the
@@ -3211,7 +3227,9 @@ class OutputParser:
             self._track(self.buf[:i])
             line_now, ticks_now = self.line, self.ticks
             self._restore(snap)
-            if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
+            pair = "<think>" in line_now.rsplit("`", 1)[-1]          # XeStrata: `<think>...</think>` in one span
+            if ((pair or line_now.rstrip().endswith("`") or not line_now.strip())
+                    and (ticks_now + line_now.count("`")) % 2 == 1):
                 after_s = after.lstrip()
                 if not after_s or not self._final and after_s in ("`", "``"):
                     return None             # wait for a third character: a ``` that opens the answer closes no span
@@ -3250,15 +3268,28 @@ class OutputParser:
             closes = _ESCAPED.sub("", last).count(before) % 2 == 0 and bool(prev) and not prev.isspace()
             if not closes and prev and (m := _STRING_PREFIX.search(head[:-run])):
                 prev, opened = head[:m.start()][-1:], True
+        # XeStrata: a quote that closes nothing before it and is closed right behind the tag holds the tag, whatever
+        # stands before it: a quote in a quote ("`</think>`"), bold, or a text without spaces (Japanese, Chinese).
+        # Backticks are counted over the paragraph; other quotes on the line only, so behind a letter or a sentence's
+        # end they may close one of a line before (or be an apostrophe).
+        if not closes and prev and after[0] == before and (
+                prev not in ".!?" if before == "`"
+                else prev in ('"', "'", "`", "*") or prev > "\u2000" and prev not in "。！？」』）"):
+            return True
         if closes or not opened and prev and not prev.isspace() and prev not in "([{<=:,;":
             return False
         return after[0] not in "\r\n"                # an opening quote: "</think>" and `</think>` are quotes
 
+    def _own_end(self, buf: str) -> int:
+        """Where the model's own `</think>` token stands in `buf` (all of self.buf, or its tail); -1 for nowhere."""
+        return len(buf) - self._think_token if self._think_token is not None else -1
+
     def _stray_think_at(self) -> int:
         """#4077: where self.buf has a `</think>` at the start of a line, in the answer of a turn whose reasoning
         already ended at one; -1 for none.  A fence or backtick is no reason to keep it: the reasoning may have left
-        one open, and the answer's own tracking of code is wrong from there on."""
-        k = self.buf.find(THINK_END)
+        one open, and the answer's own tracking of code is wrong from there on.  A model with a token of its own for the
+        tag: only that token is one (a template shown in the answer has the tag on a line of its own)."""
+        k = self._own_end(self.buf) if self.own_think_end else self.buf.find(THINK_END)
         while k >= 0:
             before = self.buf[:k]
             if not (before.rsplit("\n", 1)[1] if "\n" in before else self.line + before).strip():
@@ -3731,7 +3762,8 @@ class OutputParser:
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 lead = 0 if self.rbare else len(CALL_START)   # #5804: a bare `<function=` call has no wrapper
                 body = self.buf[lead:]
-                end, think = call_end(body, self._final, hold=False), body.find(THINK_END)
+                end = call_end(body, self._final, hold=False)
+                think = self._own_end(body) if self.own_think_end else body.find(THINK_END)
                 drop = len(CALL_END)
                 # #4427: as in the answer, a following call opener confirms an omitted closer
                 f = function_end(body, final=self._final)
@@ -3786,7 +3818,7 @@ class OutputParser:
                         if not bare[1]:
                             return out
                         self.state, self.rbare = "rcall", True
-                    elif self.buf.startswith(THINK_END):
+                    elif self.buf.startswith(THINK_END) and (not self.own_think_end or self._own_end(self.buf) == 0):
                         out += self._release(True)
                     elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf) \
                             or (bare is None and self.recover and self.schemas and FUNC_START.startswith(self.buf)):
@@ -3831,7 +3863,7 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = len(self.buf) - i != self._think_token and self._quoted_think_end(i)
+                quoted = i != self._own_end(self.buf) and (self.own_think_end or self._quoted_think_end(i))
                 if quoted is None and self._think_token is not None:
                     quoted = True                    # spelt in the text, and the model's own token comes after it
                 if quoted is None:                   # held like a partial tag until the character after it is here

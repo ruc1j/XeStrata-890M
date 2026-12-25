@@ -9260,6 +9260,12 @@ class Service:
                     if phase_ids:
                         sampling = {**phase_ids, **sampling}
         think_end_token = self._think_end_token()
+        parser.own_think_end = think_end_token is not None
+
+        def read(t: int, piece: str) -> list[Event]:
+            """What the parser makes of one token's text."""
+            return parser.feed_token(piece, think_end=True) if t == think_end_token else parser.feed(piece)
+
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         # the loop guard (serve/loop_guard.py): every id goes through it before the parser; it holds back a short
@@ -9271,6 +9277,7 @@ class Service:
             pieces=self._guard_pieces,
             can_close=not harmony,
             think_penalties=loop_guard.think_penalties_setting(),
+            think_end=think_end_token,
         ) if self._loop_guard_on(sampling) else None
         guard_stopped = False                           # the guard ended the answer (a loop that came back)
         # the script guard (serve/script_guard.py): its bias applies from where the thinking ends
@@ -9602,8 +9609,7 @@ class Service:
                                               f"{sg.rewinds} rewinds, or part of it was sent)", flush=True)
                                     sg.follow(was_pending, piece, detok.pending(), len(raw_ids) - 1)
                                 tail = (tail + piece)[-2:]
-                                evs = cut(parser.feed(piece) if t != think_end_token else
-                                          parser.feed_token(piece, think_end=True))
+                                evs = cut(read(t, piece))
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
@@ -9803,7 +9809,7 @@ class Service:
                                         parser.state in ("reasoning", "rcall")
                                         or getattr(parser, "reasoning_now", False)
                                     )
-                                    evs = cut(parser.feed(detok.push(t)))
+                                    evs = cut(read(t, detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -9845,7 +9851,7 @@ class Service:
                                     parser.state in ("reasoning", "rcall")
                                     or getattr(parser, "reasoning_now", False)
                                 )
-                                evs = cut(parser.feed(detok.push(t)))
+                                evs = cut(read(t, detok.push(t)))
                                 self._note(n, evs, st, rate)
                                 for ev in evs:
                                     yield "event", ev
@@ -9915,7 +9921,7 @@ class Service:
                                         parser.state in ("reasoning", "rcall")
                                         or getattr(parser, "reasoning_now", False)
                                     )
-                                    evs = cut(parser.feed(detok.push(t)))
+                                    evs = cut(read(t, detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -9941,7 +9947,7 @@ class Service:
                                         parser.state in ("reasoning", "rcall")
                                         or getattr(parser, "reasoning_now", False)
                                     )
-                                    evs = cut(parser.feed(detok.push(t)))
+                                    evs = cut(read(t, detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -9997,6 +10003,7 @@ class Service:
                                                     stream_tools=True, recover=self.tool_call_recovery,
                                                     declared_only=declared_only,
                                                     deferred=deferred or self.undeclared_tool_calls == "call")
+                                    parser.own_think_end = think_end_token is not None
                                     detok, tail, parser_done = Detokenizer(self.tok), "", False
                                     force, budget = None, None
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
@@ -10060,7 +10067,7 @@ class Service:
                             n += 1
                             raw_ids.append(t)
                             thinking_n += parser.state in ("reasoning", "rcall")
-                            evs = cut(parser.feed(detok.push(t)))
+                            evs = cut(read(t, detok.push(t)))
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev

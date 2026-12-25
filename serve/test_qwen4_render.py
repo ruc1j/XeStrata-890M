@@ -347,6 +347,24 @@ class Http(Qwen4Service):
         self.assertEqual((message.get("reasoning_content"), message["content"]),
                          ('Quote "</think>" and the marker "', "ok go"))
 
+    def test_only_the_token_of_its_own_ends_a_qwen4_thinking(self):
+        """The real model names its tag in ordinary tokens: none of these is the end, whatever stands around it."""
+        self.svc.tok = self.engine.tok = tok = TagTokenizer()
+        end = self.engine.scripts[0][-1:]
+        thinking = "It splits on </think>\n</think>\n```\n</think>\n```\nモデルは</think>を書く"
+        answer = "```\n<think>\n</think>\n```\nDone."
+        self.engine.scripts = [tok.encode(thinking) + [tok.END] + tok.encode("\n\n" + answer) + end]
+        self.engine.script = self.engine.scripts[0]
+        message = self.post("/v1/chat/completions", messages=[USER], max_tokens=400)["choices"][0]["message"]
+        self.assertEqual((message.get("reasoning_content"), message["content"]), (thinking, answer))
+        # the server's own closing (the budget is spent) is written with the token too
+        self.engine.scripts = [tok.encode("On </think> I think " * 20) + [tok.END] + end, tok.encode("Sunny.") + end]
+        self.engine.turns = 0
+        message = self.post("/v1/chat/completions", messages=[USER], max_tokens=600,
+                            reasoning_budget_tokens=40)["choices"][0]["message"]
+        self.assertTrue(message["reasoning_content"].startswith("On </think> I think On </think>"))
+        self.assertEqual(message["content"], "Sunny.")
+
     def test_chat_completions_without_thinking(self):
         self.engine.scripts = [self.tok.encode("Sunny.", parse_special=True) + self.engine.scripts[0][-1:]]
         self.engine.script = self.engine.scripts[0]

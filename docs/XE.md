@@ -419,6 +419,10 @@ These came from Strata:
 - serve: where the thinking ended on a backtick or a quote and the answer followed at once, the `</think>` was taken for a
   quotation in the text and the answer came back empty. Qwen4 writes `</think>` as a token of its own, and that token now
   ends the thinking. The rules that judge by the text match upstream's as well.
+- serve (this fork's own): for a model that ends its thinking with a token of its own, a `</think>` in the text of the
+  thinking is no longer read as the end. Asked about the tag 16 times, Qwen4 on the 890M had 7 thinkings cut at a quotation,
+  with the rest of the thinking in the answer; now none. For models without such a token, quotations in Japanese brackets
+  and in backticks with no space before them are told apart too.
 - serve: a tool argument that holds XML elements such as `<parameter name="a">1</parameter>` in a row is no longer cut at the
   first of them.
 - serve: NaN or Infinity written for an argument of a number type is passed on as the text. The headers of JSON and SSE
