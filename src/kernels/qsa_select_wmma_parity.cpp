@@ -7,8 +7,8 @@
 //
 //   1. a float64 oracle: every score must lie inside the bound derived beforehand,
 //          B(q, b) = 2^-9.5 * S(q, b) + 8 * 2^-24 * |score|,  S = the sum of the entry's absolute products;
-//      Strata-rdna3 set it for FP16 operands with FP32 accumulation, and the bf16 x 3 scorer, FP32-level, keeps well
-//      inside it (the worst use of the bound is printed);
+//      Strata-rdna3 set it for FP16 operands with FP32 accumulation (qsa_block_scores_f16, checked the same way), and
+//      the bf16 x 3 scorer, FP32-level, keeps well inside it (the worst use of the bound is printed);
 //   2. the warp kernel (qsa_block_scores) against a host model of its arithmetic, a diagnostic only: which contraction
 //      the compiler chose is reported, not required;
 // then the tail block n_bid must be bitwise the warp kernel's (both use the same arithmetic), entries past n_bid keep
@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
@@ -161,16 +162,34 @@ int bench(int argc, char** argv) {
     }
     std::vector<float> a((size_t) nq * max_blocks), b(a.size());
     par::copy_out(a.data(), d_a, a.size());
-    par::copy_out(b.data(), d_b, b.size());
     double md = 0, ms = 0;
-    for (int64_t i = 0; i < nq; ++i)
-        for (int64_t blk = 0; blk < steps[(size_t) i * k::kStepCount + k::kStepNBid]; ++blk) {
-            const size_t at = (size_t) (i * max_blocks + blk);
-            md = std::max(md, (double) std::fabs(a[at] - b[at]));
-            ms = std::max(ms, (double) std::fabs(a[at]));
-        }
+    auto compare = [&] {
+        par::copy_out(b.data(), d_b, b.size());
+        md = ms = 0;
+        for (int64_t i = 0; i < nq; ++i)
+            for (int64_t blk = 0; blk < steps[(size_t) i * k::kStepCount + k::kStepNBid]; ++blk) {
+                const size_t at = (size_t) (i * max_blocks + blk);
+                md = std::max(md, (double) std::fabs(a[at] - b[at]));
+                ms = std::max(ms, (double) std::fabs(a[at]));
+            }
+    };
+    compare();
     std::printf("context %lld, %lld queries: FP32 tiled %.3f ms, WMMA %.3f ms (%.2fx); largest difference %.3g (scale %.3g)\n",
                 (long long) ctx, (long long) nq, ms_simt, ms_wmma, ms_simt / ms_wmma, md, ms);
+    const uint16_t* keys = nullptr;
+    const double ms_keys = timed([&] { keys = k::qsa_select_keys_f16(d_pooled, active, max_blocks, s, par::stream()); });
+    const double ms_f16 = timed([&] {
+        ok = ok && k::qsa_block_scores_f16(keys, d_dead, d_q, d_steps, nq, max_blocks, s, d_b, par::stream(), active);
+    });
+    if (!ok) std::exit(2);
+    compare();
+    std::printf("  one FP16 product: %.3f ms (%.2fx), the keys' conversion %.3f ms; largest difference %.3g\n", ms_f16,
+                ms_simt / ms_f16, ms_keys, md);
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    int32_t* d_ids = dev.alloc<int32_t>((size_t) nq * cap);
+    std::printf("  the top-k over them: %.3f ms\n", timed([&] {
+        k::qsa_block_topk(d_b, d_steps, nq, max_blocks, cap, s, d_ids, par::stream());
+    }));
     return 0;
 }
 
@@ -195,8 +214,12 @@ int main(int argc, char** argv) {
     };
 
     par::Device dev;
-    for (const Case& cs : cases) {
-        std::printf("case: %s (%lld queries, reach %lld)\n", cs.name, (long long) cs.nq, (long long) cs.reach);
+    constexpr size_t n_cases = std::size(cases);
+    for (size_t run = 0; run < 2 * n_cases; ++run) {   // the bf16 pieces, then one FP16 product (qsa_block_scores_f16)
+        const Case& cs = cases[run % n_cases];
+        const bool f16 = run >= n_cases;
+        std::printf("case: %s%s (%lld queries, reach %lld)\n", f16 ? "FP16, " : "", cs.name, (long long) cs.nq,
+                    (long long) cs.reach);
         const int64_t nq = cs.nq, reach = cs.reach;
         if (nq < 1 || reach < 4) continue;
         std::mt19937 rng(1234);   // NOLINT(bugprone-random-generator-seed): the same data each run.
@@ -226,7 +249,8 @@ int main(int argc, char** argv) {
         std::vector<int32_t> steps((size_t) nq * k::kStepCount, 0);
         for (int64_t i = 0; i < nq; ++i) {
             int32_t* st = &steps[(size_t) i * k::kStepCount];
-            const int64_t n_bid = (i == 0 && cs.nkv0) ? 0 : 1 + (i * 7919) % (reach - 1);
+            // (the FP16 scorer takes a prompt's rows, whose n_bid rise with the position)
+            const int64_t n_bid = (i == 0 && cs.nkv0) ? 0 : 1 + (f16 ? i * (reach - 2) / nq : (i * 7919) % (reach - 1));
             const int64_t n_kv = (i == 0 && cs.nkv0) ? 0 : n_bid * 4 + 1 + (int) (i % 3);
             st[k::kStepPos] = (int32_t) (n_kv - 1);
             st[k::kStepNKv] = (int32_t) n_kv;
@@ -244,8 +268,10 @@ int main(int argc, char** argv) {
         float* d_wmma = dev.upload(sc_wmma);
 
         k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, d_warp, par::stream(), reach);
-        if (!k::qsa_block_scores_wmma(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, d_wmma, par::stream(),
-                                      reach)) {
+        if (f16 ? !k::qsa_block_scores_f16(k::qsa_select_keys_f16(d_pooled, reach, max_blocks, s, par::stream()), d_dead,
+                                           d_q, d_steps, nq, max_blocks, s, d_wmma, par::stream(), reach)
+                : !k::qsa_block_scores_wmma(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, d_wmma, par::stream(),
+                                            reach)) {
             std::printf("SKIP: no WMMA block scorer on this device (gfx1150 only)\n");
             return 77;
         }

@@ -1193,6 +1193,161 @@ sycl::event block_scores_wmma(sycl::queue& q, const float* pooled, const float* 
     });
 }
 
+// XeStrata-890M: the same scores in one FP16 product a head on the matrix cores (after the original XeStrata's
+// BlockScoresBf16WmKernel, 28e40c414, which rounds to BF16; FP16 has the same rate here and three more bits).  Each
+// operand is rounded once, to 11 bits, inside the bound qsa_select_wmma_parity holds the scorers to; the six- and
+// three-product forms above keep FP32's accuracy and are no faster than the FP32 tiled scorer on an integrated GPU.  The
+// keys come converted (qsa_select_keys_f16: once a chunk, half the bytes for every query tile that reads them), the
+// queries are converted a batch.  A work-group: 32 queries x 4 heads by 64 blocks, K = 128 in two halves of 64, one
+// loaded while the other is multiplied.  The query rows are laid out so that a lane's eight elements of a tile are two
+// queries' four heads: the relu and the sum need no shuffle.  Block tiles are the outer range, so that the query tiles
+// running together share a key tile in the L2.
+struct BlockScoresF16Kernel {
+    static constexpr int WGM = 4, WGN = 2, SGM = 2, SGN = 2, WG = WGM * WGN * WARP;   // sub-groups, tiles of each
+    static constexpr int BM = WGM * SGM * 16, BN = WGN * SGN * 16, BK = 64, QT = BM / IDX_HEADS;
+    static constexpr size_t A_HALVES = (size_t) BM * BK, STAGE = A_HALVES + (size_t) BN * BK;
+    static constexpr size_t LOCAL_V4 = (2 * STAGE * sizeof(uint16_t) + (size_t) QT * sizeof(int32_t)) / 16;
+    using V8 = sycl::vec<uint16_t, 8>;
+    const uint16_t* keys = nullptr;
+    const uint16_t* queries = nullptr;
+    const int32_t* steps = nullptr;
+    int64_t nq = 0, max_blocks = 0, reach = 0;
+    float* out = nullptr;
+    sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem;
+
+    [[sycl::reqd_work_group_size(1, WG), sycl::reqd_sub_group_size(WARP)]]
+    void operator()(sycl::nd_item<2> it) const {
+#if STRATA_AMD_WMMA
+        const int64_t b0 = (int64_t) it.get_group(0) * BN, q0 = (int64_t) it.get_group(1) * QT;
+        const int64_t last_block = steps[(sycl::min(q0 + QT, nq) - 1) * kStepCount + kStepNBid];
+        if (b0 >= last_block) return;                  // n_bid rises with the position: nothing for the whole group
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const uint32_t item = (uint32_t) it.get_local_id(1), lane = item % (uint32_t) WARP;
+        const int tid = (int) item, sg_id = tid / WARP;
+        const int sg_m = sg_id / WGN, sg_n = sg_id % WGN;
+        auto* sm = reinterpret_cast<uint16_t*>(smem.get_multi_ptr<sycl::access::decorated::no>().get());
+        auto* s_nbid = reinterpret_cast<int32_t*>(sm + 2 * STAGE);
+        if (tid < QT) s_nbid[tid] = q0 + tid < nq ? steps[(q0 + tid) * kStepCount + kStepNBid] : 0;
+
+        const int64_t b_lim = sycl::min(reach, last_block);
+        const int r0 = (int) (item >> 3u), c8 = (int) (item & 7u), sc = xe::wmma::swiz_chunk<BK>(r0, c8);
+        // the query row a tile's row `rr` holds: rows that differ in a lane's element index only are one query's heads
+        auto query_row = [](uint32_t rr) {
+#if defined(__GFX12__)
+            return (int) rr;                                                       // a lane's rows: 8 (l / 16) + e
+#else
+            return (int) (((rr & 1u) * 2u + (rr >> 3u)) * (uint32_t) IDX_HEADS + ((rr >> 1u) & 3u));   // 2 e + l / 16
+#endif
+        };
+        auto load = [&](int k0, V8 (&av)[4], V8 (&bv)[2]) {
+            const int64_t ko = k0 + (int64_t) c8 * 8;
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const uint32_t r = (uint32_t) (r0 + m * 32);
+                const int row = (int) (r & ~15u) + query_row(r & 15u);
+                av[m] = q0 + row / IDX_HEADS < nq
+                            ? *reinterpret_cast<const V8*>(queries + (q0 * IDX_HEADS + row) * IDX_DIM + ko) : V8(0);
+            }
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const int64_t b = b0 + r0 + (int64_t) m * 32;
+                bv[m] = b < b_lim ? *reinterpret_cast<const V8*>(keys + b * IDX_DIM + ko) : V8(0);
+            }
+        };
+        auto put = [&](int stage, const V8 (&av)[4], const V8 (&bv)[2]) {
+            uint16_t* a = sm + (size_t) stage * STAGE;
+            uint16_t* b = a + A_HALVES;
+#pragma unroll
+            for (int m = 0; m < 4; ++m) *reinterpret_cast<V8*>(a + (size_t) ((r0 + m * 32) * BK + sc * 8)) = av[m];
+#pragma unroll
+            for (int m = 0; m < 2; ++m) *reinterpret_cast<V8*>(b + (size_t) ((r0 + m * 32) * BK + sc * 8)) = bv[m];
+        };
+        xe::wmma::C acc[SGM][SGN];
+#pragma unroll
+        for (int i = 0; i < SGM * SGN; ++i) xe::wmma::fill(sg, acc[i / SGN][i % SGN], 0.0f);
+        auto multiply = [&](int stage) {
+            const auto* a = reinterpret_cast<const sycl::half*>(sm + (size_t) stage * STAGE);
+            const auto* b = a + A_HALVES;
+#pragma unroll
+            for (int k = 0; k < BK; k += 16) {
+                xe::wmma::A<sycl::half> af[SGM];
+#pragma unroll
+                for (int m = 0; m < SGM; ++m)
+                    xe::wmma::load_swiz<sycl::half, BK>(sg, af[m], a, (sg_m * SGM + m) * 16, k);
+#pragma unroll
+                for (int n = 0; n < SGN; ++n) {
+                    xe::wmma::Bc<sycl::half> bf;
+                    xe::wmma::load_swiz<sycl::half, BK>(sg, bf, b, (sg_n * SGN + n) * 16, k);
+#pragma unroll
+                    for (int m = 0; m < SGM; ++m) xe::wmma::mad(sg, acc[m][n], af[m], bf, acc[m][n]);
+                }
+            }
+        };
+        V8 av[4], bv[2];
+        load(0, av, bv);
+        put(0, av, bv);
+        sycl::group_barrier(grp);
+        load(BK, av, bv);
+        multiply(0);
+        put(1, av, bv);
+        sycl::group_barrier(grp);
+        multiply(1);
+#pragma unroll
+        for (int i = 0; i < SGM * SGN; ++i) {
+            const int m = i / SGN, n = i % SGN;
+            const int64_t b = b0 + (int64_t) (sg_n * SGN + n) * 16 + (lane & 15u);
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int qi = (sg_m * SGM + m) * 4 + (int) (lane >> 4u) * 2 + p;
+                if (b >= s_nbid[qi] || b >= max_blocks) continue;      // (0 past the batch's last query)
+                float sum = 0.0f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) sum += sycl::fmax(acc[m][n].v[p * IDX_HEADS + h], 0.0f);
+                out[(q0 + qi) * max_blocks + b] = sum;
+            }
+        }
+#else
+        (void) it;
+#endif
+    }
+};
+
+// `n` values of FP32 rounded to FP16
+void to_f16(sycl::queue& q, const float* from, uint16_t* to, size_t n) {
+    constexpr size_t STEP = 8, GROUP = 256;
+    const size_t items = (n + STEP - 1) / STEP;
+    q.parallel_for(sycl::nd_range<1>((items + GROUP - 1) / GROUP * GROUP, GROUP), [=](sycl::nd_item<1> it) {
+        const size_t i = it.get_global_linear_id();
+        if (i >= items) return;
+        const sycl::float8 v = *reinterpret_cast<const sycl::float8*>(from + i * STEP);
+        *reinterpret_cast<sycl::half8*>(to + i * STEP) = v.convert<sycl::half, sycl::rounding_mode::rte>();
+    });
+}
+
+// The device's buffers of the FP16 scorer: the pooled keys and a batch of queries.
+struct F16SelBuffers {
+    uint16_t *keys = nullptr, *queries = nullptr;
+    size_t keys_cap = 0, queries_cap = 0;
+};
+uint16_t* f16_sel_buffer(sycl::queue& q, bool keys, size_t halves) {
+    static std::mutex mu;
+    static std::unordered_map<sycl::device, F16SelBuffers> bufs;
+    std::lock_guard<std::mutex> lock(mu);
+    F16SelBuffers& s = bufs[q.get_device()];
+    uint16_t*& p = keys ? s.keys : s.queries;
+    size_t& cap = keys ? s.keys_cap : s.queries_cap;
+    if (cap < halves) {
+        if (p != nullptr) {
+            q.wait();
+            sycl::free(p, q);
+        }
+        p = sycl::malloc_device<uint16_t>(halves, q);
+        cap = p != nullptr ? halves : 0;
+    }
+    return p;
+}
+
 // the tail block (b == n_bid, the dead key) of every query, as the warp kernel computes it
 sycl::event block_scores_tail(sycl::queue& q, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                               int64_t max_blocks, float* scores) {
@@ -1254,6 +1409,52 @@ static bool scores_tc(const float* pooled, const float* dead, const float* q_idx
     else if (fast) block_scores_simt<true>(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
     else block_scores_simt<false>(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
     finish(stream, block_scores_tail(q, dead, q_idx, steps, nq, max_blocks, scores), "qsa_block_scores (simt)");
+    return true;
+}
+
+const uint16_t* qsa_select_keys_f16(const float* pooled, int64_t blocks, int64_t rows, const QsaShapes& s, void* stream) {
+    if (blocks <= 0 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return nullptr;
+    auto& q = queue_for(stream);
+    static core::PerDevice<bool> per_device;
+    const bool runs = per_device.get(q.get_device(), [&q] {
+        const sycl::device d = q.get_device();
+        return xe::amd_wmma(d) &&
+               d.get_info<sycl::info::device::local_mem_size>() >= BlockScoresF16Kernel::LOCAL_V4 * 16 &&
+               xe::kernel_work_group<BlockScoresF16Kernel>(q) >= (size_t) BlockScoresF16Kernel::WG;
+    });
+    if (!runs) return nullptr;
+    uint16_t* keys = f16_sel_buffer(q, true, (size_t) std::max(blocks, rows) * IDX_DIM);
+    if (keys != nullptr) to_f16(q, pooled, keys, (size_t) blocks * IDX_DIM);
+    return keys;
+}
+
+bool qsa_block_scores_f16(const uint16_t* keys, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+    using K = BlockScoresF16Kernel;
+    if (nq <= 0) return true;
+    if (keys == nullptr || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    auto& q = queue_for(stream);
+    const size_t values = (size_t) nq * IDX_HEADS * IDX_DIM;
+    uint16_t* queries = f16_sel_buffer(q, false, values);
+    if (queries == nullptr) return false;
+    to_f16(q, q_idx, queries, values);
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    // A launch for each 512 queries: their rows (1 KiB each) stay in the L2 over all the block tiles.  890M (2 MiB of L2),
+    // 2,048 queries over 131K cells: 9.6 ms, the same from 128 to 1,024 a launch, against 18.7 in one launch and 35.6 for
+    // the FP32 tiled scorer (2026-12-25).
+    constexpr int64_t band = 512;
+    const size_t gb = (size_t) ((reach + K::BN - 1) / K::BN);
+    for (int64_t at = 0; at < nq; at += band) {
+        const int64_t n = std::min(band, nq - at);
+        const size_t gq = (size_t) ((n + K::QT - 1) / K::QT);
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem(sycl::range<1>(K::LOCAL_V4), h);
+            h.parallel_for(sycl::nd_range<2>({gb, gq * K::WG}, {1, (size_t) K::WG}),
+                           K{keys, queries + at * IDX_HEADS * IDX_DIM, steps + at * kStepCount, n, max_blocks, reach,
+                             scores + at * max_blocks, smem});
+        });
+    }
+    finish(stream, block_scores_tail(q, dead, q_idx, steps, nq, max_blocks, scores), "qsa_block_scores (f16)");
     return true;
 }
 
@@ -1433,7 +1634,7 @@ static void select_topk_prefill(sycl::queue& q, bool fast, bool old, bool sample
 
 void qsa_select_prefill(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                         int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
-                        float* scores, int32_t* ids, void* stream) {
+                        float* scores, int32_t* ids, void* stream, const uint16_t* keys_f16) {
     if (nq <= 0) return;
     static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
     static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
@@ -1442,7 +1643,8 @@ void qsa_select_prefill(const float* pooled, const float* dead, const float* q_i
     const bool fast = enabled && nq >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
                       q.get_device().get_info<sycl::info::device::local_mem_size>() >=
                           sizeof(float) * (SM_QS + SM_KS) * SM_KC;
-    if (!scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, fast))
+    if (!qsa_block_scores_f16(keys_f16, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks) &&
+        !scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, fast))
         qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
     select_topk_prefill(q, fast, old, sample_on, scores, steps, nq, max_blocks, active_blocks, cap, s, ids, stream);
 }

@@ -98,11 +98,22 @@ bool qsa_block_scores_wmma(const float* pooled, const float* dead, const float* 
                            int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
                            int64_t active_blocks = 0);
 
+/// The pooled keys of blocks [0, blocks) rounded to FP16 for qsa_block_scores_f16, in a buffer of the device's that the
+/// next call writes again (`rows`: the most blocks that will be asked for, its size).  nullptr where that scorer does
+/// not run (no RDNA matrix cores, another geometry) or the buffer did not fit.
+const uint16_t* qsa_select_keys_f16(const float* pooled, int64_t blocks, int64_t rows, const QsaShapes& s, void* stream);
+/// The scores in one FP16 product a head on RDNA's matrix cores: both operands rounded to 11 bits, so near-ties at the
+/// cut may fall the other way.  The rows are a prompt's: n_bid does not fall from one to the next.  False (nothing
+/// launched) without keys.
+bool qsa_block_scores_f16(const uint16_t* keys, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+
 /// Prefill scorer and exact weighted selection for one contiguous batch of rows. `active_blocks` is the
-/// largest n_bid + 1. The diagnostic bypass uses the same scorer and top-k dispatch as before.
+/// largest n_bid + 1. The diagnostic bypass uses the same scorer and top-k dispatch as before.  `keys_f16`: the chunk's
+/// keys from qsa_select_keys_f16, for the FP16 scorer.
 void qsa_select_prefill(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                         int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
-                        float* scores, int32_t* ids, void* stream);
+                        float* scores, int32_t* ids, void* stream, const uint16_t* keys_f16 = nullptr);
 /// Same as `qsa_select_prefill`, ranking complete blocks up to `idx_top_k` and unioning the causal cells of each
 /// query's current block (`qsa_block_topk_with_current` semantics). Updates each step's width.
 void qsa_select_prefill_with_current(const float* pooled, const float* dead, const float* q_idx, int32_t* steps,

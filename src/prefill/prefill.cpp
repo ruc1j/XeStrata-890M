@@ -3383,6 +3383,21 @@ int64_t dense_f16_rows() {
     }();
     return v;
 }
+// XESTRATA_SELECT_F16: from how many blocks (4 cells each) a chunk's block selection scores its queries in one FP16
+// product a head on the matrix cores (qsa_block_scores_f16) instead of FP32 on the shaders; 0: never.  By default on an
+// integrated GPU on the HIP backend, for Qwen4-35B-A3B's width only (Qwen3.8-Flash-Next is frozen as it is).
+const uint16_t* select_keys_f16(const float* pooled, int64_t blocks, int64_t rows, const strata::kernels::QsaShapes& s,
+                                void* stream) {
+    static const int64_t from = [] {
+        if (const char* e = strata::env_get("SELECT_F16"); e != nullptr && e[0] != '\0') {
+            const long long v = std::strtoll(e, nullptr, 10);
+            return v > 0 ? (int64_t) v : INT64_MAX;
+        }
+        return N == 2048 && hip_igpu() ? (int64_t) 256 : INT64_MAX;
+    }();
+    return pooled != nullptr && blocks >= from ? strata::kernels::qsa_select_keys_f16(pooled, blocks, rows, s, stream)
+                                               : nullptr;
+}
 // XESTRATA_PREFILL_R_F16 (0: off): the residual R as FP16 between a prompt chunk's layers, on the devices whose write
 // kernels have the form (hc_residual_f16_ok; Qwen4-35B-A3B's width only).  A write read and wrote 32 KiB of FP32 R a
 // token at each of the 80 halves, a third of what it moves, and the up projection read as much.  The largest value over
@@ -4876,6 +4891,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                 std::min<int64_t>((pos0 + n) / 4 + 1, m.max_blocks), m.cs)
                                : nullptr;
                     const float* score_pooled = use_tw ? tw_pooled : st.idx_pooled;
+                    const uint16_t* keys16 = select_keys_f16(score_pooled, chunk_active, m.max_blocks, s, m.cs);
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
@@ -4890,7 +4906,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else {
                             strata::kernels::qsa_select_prefill(score_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                                 m.max_blocks, active, m.cap, s, m.sel_scores,
-                                                                m.sel_ids + t0 * m.cap, m.cs);
+                                                                m.sel_ids + t0 * m.cap, m.cs, keys16);
                         }
                     }
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
@@ -8996,6 +9012,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                                     std::min<int64_t>((pos0 + n) / 4 + 1, m.max_blocks), cs)
                                    : nullptr;
                         const float* score_pooled = use_tw ? tw_pooled : st.idx_pooled;
+                        const uint16_t* keys16 = select_keys_f16(score_pooled, chunk_active, m.max_blocks, s, cs);
                         for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - q0);
                             const int32_t* steps0 = steps_d + q0 * strata::kernels::kStepCount;
@@ -9007,7 +9024,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             } else {
                                 strata::kernels::qsa_select_prefill(score_pooled, st.idx_dead, m.q_idx + q0 * kIdxQW,
                                                                     steps0, nb, m.max_blocks, active, m.cap, s,
-                                                                    m.sel_scores, m.sel_ids + q0 * m.cap, cs);
+                                                                    m.sel_scores, m.sel_ids + q0 * m.cap, cs, keys16);
                             }
                         }
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(*kv_plane, m.ident_table)
