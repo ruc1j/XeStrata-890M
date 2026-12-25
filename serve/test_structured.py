@@ -403,7 +403,7 @@ class Structured(unittest.TestCase):
                                                            max_context=16384)
                 code, reply = self.request("/v1/chat/completions", req)
                 self.assertEqual(code, 502, reply)
-                self.assertIn("not finite", reply["error"]["message"])
+                self.assertIn("is not of type 'number'", reply["error"]["message"])   # passed on as the text
 
     def test_strict_of_another_type(self):
         # a tool's strict that is not true, false or null is a 400 (count_tokens too), not a silent non-strict; null

@@ -1854,7 +1854,7 @@ def json_args(s: str, props=None, notes: list | None = None, root=None):
             v = param_value(v, schema, root, notes)
             if v is _SKIP:
                 continue
-        args[k] = v
+        args[k] = v if _sendable(v) else json.dumps(v)
     assert tail is not None                 # (every part of the pattern is optional)
     return args, len(ARGS_START) + len(t) - len(body) + end + tail.end()
 
@@ -2486,6 +2486,18 @@ def _text_only(schema, root=None) -> bool:
 _SKIP = object()          # upstream #5493: param_value's "leave this parameter out"
 
 
+def _sendable(value) -> bool:
+    """upstream 8f301fa62: False where `value` is or holds NaN, Infinity or 1e999: JSON has no such number to send."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, (list, dict)):
+        try:
+            json.dumps(value, allow_nan=False)
+        except (ValueError, RecursionError):
+            return False
+    return True
+
+
 def _reopens(schema, root=None) -> bool:
     """upstream #5493: whether a close followed by the same parameter again is part of the value (#4078): a string
     parameter's, or one with no declared type."""
@@ -2532,10 +2544,14 @@ def param_value(text: str, schema, root=None, notes: list | None = None):
             value = lenient_json(text)
         except (ValueError, RecursionError):
             return text
+        if not _sendable(value):
+            return text
         if notes is not None:
             notes.append("a damaged JSON " + ("array" if isinstance(value, list) else "object")
                          + " argument was read as written")
         return value
+    if not _sendable(value):
+        return text
     kind = _json_type(value)
     if kind == "string" and types and types <= {"array", "object"} and value.lstrip().startswith(("[", "{")):
         return param_value(value, schema, root, notes)

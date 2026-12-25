@@ -59,6 +59,14 @@ def check(case, evs, want, stream):
 
 
 class JsonArgs(unittest.TestCase):
+    def test_a_number_json_has_not_stays_text(self):
+        for value, want in (("NaN", "NaN"), ("1e999", "Infinity")):
+            text = '{"pattern": "p", "head_limit": ' + value + "}"
+            for step in (1, 100000):
+                for stream in (True, False):
+                    body = "<tool_call>\n<function=Grep>\n<arguments>" + text + TYPED[TYPED.index("</arguments>"):]
+                    check(self, run(body, step, stream), [("Grep", {"pattern": "p", "head_limit": want})], stream)
+
     def test_each_closer(self):
         for key, text in CASES.items():
             for stream in (False, True):
