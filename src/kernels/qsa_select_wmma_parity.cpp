@@ -105,6 +105,15 @@ double bound_of(double S, double score) { return std::exp2(-9.5) * S + 8 * std::
 
 // --bench: the tiled FP32 scorer (qsa_block_scores_tc, run without STRATA_SELECT_WMMA) against the WMMA one, on random
 // keys and queries, as the prompt path calls them (one call a chunk of queries)
+void set_variable(const char* name, const char* value) {   // an empty value unsets it
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    if (value[0] != '\0') setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
 int bench(int argc, char** argv) {
     const int64_t ctx = argc > 2 ? std::strtoll(argv[2], nullptr, 10) : 32768;
     const int64_t nq = argc > 3 ? std::strtoll(argv[3], nullptr, 10) : 2048;
@@ -146,12 +155,12 @@ int bench(int argc, char** argv) {
     // the WMMA scorer reads the variable's value (2 or 3 pieces) at its own first call, after it is put back
     const char* sel_env = std::getenv("STRATA_SELECT_WMMA");
     const std::string sel_val = sel_env ? sel_env : "";
-    unsetenv("STRATA_SELECT_WMMA");
+    set_variable("STRATA_SELECT_WMMA", "");
     const double ms_simt = timed([&] {
         if (!k::qsa_block_scores_tc(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, d_a, par::stream(), active))
             std::exit(2);
     });
-    if (!sel_val.empty()) setenv("STRATA_SELECT_WMMA", sel_val.c_str(), 1);
+    set_variable("STRATA_SELECT_WMMA", sel_val.c_str());
     bool ok = true;
     const double ms_wmma = timed([&] {
         ok = ok && k::qsa_block_scores_wmma(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, d_b, par::stream(), active);
