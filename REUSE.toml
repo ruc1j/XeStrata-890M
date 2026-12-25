@@ -25,11 +25,11 @@ path = ["data/draft_vocab_ja.bin", "data/gguf_fingerprints.json", "serve/web/loc
 SPDX-FileCopyrightText = ["2026 Niko1221 and the Strata contributors", "2026 MistVVK and the XeStrata contributors"]
 SPDX-License-Identifier = "LGPL-3.0-or-later AND MIT"
 
-# the icon sprite: upstream's as it is (0.2.7)
+# the icon sprite: upstream's up to 0.2.37, kept where 0.2.42 redraws it for its new web app
 [[annotations]]
 path = ["serve/web/sprite.svg"]
-SPDX-FileCopyrightText = ["2026 Niko1221 and the Strata contributors"]
-SPDX-License-Identifier = "MIT"
+SPDX-FileCopyrightText = ["2026 Niko1221 and the Strata contributors", "2026 MistVVK and the XeStrata contributors"]
+SPDX-License-Identifier = "LGPL-3.0-or-later AND MIT"
 
 # XeStrata's own files without a comment of their own: the settings register (tools/settings_register.py writes it),
 # and the expert profiles of the other models

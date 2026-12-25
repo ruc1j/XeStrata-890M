@@ -10,14 +10,14 @@ This document records how XeStrata's engine runs on Intel GPUs and how that was 
 How to use it is in the [README](../README.md) and the [details](DETAILS.md); how to build it, what setup does and the packages it needs, in [BUILD](BUILD.md).
 The Japanese version ([XE.ja.md](XE.ja.md)) is the original; this is its translation.
 
-XeStrata xe0.2.37-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream
+XeStrata xe0.2.42-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream
 version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an
 upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a
 version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on:
 xe0.1.40.2.1).
 It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this
-fork up to upstream Strata 0.2.37 (engine 0.1.89, `7c98495`)
-(the sections from [Integration through Strata 0.1.89](#integration-through-strata-0189) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
+fork up to upstream Strata 0.2.42 (engine 0.1.94, `2002643`)
+(the sections from [Integration through Strata 0.1.94](#integration-through-strata-0194) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
 The same SYCL code is compiled with intel/llvm for NVIDIA GPUs as well (the contrib-llvm build, [Build and run](BUILD.md#build-and-run)).
 Upstream's CUDA build is retired and its sources are removed.
 Upstream Strata (`3ce2523`) keeps them, and each Xe source names the CUDA file it ports in a comment.
@@ -404,6 +404,81 @@ Three interleaved rounds (24,576 slots, cooled between runs): the MTP 31.6 / 31.
 The tokens accepted a round are about the MTP's (about 2.5), but the drafter itself takes 7.8 ms a round (mostly the time the 890M's bandwidth needs to read the 5 layers' 0.5 GB of Q4_0 weights), longer than the MTP's about 4 ms, so decode is 6 to 7% slower. Where upstream measured DFlash2 4 to 12% faster than the MTP on AMD HIP, the cards (Strix Halo, the R9700) have 2.5 to 6 times the bandwidth. Issue #23's estimate (2026-10-24: the drafter's weight reads exceed the MTP's 4 ms, +2 to 3% at best) held. The drafter changes only the drafts; the verify decides the answers.
 
 The attention kernel upstream took from Strata-rdna3 (d31256b79) is here as well, opt-in (`STRATA_DF2_ATTN=3`). It stages Q, K and the transposed V as FP16 in local memory and computes S = Q K^T and O += P V on RDNA's matrix instructions (WMMA). Against a float64 reference it differs by 0.2 to 0.4% of the output's RMS (`dflash2_attention_parity`). Three interleaved rounds on the 890M (six chats, greedy, 400 tokens): the drafter went from 7.89 / 7.72 / 7.72 ms to 7.61 / 7.57 / 7.56 ms a round, and decode was 36.23 / 36.96 / 36.92 against 36.75 / 37.01 / 37.01 tok/s. The MTP in the same rounds: 40.81 / 42.27 / 42.02 tok/s. The answers were the MTP's in all three rounds. Most of the drafter's time is reading its weights, so a faster attention does not close the gap to the MTP. The default stays the FP32 kernel.
+
+## Integration through Strata 0.1.94
+
+Upstream's Strata up to 0.2.42 (engine version 0.1.94, 2026-12-24, 200264325) and the original XeStrata's xe0.2.23-4
+(2026-12-20) were read. Strata has 263 commits here (merges left out), and half of them change only engines this fork
+does not carry (Muse-Glimmer 1.5, NemoChonk, DeepSeek-V4.1). The list, change by change, is `.upstream-0194.md` (the
+repository root, outside git).
+
+<!-- upstream-name: off -->
+
+These came from Strata:
+
+- serve: where the thinking ended on a backtick or a quote and the answer followed at once, the `</think>` was taken for a
+  quotation in the text and the answer came back empty. Qwen4 writes `</think>` as a token of its own, and that token now
+  ends the thinking. The rules that judge by the text match upstream's as well.
+- serve: a tool argument that holds XML elements such as `<parameter name="a">1</parameter>` in a row is no longer cut at the
+  first of them.
+- serve: NaN or Infinity written for an argument of a number type is passed on as the text. The headers of JSON and SSE
+  answers carry `charset=utf-8`.
+- engine: a verify window dropped by a stop stayed in the PLE history and the tail of the QSA index, so the next token's
+  probabilities were off when the conversation went on (890M, Qwen4: a mean KL of 0.0059 against the conversation that was
+  not stopped, and 0.00000 now). `tools/check_stopped_window.py` checks it.
+
+The original XeStrata's xe0.2.23-4 was built as it is on the 890M under Linux and measured in turns with the fork on the same
+model file.
+
+| Item | fork (xe0.2.37-1) | original XeStrata (xe0.2.23-4) |
+| --- | ---: | ---: |
+| decode, greedy, with MTP | 64.6 tok/s | 53.5 tok/s |
+| prefill, 3,389 tokens | 841 tok/s | 655 tok/s |
+| prefill, 14,468 tokens | 801 tok/s | 649 tok/s |
+| decode of the MIX2 file mix-s | — | 42.4 to 44.0 tok/s |
+
+The fork is faster, so it was not merged as a whole. The MIX2 (`.mix`) models were left out too: they are slower on the 890M
+than the present model. These parts were taken:
+
+- the ideas for a long prompt's block scores, attention and top-k (the next section);
+- the web app's "Answer now" button and its setting for the number of thinking tokens;
+- the fix for `script_guard`'s `auto`, which did not work where an answer opens with a long heading;
+- the Apache-2.0 change notices (the first lines of the sources, and `NOTICE`).
+
+<!-- upstream-name: on -->
+
+### Reading long prompts on the 890M (xe0.2.42-1)
+
+Qwen4-35B-A3B read prompts more slowly the longer the conversation was, because QSA scores every block (4 tokens each) for
+every query before it picks some. The scoring, the picking and the attention over the picked cells are faster now. All three
+are chosen for Qwen4's shape on an integrated GPU on HIP. Qwen3.8-Flash-Next's paths are unchanged.
+
+The table compares the installed xe0.2.37-1 with this release, measured in turns with the same server and started with the
+GPU below 50 °C. The first two rows are means of three runs, the conversation's rows one run each.
+
+| What is read | xe0.2.37-1 | xe0.2.42-1 | Difference |
+| --- | ---: | ---: | ---: |
+| a prompt of 3,389 tokens | 827 tok/s | 867 tok/s | +4.8% |
+| a prompt of 14,468 tokens | 798 tok/s | 862 tok/s | +8.0% |
+| tokens 4,555 to 30,049 of a conversation | 762 tok/s | 840 tok/s | +10% |
+| tokens 30,050 to 79,646 | 717 tok/s | 823 tok/s | +15% |
+| tokens 79,647 to 124,624 | 664 tok/s | 795 tok/s | +20% |
+| tokens 124,625 to 175,900 | 620 tok/s | 771 tok/s | +24% |
+
+Decode is as fast as before (64.3 and 64.2 tok/s greedy).
+
+- Block scores: one FP16 product on the matrix cores instead of FP32 products on the shaders. The keys are converted to FP16
+  once a chunk, and the queries are launched 512 at a time so that they stay in the L2. 2,048 queries over a context of 131K
+  tokens take 9.5 ms instead of 35.6 (`XESTRATA_SELECT_F16=0` turns it off).
+- Attention: the int8 products split the queries and the probabilities into one plane (8 bits) instead of three (24 bits). The
+  K/V is int8 as well, so the error is of the same size. A 14,468-token prompt went from 807 to 863 tok/s
+  (`XESTRATA_QSA_PLANES=3` brings the old form back).
+- top-k: the candidates are gathered in order instead of being sorted afterwards. 2,048 queries over 131K tokens take 5.7 ms
+  instead of 8.0. The picked blocks are the same.
+
+The scores and the attention round differently, so a greedy answer can differ from the last release's. Over 628 positions of
+two texts (up to 100K tokens) the mean KL against the old form was 0.017. At the same positions a rounding difference that the
+last release already has (the residual held in FP32 or FP16) gives 0.018. The next token's likelihood (NLL) did not get worse.
 
 ## Integration through Strata 0.1.89
 
