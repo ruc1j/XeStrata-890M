@@ -1279,7 +1279,6 @@
   "composer.answerNow": "Responder agora",
   "composer.answerNowTitle": "Encerrar o raciocínio e responder agora",
   "drawer.thinkingBudget": "Limite de raciocínio",
-  "drawer.thinkingBudgetNote": "vazio = sem limite",
   "drawer.noLimit": "Sem limite",
   "toast.answerNowFailed": "Não foi possível encerrar o raciocínio antecipadamente"
 }

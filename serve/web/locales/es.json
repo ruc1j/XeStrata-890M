@@ -1279,7 +1279,6 @@
   "composer.answerNow": "Responder ahora",
   "composer.answerNowTitle": "Terminar de pensar y responder ahora",
   "drawer.thinkingBudget": "Límite de pensamiento",
-  "drawer.thinkingBudgetNote": "vacío = sin límite",
   "drawer.noLimit": "Sin límite",
   "toast.answerNowFailed": "No se pudo finalizar el pensamiento antes de tiempo"
 }

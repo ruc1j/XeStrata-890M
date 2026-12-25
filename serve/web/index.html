@@ -920,11 +920,11 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
       <div class="seg" id="s-thinking" role="radiogroup" aria-label="Thinking" data-i18n-label="drawer.thinking"></div>
     </div>
     <div class="st-field" id="thinkbudget-field">
-      <label class="st-label" for="s-thinkbudget-n"><span data-i18n="drawer.thinkingBudget">Thinking budget</span> <output id="o-thinkbudget" data-i18n="drawer.thinkingBudgetNote">empty = no limit</output></label>
+      <label class="st-label" for="s-thinkbudget-n"><span data-i18n="drawer.thinkingBudget">Thinking budget</span> <output id="o-thinkbudget" data-i18n="drawer.minpNote">empty = the server's default</output></label>
       <div class="seg seg--4" id="s-thinkbudget" role="radiogroup" aria-label="Thinking budget" data-i18n-label="drawer.thinkingBudget">
-        <button type="button" role="radio" data-v="" data-i18n="drawer.noLimit">No limit</button><button type="button" role="radio" data-v="2048">2K</button><button type="button" role="radio" data-v="8192">8K</button><button type="button" role="radio" data-v="32768">32K</button>
+        <button type="button" role="radio" data-v="0" data-i18n="drawer.noLimit">No limit</button><button type="button" role="radio" data-v="2048">2K</button><button type="button" role="radio" data-v="8192">8K</button><button type="button" role="radio" data-v="32768">32K</button>
       </div>
-      <input class="st-input" id="s-thinkbudget-n" type="number" min="1" step="1" placeholder="No limit" data-i18n-placeholder="drawer.noLimit">
+      <input class="st-input" id="s-thinkbudget-n" type="number" min="0" step="1" placeholder="Server's default" data-i18n-placeholder="drawer.minpDefault">
     </div>
     <div class="st-field">
       <label class="st-label" for="s-sampling"><span data-i18n="drawer.sampling">Sampling</span></label>

@@ -2499,6 +2499,11 @@ async function generateReply(opts = {}) {
   if (shown()) renderChat();
   const controller = new AbortController();
   const me = {controller, msg: m, cut: false, cutAfterTool: false, home, thinking: false, reqId: null, answerNowSent: false};
+  const thinks = (on) => {                    // a new thinking (after a tool, in the same request) can be ended again
+    if (me.thinking === on) return;
+    Object.assign(me, on ? {thinking: true, answerNowSent: false} : {thinking: false});
+    if (shown()) syncAnswerNow();
+  };
   replies.set(home.id, me);
   if (shown()) busy = me;
   setBusy(!!busy);
@@ -2509,7 +2514,7 @@ async function generateReply(opts = {}) {
   const effort = thinkingEffort(settings);
   if (effort) body.reasoning_effort = effort;
   const budget = thinkingBudgetValue(settings);
-  if (budget) body.reasoning_budget_tokens = budget;
+  if (budget != null) body.reasoning_budget_tokens = budget;
   body.script_guard = scriptGuard(settings);
   if (settings.compress) body.context_compress = settings.compress;
   applySamplingFields(body, settings);
@@ -2561,7 +2566,7 @@ async function generateReply(opts = {}) {
       if (round === 0 && opts.resume) {
         // the round the closed page was reading: what it had before that round stays, the round is read from its start
         const base = m.ridBase || {};
-        me.rid = m.rid;
+        me.rid = me.reqId = m.rid;
         m.text = (m.text || "").slice(0, base.text || 0);
         m.reasoning = (m.reasoning || "").slice(0, base.reasoning || 0);
         if (m.tools) m.tools = m.tools.slice(0, base.tools || 0);
@@ -2590,7 +2595,7 @@ async function generateReply(opts = {}) {
           saveChatOf(home);
         }
         replyRead(prev);                                       // the round before, kept in the message just now
-        me.reqId = replyId();
+        me.reqId = me.rid || replyId();                        // (a reply read again keeps its request's id)
         r = await fetch("v1/chat/completions", {method: "POST",
                                                 headers: {...headers(true), "X-Client-Request-Id": me.reqId},
                                                 body: JSON.stringify(body), signal: controller.signal});
@@ -2616,6 +2621,7 @@ async function generateReply(opts = {}) {
           if (j.usage) { usage = j.usage; tokens += j.usage.completion_tokens || 0; }
           if (j.strata_mcp) {
             const x = j.strata_mcp;
+            if (x.event === "start" || x.event === "call") thinks(false);
             if (x.event === "call") { if (!firstAt) firstAt = performance.now(); toolSince.set(x.id, performance.now()); }
             else if (x.event === "result" && toolSince.has(x.id)) { toolMs += performance.now() - toolSince.get(x.id); toolSince.delete(x.id); }
             onTool(m, x);
@@ -2627,17 +2633,18 @@ async function generateReply(opts = {}) {
           if (d.reasoning_content) {
             if (!firstAt) firstAt = performance.now();
             if (!thinkStart) thinkStart = performance.now();
-            if (!me.thinking) { me.thinking = true; if (shown()) syncAnswerNow(); }
+            thinks(true);
             if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) { m.reasoning += "\n\n"; lastTool.rsep = true; }
             m.reasoning += d.reasoning_content;
           }
           if (d.content) {
             if (!firstAt) firstAt = performance.now();
             if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-            if (me.thinking) { me.thinking = false; if (shown()) syncAnswerNow(); }
+            thinks(false);
             if (lastTool && m.text && lastTool.at === m.text.length) { m.text += "\n\n"; lastTool.csep = true; }
             m.text += d.content;
           }
+          if (d.tool_calls) thinks(false);
           for (const c of d.tool_calls || []) {                // the page's own tools (segments.js): it runs them
             const o = own[c.index] || (own[c.index] = {id: "", name: "", args: ""});
             if (c.id) o.id = c.id;
@@ -3282,7 +3289,7 @@ function sharedDefaults(s) {
   const effort = thinkingEffort(s);
   if (effort) d.reasoning_effort = effort;
   const budget = thinkingBudgetValue(s);
-  if (budget) d.reasoning_budget_tokens = budget;
+  if (budget != null) d.reasoning_budget_tokens = budget;
   applySamplingFields(d, s);
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
@@ -3320,12 +3327,12 @@ function thinkingEffort(s) {
   const v = thinkingChosen(s);
   return v && v !== thinkingInfo().default && v !== "on" ? v : undefined;
 }
-function thinkingBudgetValue(s) {
+function thinkingBudgetValue(s) {              // undefined: the server's default; 0: no limit
   if (thinkingChosen(s) === "none") return undefined;
   const raw = String(s.thinkingBudget ?? "").trim();
   if (!raw) return undefined;
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
 }
 function thinkingButtons() {
   const t = thinkingInfo();

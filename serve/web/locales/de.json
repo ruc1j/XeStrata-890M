@@ -1279,7 +1279,6 @@
   "composer.answerNow": "Jetzt antworten",
   "composer.answerNowTitle": "Nachdenken beenden und jetzt antworten",
   "drawer.thinkingBudget": "Denkbudget",
-  "drawer.thinkingBudgetNote": "leer = unbegrenzt",
   "drawer.noLimit": "Unbegrenzt",
   "toast.answerNowFailed": "Nachdenken konnte nicht vorzeitig beendet werden"
 }

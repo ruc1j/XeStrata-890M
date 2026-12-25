@@ -1279,7 +1279,6 @@
   "composer.answerNow": "지금 답변",
   "composer.answerNowTitle": "생각을 마치고 지금 답변하기",
   "drawer.thinkingBudget": "생각 토큰 상한",
-  "drawer.thinkingBudgetNote": "비움 = 무제한",
   "drawer.noLimit": "무제한",
   "toast.answerNowFailed": "생각을 조기에 종료하지 못했습니다"
 }

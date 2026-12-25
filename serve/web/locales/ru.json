@@ -1279,7 +1279,6 @@
   "composer.answerNow": "Ответить сейчас",
   "composer.answerNowTitle": "Завершить размышление и ответить сейчас",
   "drawer.thinkingBudget": "Лимит размышления",
-  "drawer.thinkingBudgetNote": "пусто = без ограничений",
   "drawer.noLimit": "Без ограничений",
   "toast.answerNowFailed": "Не удалось досрочно завершить размышление"
 }

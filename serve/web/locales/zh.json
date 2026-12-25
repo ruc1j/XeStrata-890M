@@ -1279,7 +1279,6 @@
   "composer.answerNow": "立即回答",
   "composer.answerNowTitle": "结束思考并立即回答",
   "drawer.thinkingBudget": "思考令牌上限",
-  "drawer.thinkingBudgetNote": "留空 = 无限制",
   "drawer.noLimit": "无限制",
   "toast.answerNowFailed": "无法提前结束思考"
 }
