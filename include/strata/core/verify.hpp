@@ -85,6 +85,8 @@ public:
     virtual bool commit(int n_keep, std::string& err) = 0;
     /// Verifier::commit_deferred of the next stage
     virtual bool commit_deferred() const = 0;
+    /// Verifier::drop_window of the next stage
+    virtual bool drop_window(std::string& err) = 0;
     virtual bool commit_slot_prefixes(const int* keep, std::string& err) = 0;
     virtual bool wait_commit(std::string& err) = 0;
     virtual void set_sampling(const strata::kernels::SamplerParams& sp) = 0;
@@ -141,6 +143,7 @@ public:
                        int32_t* out, std::string& err) override;
     bool commit(int n_keep, std::string& err) override;
     bool commit_deferred() const override;
+    bool drop_window(std::string& err) override;
     bool commit_slot_prefixes(const int* keep, std::string& err) override;
     bool wait_commit(std::string& err) override;
     void set_sampling(const strata::kernels::SamplerParams& sp) override;
@@ -421,10 +424,13 @@ public:
     /// window that advanced the state itself (see commit) and for a batch window.  serve_skip_stopped_window asks this
     /// before it drops a window nobody will read (upstream 33648fef1).
     bool commit_deferred() const;
-    /// XeStrata-890M: the last window is dropped (serve_skip_stopped_window): no commit follows it.  Its graph ran the GDN
-    /// rows the deferred commit had stashed (set_gdn_defer) but, under STRATA_GDN_ACC, may have left them pending: the
-    /// next flush (set_gdn_defer(false), wait_commit) writes them as after a commit.
-    void drop_window();
+    /// The last window is dropped (serve_skip_stopped_window): no commit follows it, and what its graph advanced before
+    /// the commit (the QSA indexer tails, the PLE history) goes back to where it was (upstream e08288313).  Only while
+    /// commit_deferred(), in the serial loop: a pipelined pair of windows (--pipeline-windows 2) does not come here.
+    /// XeStrata-890M: the graph also ran the GDN rows the deferred commit had stashed (set_gdn_defer) but, under
+    /// STRATA_GDN_ACC, may have left them pending: the next flush (set_gdn_defer(false), wait_commit) writes them as
+    /// after a commit.
+    bool drop_window(std::string& err);
     /// The adaptive tier's routing counts: usage[l * n_expert + e] += 1 for each expert e routed at layer l (of this
     /// verifier's layers) by the last window's first `rows` rows, the rows whose input was the text's (the last
     /// accepted token and the accepted drafts).  The rejected rows' routing is not counted, and neither is a row
@@ -959,7 +965,10 @@ private:
     int8_t* iqr_moe_xq_ = nullptr;                            // T * n_embd: MIX1 shared->routed MoE pre-quantized x
     float* iqr_moe_xs_ = nullptr;                             // T * (n_embd / 128)
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
-    float* redo_hist_ = nullptr;                              // WINDOW_REDO: PLE history snapshot before launch
+    float* redo_hist_ = nullptr;                              // the PLE history before the window's launch
+    void snap_ple_history();                                  // ... kept there, before a window or a tree window
+    /// The QSA indexer tails and the PLE history as they were before the last window (a window retried or dropped).
+    bool restore_before_window(std::string& err);
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
     int max_in_ = 0;
     bool dyn_scratch_ = false;

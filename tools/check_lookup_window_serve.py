@@ -29,10 +29,10 @@ PROMPT = ("<|im_start|>user\nRepeat the following text exactly, three times in a
           "<|im_end|>\n<|im_start|>assistant\n")
 
 
-def prompt_ids(tokenizer_dir: Path) -> list:
+def prompt_ids(tokenizer_dir: Path, text: str = PROMPT) -> list:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import strata_tokenizer as ST
-    return list(ST.Tokenizer.from_dir(str(tokenizer_dir)).encode(PROMPT, parse_special=True))
+    return list(ST.Tokenizer.from_dir(str(tokenizer_dir)).encode(text, parse_special=True))
 
 
 def check(exe, engine_args, ids, max_new=96, start_timeout=900, request_timeout=1200, need_drafts=False, env=None,

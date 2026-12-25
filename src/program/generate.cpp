@@ -18493,10 +18493,15 @@ int main(int argc, char** argv) {
                 // STOP arrived while this window ran: drop it whole (serve_skip_stopped_window).  Not committed, not printed - the server throws
                 // away every token after its STOP - so the session ends at the rows the client was sent and the next request continues
                 // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.  (This fork has no merged
-                // window.)  Verifier::drop_window: the GDN rows the deferred commit still holds are written by the flush after the loop.
+                // window.)  Verifier::drop_window puts back what the window advanced before its commit; the GDN rows the deferred
+                // commit still holds are written by the flush after the loop.
                 if (stop_skip && stop_req.load() &&
                     strata::core::serve_skip_stopped_window(true, true, false, first_window, ver.commit_deferred())) {
-                    ver.drop_window();
+                    if (!ver.drop_window(err)) {
+                        exit_if_gpu_fatal(err);
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
                     finish = "cancel";
                     break;
                 }

@@ -3291,30 +3291,34 @@ bool Verifier::recover_after_release(std::string& err) {
     if (!win_.was_released()) return next_ == nullptr || next_->recover_after_release(err);
     const OnDevice on_device(device_);
     if (!win_.recover_after_release(cs_, err)) return false;
-    if (g_ != nullptr && ss_ != nullptr) {
-        const strata::kernels::QsaShapes s = shapes_of(*g_);
-        const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim;
-        int64_t qi = 0;
-        for (int64_t l = 0; l < lb_; ++l)
-            if (is_qsa_layer(*g_, l)) ++qi;
-        for (int64_t l = lb_; l < le_; ++l) {
-            if (!is_qsa_layer(*g_, l)) continue;
-            if (ss_->qsa_states != nullptr && ss_->qsa_states[qi].idx_tail != nullptr && tail_snap_ != nullptr) {
-                strata::kernels::copy_from_mapped(ss_->qsa_states[qi].idx_tail, tail_snap_ + (size_t) qi * TS, TS,
-                                                  cs_);
-            }
-            ++qi;
-        }
-        if (ss_->ple.ready() && ple_stage() && redo_hist_ != nullptr && window_redo_on()) {
-            const int64_t HS = (int64_t) strata::kernels::NG_HIST * g_->hc_dim();
-            strata::kernels::copy_from_mapped(ss_->ple.hist, redo_hist_, HS, cs_);
-        }
-        if (!strata::gpu::stream_sync(cs_)) {
-            err = std::string("verify: restoring state after release failed: ") + strata::gpu::last_error();
-            return false;
-        }
-    }
+    if (g_ != nullptr && ss_ != nullptr && !restore_before_window(err)) return false;
     return next_ == nullptr || next_->recover_after_release(err);
+}
+
+void Verifier::snap_ple_history() {
+    if (ss_->ple.ready() && ple_stage() && redo_hist_ != nullptr)
+        strata::kernels::copy_from_mapped(redo_hist_, ss_->ple.hist, (int64_t) strata::kernels::NG_HIST * g_->hc_dim(), cs_);
+}
+
+bool Verifier::restore_before_window(std::string& err) {
+    namespace fl = strata::kernels::flash_loop;
+    const int64_t TS = (shapes_of(*g_).idx_block - 1) * g_->idx_key_dim;
+    const bool loop_on = fl::adapter().loaded() && !bypass_loaded_;
+    int64_t qi = 0;
+    for (int64_t l = 0; l < lb_; ++l) qi += is_qsa_layer(*g_, l);
+    for (const fl::Step& stp : fl::schedule(g_->n_layers, g_->qsa_interval, lb_, le_, bypass_loaded_)) {   // record_commit's plan
+        if (!is_qsa_layer(*g_, stp.layer)) continue;
+        const int64_t slot = loop_on ? stp.qsa_slot : qi++;
+        if (ss_->qsa_states != nullptr && ss_->qsa_states[slot].idx_tail != nullptr && tail_snap_ != nullptr)
+            strata::kernels::copy_from_mapped(ss_->qsa_states[slot].idx_tail, tail_snap_ + (size_t) slot * TS, TS, cs_);
+    }
+    if (ss_->ple.ready() && ple_stage() && redo_hist_ != nullptr)
+        strata::kernels::copy_from_mapped(ss_->ple.hist, redo_hist_, (int64_t) strata::kernels::NG_HIST * g_->hc_dim(), cs_);
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("verify: restoring the state before the window failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    return true;
 }
 
 bool Verifier::capture(int T, std::string& err) {
@@ -3803,10 +3807,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     ms_host += ms_since(t0);
     last_win_wait_ms_ = 0.0;
     last_win_pool_ms_ = 0.0;
-    if (do_ple && redo_hist_ != nullptr && window_redo_on()) {
-        const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
-        copy_from_mapped(redo_hist_, ss.ple.hist, HS, cs_);
-    }
+    snap_ple_history();
     auto exec_eager_window = [&]() -> bool {
         const bool eager_res = !kv_cpu_split && mix_loader_ == nullptr && res_graph_ && all_resident();
         eager_kv_split_ = kv_cpu_split;
@@ -4243,6 +4244,7 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
             v.qsa_below_bound_ = prev_below;
         }
     } guard{*this, prev_res_rec, prev_tw, prev_below};
+    snap_ple_history();
     if (!record_window(M, cs_, err)) return false;
     if (!strata::gpu::stream_sync(cs_)) {
         err = std::string("verify: tree window sync: ") + strata::gpu::last_error();
@@ -5335,8 +5337,10 @@ bool Verifier::commit_deferred() const {
     return !self && (next_ == nullptr || next_->commit_deferred());
 }
 
-void Verifier::drop_window() {
+bool Verifier::drop_window(std::string& err) {
+    const OnDevice on_device(device_);
     if (gdn_defer_ && defer_ok()) gdn_pend_ = true;
+    return restore_before_window(err) && (next_ == nullptr || next_->drop_window(err));
 }
 
 namespace { bool g_commit_async = false; }
@@ -5764,6 +5768,7 @@ bool InProcessStage::run_slot_rows(const int* rows, int S, const int32_t* tokens
 }
 bool InProcessStage::commit(int n_keep, std::string& err) { return next_->commit(n_keep, err); }
 bool InProcessStage::commit_deferred() const { return next_->commit_deferred(); }
+bool InProcessStage::drop_window(std::string& err) { return next_->drop_window(err); }
 bool InProcessStage::commit_slot_prefixes(const int* keep, std::string& err) {
     return next_->commit_slot_prefixes(keep, err);
 }
