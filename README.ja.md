@@ -15,7 +15,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 
 ## 890M での速さ
 
-測定環境: Ryzen AI 9 HX 370 / Radeon 890M / RAM 64 GB / Fedora 45（ROCm 7.2.2）/ APU 電力 28 W（既定）。GPU を 50 °C 未満に冷まして交互に測定しています（2026-12-10〜12-12。Qwen4-35B-A3B の表は 2026-12-22）。
+測定環境: Ryzen AI 9 HX 370 / Radeon 890M / RAM 64 GB / Fedora 45（ROCm 7.2.2）/ APU 電力 28 W（既定）。GPU を 50 °C 未満に冷まして交互に測定しています（2026-12-10〜12-12。Qwen4-35B-A3B の表は 2026-12-25）。
 
 ### Qwen3.8-Flash-Next（IQ2_XS、全 24,576 エキスパート RAM 常駐）
 

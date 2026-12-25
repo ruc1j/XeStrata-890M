@@ -420,9 +420,9 @@ These came from Strata:
   quotation in the text and the answer came back empty. Qwen4 writes `</think>` as a token of its own, and that token now
   ends the thinking. The rules that judge by the text match upstream's as well.
 - serve (this fork's own): for a model that ends its thinking with a token of its own, a `</think>` in the text of the
-  thinking is no longer read as the end. Asked about the tag 16 times, Qwen4 on the 890M had 7 thinkings cut at a quotation,
-  with the rest of the thinking in the answer; now none. For models without such a token, quotations in Japanese brackets
-  and in backticks with no space before them are told apart too.
+  thinking is no longer read as the end. Asked about the tag 16 times, Qwen4 on the 890M had thinkings cut at a quotation,
+  with the rest of the thinking in the answer: 11 with xe0.2.37-1 and 7 with upstream's rules alone; now none. For models
+  without such a token, quotations in Japanese brackets and in backticks with no space before them are told apart too.
 - serve: a tool argument that holds XML elements such as `<parameter name="a">1</parameter>` in a row is no longer cut at the
   first of them.
 - serve: NaN or Infinity written for an argument of a number type is passed on as the text. The headers of JSON and SSE
@@ -454,11 +454,13 @@ than the present model. These parts were taken:
 ### Reading long prompts on the 890M (xe0.2.42-1)
 
 Qwen4-35B-A3B read prompts more slowly the longer the conversation was, because QSA scores every block (4 tokens each) for
-every query before it picks some. The scoring, the picking and the attention over the picked cells are faster now. All three
-are chosen for Qwen4's shape on an integrated GPU on HIP. Qwen3.8-Flash-Next's paths are unchanged.
+every query before it picks some. The scoring, the picking and the attention over the picked cells are faster now. The
+scoring and the attention are chosen for Qwen4's shape alone, on an integrated GPU on HIP. The picking (top-k) serves
+Qwen3.8-Flash-Next too, in contexts past 32K tokens; it picks the same blocks, so the answers stay as they were.
 
-The table compares the installed xe0.2.37-1 with this release, measured in turns with the same server and started with the
-GPU below 50 °C. The first two rows are means of three runs, the conversation's rows one run each.
+The table compares the installed xe0.2.37-1 with this release, on the same server. The first two rows are means of three
+runs taken in turns, started with the GPU below 50 °C. The conversation's rows are one run each of one conversation read on
+and on, each part started with the GPU below 60 °C.
 
 | What is read | xe0.2.37-1 | xe0.2.42-1 | Difference |
 | --- | ---: | ---: | ---: |

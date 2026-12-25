@@ -20,7 +20,7 @@ It runs the 125-billion-parameter **[Qwen3.8-Flash-Next](https://huggingface.co/
 
 Hardware: Ryzen AI 9 HX 370 / Radeon 890M / 64 GB RAM / Fedora 45 (ROCm 7.2.2) / 28 W APU power limit (default).
 Runs were interleaved after cooling the GPU below 50 °C (measured 2026-12-10 to 2026-12-12; the Qwen4-35B-A3B table
-on 2026-12-22).
+on 2026-12-25).
 
 ### Qwen3.8-Flash-Next (IQ2_XS, all 24,576 experts resident in RAM)
 
