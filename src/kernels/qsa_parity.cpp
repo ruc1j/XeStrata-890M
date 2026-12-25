@@ -1232,6 +1232,42 @@ int main(int argc, char** argv) try {
         }
     }
 
+    // The top-k over more than 8,192 blocks (a context past 32K cells), whose kernels no case above reaches: the wide
+    // form for a few queries, the sampled form with its fallback for 16 and more.  Random scores, a run of ties across
+    // the cut, and a query of equal scores (every block is in the sample's last bucket): bit for bit the reference's.
+    for (const int64_t max_blocks : {(int64_t) 9218, (int64_t) 32770}) {
+        for (const int64_t nq : {(int64_t) 4, (int64_t) 32}) {
+            const int64_t cap = strata::kernels::qsa_selection_width(MAXC, S);
+            std::vector<float> sc((size_t) (nq * max_blocks), 0.0f);
+            std::vector<int32_t> steps((size_t) (nq * strata::kernels::kStepCount), 0), widths((size_t) nq);
+            uint64_t state = 0x51a7a59117c0deULL;
+            for (int64_t i = 0; i < nq; ++i) {
+                const int64_t n = i == 1 ? 1024 : (max_blocks - 1) * R - i;   // one short query among the long ones
+                strata::kernels::qsa_step_fill(steps.data() + i * strata::kernels::kStepCount, n - 1, S);
+                widths[(size_t) i] = (int32_t) strata::kernels::qsa_selection_width(n, S);
+                float* row = sc.data() + i * max_blocks;
+                for (int64_t b = 0; b <= n / R; ++b) {
+                    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+                    row[b] = i == 3 ? 2.5f : i % 4 == 2 && b % 7 == 0 ? 1.5f : (float) (state >> 40u) / 4194304.0f;
+                }
+                if (n % R != 0) row[n / R] = 1e9f;
+            }
+            Dev<float> d_sc;
+            Dev<int32_t> d_steps, got((size_t) (nq * cap)), ref((size_t) (nq * cap));
+            d_sc.put(sc);
+            d_steps.put(steps);
+            void* stream = &strata::core::Runtime::get().compute();
+            strata::kernels::qsa_block_topk(d_sc.p, d_steps.p, nq, max_blocks, cap, S, got.p, stream);
+            strata::kernels::qsa_block_topk_ref(d_sc.p, d_steps.p, nq, max_blocks, cap, S, ref.p, stream);
+            strata::parity::sync();
+            const std::vector<int32_t> a = got.get((size_t) (nq * cap)), b = ref.get((size_t) (nq * cap));
+            bool same = true;
+            for (int64_t i = 0; i < nq; ++i)
+                same = same && std::equal(a.begin() + i * cap, a.begin() + i * cap + widths[(size_t) i], b.begin() + i * cap);
+            require("top-k over " + std::to_string(max_blocks) + " blocks, " + std::to_string(nq) + " queries", same);
+        }
+    }
+
     // ================= 5. qsa_attend on the loud-cell fixture =================
     // `ref/qsa.py` PROPERTY 8's own numbers: a key with 100 in its first dim against zeros, a value of 10
     // against 1, and q[:,0] = 1.  The logit gap is 100/sqrt(256) = 6.25, so the loud cell takes ~99% of its

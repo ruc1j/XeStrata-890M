@@ -46,7 +46,7 @@ constexpr int SCORE_WARPS = 8;
 constexpr int TOPK_T = 256;
 constexpr int TK_T = 1024, TK_CACHED_T = 512, TK_CACHED_ROUNDS = 17;
 constexpr int TK_SLM_T = 256, TK_SLM_CAP_SM = 4096, TK_SLM_CAP_LG = 8192;
-constexpr int TS_T = 512, TS_CAP = 4096, TS_STRIDE = 8, TS_STRIDE_MAX = 128;
+constexpr int TS_T = 512, TS_CAP = 4096, TS_STRIDE = 8, TS_STRIDE_MAX = 128, TS_RUN = 16;
 constexpr int WARP = 32;
 
 inline uint32_t order_key(float s) {
@@ -438,6 +438,10 @@ sycl::event launch_topk_slm(sycl::queue& q, const float* scores, const int32_t* 
 // blocks to compute a conservative lower bound, filters all blocks in a single global pass into local memory, and
 // runs exact radix selection + ascending emit. Sets fail[qi]=1 on overflow/underflow so a masked wide pass guarantees
 // bit-identical IDs with zero host sync.
+// XeStrata-890M: the candidates arrive in block order, so nothing is sorted (the idea of the original XeStrata's
+// b5d847461, whose filter scans in rounds of one block vector an item): each work-item filters TS_RUN blocks in a row,
+// and one scan of the counts gives it its place.  Before, the filter took the places from an atomic counter and a
+// bitonic sort of up to 4,096 pairs put them back in order.
 template <int BlockSize>
 sycl::event launch_topk_sample(sycl::queue& q, const float* scores, const int32_t* steps, int64_t nq,
                                int64_t max_blocks, int64_t cap, int32_t* ids, int32_t* fail) {
@@ -465,14 +469,16 @@ sycl::event launch_topk_sample(sycl::queue& q, const float* scores, const int32_
                 auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_kv - n_bid * BlockSize); };
                 int ts = TS_STRIDE;
                 while (ts < TS_STRIDE_MAX && nb > (int64_t) TS_CAP * ts) ts <<= 1;
-                const int ns = (int) ((nb + ts - 1) / ts);
+                // (in runs of 8 blocks, so the sample reads a part of the row's cache lines, not every one of them)
+                const int64_t run_b = (int64_t) 8 * ts;
+                const int ns = (int) ((nb + run_b - 1) / run_b) * 8;
                 if (ns > TS_CAP) {
                     if (t == 0) fail[qi] = 1;
                     return;
                 }
                 for (int i = t; i < ns; i += TS_T) {
-                    const int64_t b = (int64_t) i * ts;
-                    s_key[i] = weight(b) ? order_key(sc[b]) : 0u;
+                    const int64_t b = (int64_t) ((uint32_t) i >> 3u) * run_b + ((uint32_t) i & 7u);
+                    s_key[i] = b < nb && weight(b) ? order_key(sc[b]) : 0u;
                 }
                 const int64_t step_b = (int64_t) BlockSize * (int64_t) ts;
                 const int ks_want = (int) (2 * ((width + step_b - 1) / step_b) + 16);
@@ -504,21 +510,26 @@ sycl::event launch_topk_sample(sycl::queue& q, const float* scores, const int32_
                     sycl::group_barrier(grp);
                 }
                 const uint32_t lb = prefix;
-                if (t == 0) { s_meta[0] = 0; s_meta[1] = 0; }
-                sycl::group_barrier(grp);
-                for (int64_t b = t; b < nb; b += TS_T) {
-                    const int w = weight(b);
-                    if (w == 0) continue;
-                    const uint32_t k = order_key(sc[b]);
-                    if (k >= lb) {
-                        const int pos = local_atomic(s_meta[0]).fetch_add(1);
-                        if (pos < TS_CAP) { s_key[pos] = k; s_idx[pos] = int32_t(b); }
-                        local_atomic(s_meta[1]).fetch_add(w);
+                int n = 0, my_cells = 0;
+                for (int64_t from = 0; from < nb; from += (int64_t) TS_T * TS_RUN) {
+                    const int64_t b0 = from + (int64_t) t * TS_RUN;
+                    uint32_t mask = 0;
+#pragma unroll
+                    for (int j = 0; j < TS_RUN; ++j) {
+                        const int64_t b = b0 + j;
+                        const int w = b < nb ? weight(b) : 0;
+                        if (w != 0 && order_key(sc[b]) >= lb) { mask |= 1u << (uint32_t) j; my_cells += w; }
+                    }
+                    const int mine = (int) sycl::popcount(mask);
+                    int pos = n + sycl::exclusive_scan_over_group(grp, mine, sycl::plus<int>());
+                    n = sycl::group_broadcast(grp, pos + mine, TS_T - 1);
+                    for (; mask != 0; mask &= mask - 1, ++pos) {
+                        const int64_t b = b0 + sycl::ctz(mask);
+                        if (pos < TS_CAP) { s_key[pos] = order_key(sc[b]); s_idx[pos] = int32_t(b); }
                     }
                 }
-                sycl::group_barrier(grp);
-                const int n = s_meta[0];
-                if (n > TS_CAP || s_meta[1] < width) {
+                const int cells = sycl::reduce_over_group(grp, my_cells, sycl::plus<int>());
+                if (n > TS_CAP || cells < width) {
                     if (t == 0) fail[qi] = 1;
                     return;
                 }
@@ -550,26 +561,6 @@ sycl::event launch_topk_sample(sycl::queue& q, const float* scores, const int32_
                 }
                 const uint32_t thr = prefix;
                 const int eq_budget = int(width - above);
-                int n2 = 1;
-                while (n2 < n) n2 <<= 1;
-                for (int i = n + t; i < n2; i += TS_T) { s_idx[i] = 0x7fffffff; s_key[i] = 0u; }
-                sycl::group_barrier(grp);
-                for (int kk = 2; kk <= n2; kk <<= 1) {
-                    for (int j = kk >> 1; j > 0; j >>= 1) {
-                        for (int i = t; i < n2; i += TS_T) {
-                            const int p = i ^ j;
-                            if (p > i) {
-                                const bool up = (i & kk) == 0;
-                                const int a = s_idx[i], b = s_idx[p];
-                                if ((a > b) == up) {
-                                    s_idx[i] = b; s_idx[p] = a;
-                                    const uint32_t ka = s_key[i]; s_key[i] = s_key[p]; s_key[p] = ka;
-                                }
-                            }
-                        }
-                        sycl::group_barrier(grp);
-                    }
-                }
                 constexpr int PER = TS_CAP / TS_T;
                 int eqc[PER], gtc[PER];
                 int my_eq = 0;
