@@ -407,24 +407,25 @@ The attention kernel upstream took from Strata-rdna3 (d31256b79) is here as well
 
 ## Integration through Strata 0.1.96
 
-Upstream's Strata up to 0.2.44 (engine version 0.1.96, 2026-12-25, 464a7bde8) were read: 40
-commits, merges left out. All of them are for NemoChonk and Hy4.1-Flash, which this fork does not carry. The engine
-code shared with other models and the Qwen4-35B-A3B engine did not change. The list, change by change, is
-`.upstream-0196.md` (the repository root, outside git).
+Upstream's Strata up to 0.2.44 (engine version 0.1.96, 2026-12-25, 464a7bde8) were read: 40 commits, merges left out.
+All of them are for NemoChonk and Hy4.1-Flash, which this fork does not carry. The engine code shared with other
+models and the Qwen4-35B-A3B engine did not change. The list, change by change, is `.upstream-0196.md` (the repository
+root, outside git).
 
 Nothing was ported. The engine and serve of xe0.2.44-1 behave as those of xe0.2.42-1.
 
-The ideas that could have helped Qwen4 on the 890M were checked against the fork's code and earlier measurements, and left
-out:
+The ideas that could have helped Qwen4 on the 890M were checked against the fork's code and earlier measurements, and
+left out:
 
-- The IQ2 and IQ3 tables in local memory for the experts' down product (upstream's 176a528cf and 9f4a45e89): the same idea,
-  together with a read-ahead, had been measured with Qwen4 on the 890M. Decode went from 62.71 to 62.51 tok/s, so it was not
-  faster (2026-12-21).
-- Reading an expert's weights once for a verify window of 5 rows or more (9f4a45e89): about a fifth of the windows are that
-  wide, and in a window of 5 rows it helps only where all 5 pick the same expert. The expected gain is under 0.5% of decode (an estimate).
+- The IQ2 and IQ3 tables in local memory for the experts' down product (upstream's 176a528cf and 9f4a45e89): the same
+  idea, together with a read-ahead, had been measured with Qwen4 on the 890M. Decode went from 62.71 to 62.51 tok/s,
+  so it was not faster (2026-12-21).
+- Reading an expert's weights once for a verify window of 5 rows or more (9f4a45e89): about a fifth of the windows are
+  that wide, and in a window of 5 rows it helps only where all 5 pick the same expert. The expected gain is under 0.5%
+  of decode (an estimate).
 - Refusing only the request, instead of ending the engine, when the K/V cannot grow (0cf920432): a configuration with
-  `--kv-resident` does not grow the K/V, so this cannot happen there. Without it, a failed growth still ends the engine, and the server starts it again on
-  the next request.
+  `--kv-resident` does not grow the K/V, so this cannot happen there. Without it, a failed growth still ends the
+  engine, and the server starts it again on the next request.
 
 ## Integration through Strata 0.1.94
 
