@@ -127,6 +127,11 @@ function makeIdb(hooks = {}, seed = {}) {
       queueMicrotask(() => { if (hooks.quota || hooks.abort) return; delete data[key]; req.result = true; req.onsuccess && req.onsuccess(); });
       return req;
     },
+    get(key) {
+      const req = request();
+      queueMicrotask(() => { if (hooks.abort) return; req.result = data[key]; req.onsuccess && req.onsuccess(); });
+      return req;
+    },
     getAll() {
       const req = request();
       queueMicrotask(() => { if (hooks.abort) return; req.result = Object.values(data); req.onsuccess && req.onsuccess(); });
@@ -176,6 +181,16 @@ Object.assign(cases, {
     assert.equal(a.idb.records.c1.title, "renamed"); assert.ok(a.idb.records.c0, "the other record is not rewritten");
     a.store.remove("c0"); await wait();
     assert.ok(!("c0" in a.idb.records));
+  },
+  async store_get_reads_one_record_as_it_is_now() {
+    const a = mk({}, {c0: chat("c0")});
+    assert.equal(await a.store.get("c0"), null, "before start: nothing");
+    await a.store.start();
+    assert.equal((await a.store.get("c0")).id, "c0");
+    assert.equal(await a.store.get("none"), null);
+    const b = mk({abort: "DataError"}, {c0: chat("c0")});
+    await b.store.start();
+    assert.equal(await b.store.get("c0"), null, "an aborted read does not hang");
   },
   async store_private_mode_is_memory_only_and_says_so_once() {
     const a = mk({throws: true});

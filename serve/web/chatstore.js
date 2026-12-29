@@ -46,6 +46,16 @@
         req.transaction.onabort = () => resolve([]);        // an aborted read fires abort, not error: do not hang
       });
     }
+    // one chat as the store has it now (another tab may have written it since), null when it is not there
+    function get(id) {
+      return new Promise((resolve) => {
+        if (!db) { resolve(null); return; }
+        const req = db.transaction("chats", "readonly").objectStore("chats").get(id);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+        req.transaction.onabort = () => resolve(null);
+      });
+    }
     // a request that fails because the storage is full aborts the transaction, so it fires abort rather than error
     function watch(t) {
       const warn = () => problem(t.error && t.error.name === "QuotaExceededError" ? "quota" : "failed");
@@ -63,7 +73,7 @@
       t.objectStore("chats").delete(id);
       watch(t);
     }
-    return {start, all, put, remove, get usable() { return !!db; }};
+    return {start, all, get, put, remove, get usable() { return !!db; }};
   }
   const api = {createChatStore};
   root.StrataChatStore = api;

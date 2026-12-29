@@ -169,14 +169,14 @@ function renderSidebar() {
   $("sidebar-foot").textContent = tr("sidebar.foot", {one: "{n} chat · kept in this browser", other: "{n} chats · kept in this browser"}, {n: chats.length});
 }
 
-// a chat on the screen; an answer still being written in it (replies) is the page's busy again
+// a chat on the screen; an answer still being written in it (replies) is the page's busy again.  Showing a chat never writes
+// it (upstream f9397ab28): this tab's copy may be older than what another tab saved, and a click alone put it back over that
 function showChat(c) {
   clearUndo();
   chat = c; chatId = c.id; messages = c.messages;
   busy = replies.get(c.id) || null;
   syncPending();                          // its own waiting messages (queueOf), kept while another chat was open
   store.set("chatId", chatId);
-  chatStore.put(H.cleanChat(chat));       // renderChat renders the list, so the write here does not render it again
   renderChat();
   setBusy(!!busy);
   const q = queueOf();
@@ -192,12 +192,22 @@ function openChat(id) {
   if (!c || c === chat) return;
   closePanel();
   showChat(c);
+  takeNewer(c);
+}
+// the store's copy of a chat in place of this tab's, when another tab wrote it later
+async function takeNewer(c) {
+  const kept = await chatStore.get(c.id);
+  if (!kept || !(kept.time > (c.time || 0)) || replies.has(c.id) || !chats.includes(c)) return;
+  if (c === chat && (busy || panel)) return;
+  Object.assign(c, kept);
+  if (c === chat) { setMessages(c.messages); renderChat(); } else renderSidebar();
 }
 function startChat() {
   if (!messages.length && !chat.parent) { $("input").focus(); return; }          // already a fresh chat
   closePanel();
   const prev = chatId, c = H.newChat();
   chats.push(c);
+  chatStore.put(H.cleanChat(c));
   showChat(c);
   $("input").focus();
   toast("info", tr("chat.newToast", "New chat"), tr("chat.newToastText", "The one you were in is in the list on the left."), 6000,
@@ -213,13 +223,15 @@ function deleteChat(c) {
     releasePending();
     closePanel();
     const next = chats[0] || H.newChat();
-    if (!chats.includes(next)) chats.push(next);
+    if (!chats.includes(next)) { chats.push(next); chatStore.put(H.cleanChat(next)); }
     showChat(next);
+    takeNewer(next);
   } else renderSidebar();
   toast("info", tr("chat.deleted", "Chat deleted"), H.chatTitle(c, untitled()), 6000, {label: tr("undo", "Undo"), run: () => {
     if (chats.includes(c)) return;                  // already put back
     chats.splice(Math.min(i, chats.length), 0, c);  // the display is sorted by time, so only the index matters
-    if (wasOpen) showChat(c); else { chatStore.put(H.cleanChat(c)); renderSidebar(); }
+    chatStore.put(H.cleanChat(c));
+    if (wasOpen) showChat(c); else renderSidebar();
   }});
 }
 // rename: the row turns into a field; Enter or a click outside keeps the name, Escape gives it up
@@ -494,6 +506,7 @@ function branchHere(i) {
   const prev = chatId;
   const c = H.branch(chat, plan.keep, plan.keep.length, tr("branch.title", "Branch of {title}", {title: H.chatTitle(chat, untitled())}));
   chats.push(c);
+  chatStore.put(H.cleanChat(c));
   showChat(c);
   if (plan.draft) fillBox(plan.draft);
   $("input").focus();

@@ -61,6 +61,7 @@ button.st-pill:hover { border-color: var(--st-ink-muted); }
 .st-bubble p, .st-bubble ul, .st-bubble ol { margin: 0 0 var(--st-s-3); }
 .st-bubble ul, .st-bubble ol { padding-left: var(--st-s-6); }
 .st-bubble li + li { margin-top: var(--st-s-1); }
+.st-bubble li > :is(p, ul, ol) { margin: var(--st-s-1) 0 0; }   /* what stands inside an item */
 .st-bubble h3 { font-size: var(--st-fs-lg); margin: var(--st-s-4) 0 var(--st-s-2); color: var(--st-ink); }
 .st-bubble h4 { font-size: var(--st-fs-base); margin: var(--st-s-3) 0 var(--st-s-2); color: var(--st-ink); }
 .st-bubble code.inline { font: 400 .9em var(--st-font-mono); background: var(--st-surface-2); border: 1px solid var(--st-line-soft);

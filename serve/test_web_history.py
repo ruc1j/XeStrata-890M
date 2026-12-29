@@ -65,6 +65,13 @@ class OffIsThePageFromBefore(unittest.TestCase):
         self.assertIn("chatStore.put(H.cleanChat(chat))", self.ui)
         self.assertNotIn("chatStore.put(chat)", self.ui)
 
+    def test_showing_a_chat_never_writes_it(self):
+        # another tab may have written it later: only the places that make or restore a chat, or answer in it, save it
+        show = self.ui[self.ui.index("function showChat(c) {"):self.ui.index("async function takeNewer(c) {")]
+        self.assertIn("function openChat(id) {", show)
+        self.assertNotIn("chatStore.put(", show)
+        self.assertEqual(show.count("takeNewer(c);"), 1)
+
     def test_nothing_about_a_chat_goes_to_the_server(self):
         for name, src in (("app.js", self.app), ("chats-ui.js", self.ui), ("chatstore.js", self.store)):
             for call in re.findall(r'fetch\(\s*([^,)]+)', src):
@@ -80,7 +87,7 @@ class OffIsThePageFromBefore(unittest.TestCase):
     def test_an_interrupted_answer_keeps_what_was_written(self):
         self.assertIn("if (cut) m.interrupted = true;", self.app)
         self.assertIn("busy.cutAfterTool = true; return; }   // let the tool finish", self.app)
-        self.assertIn("settlePending(cut, !m.stopped && !m.error);", self.app)
+        self.assertIn("settlePending(cut, !m.stopped && !m.error && !tooLong && !empty);", self.app)
 
     def test_sending_while_busy_parks_nothing_unless_asked(self):
         # XeStrata always parks a message sent while busy in the chat's queue (1864872af); a saved "wait" reads as

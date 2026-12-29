@@ -1577,16 +1577,34 @@ $("cfg-save").addEventListener("click", () => {
 });
 
 // ------------------------------------------------------------------ Markdown (escaped first, then formatted)
-function inline(s) {
-  const codes = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
-  s = esc(s)
-    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>")
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  // the NUL around a stashed code span is the marker set above
-  // eslint-disable-next-line no-control-regex
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
+// (this and blocks() from upstream Strata 0.2.45's page, f9397ab28 and 8adbe5398, without its footnotes and link references)
+// `row`: a table row -> its cells.  Code spans, links and escapes are drawn first and stand as \0N\0 in the text meanwhile.
+function inline(s, row = false) {
+  if (!row && !/[`*_[~\\\0]/.test(s)) return esc(s);
+  const slots = [];
+  const keep = (html) => `\0${slots.push(html) - 1}\0`;
+  s = s.replace(/\0/g, "\uFFFD").replace(
+    /\\([`*_~|\\[\]])|``((?:[^`]|`(?!`))+)``|`([^`]+)`|\[([^[\]]+)\]\((https?:\/\/(?:[^\s"'<>`\\()]|\([^\s"'<>`\\()]*\))+)\)/g,
+    (raw, escaped, wide, code, label, url) => {
+      if (escaped) return keep(esc(escaped));
+      if (!url) return keep(`<code class="inline">${esc(wide || code)}</code>`);
+      return url.includes("STRATAMATHPLACEHOLDER") ? raw :
+        keep(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${inline(label)}</a>`);
+    });
+  const format = (part) => {
+    let html = esc(part);
+    if (/[*_~]/.test(html)) html = html
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[^\w_])__([^_]+)__(?!\w)/g, "$1<strong>$2</strong>")
+      .replace(/(^|[^*\w])\*([^*\s](?:[^*]*[^*\s])?)\*(?![*\w])/g, "$1<em>$2</em>")
+      .replace(/(^|[^\w_])_([^_\s](?:[^_]*[^_\s])?)_(?!\w)/g, "$1<em>$2</em>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")   // around an italic span made just now
+      .replace(/~~([^~]+)~~/g, "<del>$1</del>");
+    // eslint-disable-next-line no-control-regex
+    return slots.length ? html.replace(/\0(\d+)\0/g, (_, i) => slots[i]) : html;
+  };
+  if (!row) return format(s);
+  return s.trim().replace(/^\||\|$/g, "").split("|").map((cell) => format(cell.trim()));
 }
 // An ```svg or ```html block that is complete gets a Preview button (serve/web/preview.js): the block's own code in a sandboxed
 // frame, built when it is first opened and again when the theme changes. The state lives on the box (data-preview), so it
@@ -1623,56 +1641,102 @@ function codeBlock(lang, code, complete) {
     `<button class="st-btn st-btn--icon" data-chart-code aria-pressed="false" aria-label="${esc(tr("preview.showCode", "Show the code"))}" title="${esc(tr("preview.showCode", "Show the code"))}">${icon("edit")}</button><button class="st-btn st-btn--icon" data-code-copy`) : head;
   return `<div class="st-code"${chart ? " data-mermaid" : ""}>${head2}<pre><code>${esc(code)}</code></pre>${prev}</div>`;
 }
-function blocks(text) {
+function blocks(text, depth = 0) {
   const out = [], lines = text.split("\n");
-  let para = [], list = null;
-  const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
-  const flushList = () => { if (list) out.push(`<${list.tag}>${list.items.map((i) => `<li>${inline(i)}</li>`).join("")}</${list.tag}>`); list = null; };
+  let para = [];
+  const flush = () => { if (para.length) out.push(`<p>${para.join("<br>")}</p>`); para = []; };
+  // an unusually deep reply stops nesting: its lines are then written as text
+  const nested = (body) => (depth < 8 ? blocks(body.join("\n"), depth + 1) : body.map((line) => inline(line)).join("<br>"));
+  const rule = /^ {0,3}([*_-])(?:[ \t]*\1){2,}[ \t]*$/;
+  const item = /^([ \t]*)(?:[-*+]|(\d{1,9})[.)])[ \t]+(.*)$/;
+  const quote = /^ {0,3}> ?/;
   for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
+    const line = lines[i];
     let m;
-    if (!l.trim()) { flushPara(); flushList(); continue; }
-    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); flushList(); out.push(`<${m[1].length <= 2 ? "h3" : "h4"}>${inline(m[2])}</${m[1].length <= 2 ? "h3" : "h4"}>`); continue; }
-    if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
-    if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
-    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-      flushPara(); flushList();
-      const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
-      let html = `<table><thead><tr>${cells(l).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`;
-      i += 2;
-      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) html += `<tr>${cells(lines[i++]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
-      i--;
-      out.push(html + "</tbody></table>");
+    if (!line.trim()) { flush(); continue; }
+    // a code block ends at the same marker, at least as wide as its opener; one still open is still being written
+    if ((m = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/)) && i + 1 < lines.length && (m[2][0] === "~" || !m[3].includes("`"))) {
+      flush();
+      const code = [], marker = m[2], indent = m[1].length;
+      while (++i < lines.length) {
+        const part = lines[i], close = part.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+        if (close && close[1][0] === marker[0] && close[1].length >= marker.length) break;
+        code.push(indent ? part.slice(Math.min(indent, part.match(/^ */)[0].length)) : part);
+      }
+      out.push(codeBlock(m[3].trim(), code.join("\n"), i < lines.length));
       continue;
     }
-    if ((m = l.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
-      flushPara();
-      const tag = m[1] ? "ol" : "ul";
-      if (!list || list.tag !== tag) { flushList(); list = {tag, items: []}; }
-      list.items.push(m[2]);
+    if ((m = line.match(/^ {0,3}(#{1,6})[ \t]+(.*)$/))) {
+      flush();
+      const tag = m[1].length <= 2 ? "h3" : "h4";
+      out.push(`<${tag}>${inline(m[2].replace(/[ \t]+#+[ \t]*$/, ""))}</${tag}>`);
       continue;
     }
-    if (list && /^\s{2,}\S/.test(l)) { list.items[list.items.length - 1] += " " + l.trim(); continue; }
-    flushList();
-    para.push(l);
+    if (rule.test(line)) { flush(); out.push("<hr>"); continue; }
+    if (quote.test(line)) {
+      flush();
+      const body = [line.replace(quote, "")];
+      while (i + 1 < lines.length && quote.test(lines[i + 1])) body.push(lines[++i].replace(quote, ""));
+      out.push(`<blockquote>${nested(body)}</blockquote>`);
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && /^[ \t|:-]+$/.test(lines[i + 1]) && lines[i + 1].includes("|")) {
+      const separators = lines[i + 1].trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      const head = inline(line, true);
+      if (head.length === separators.length && separators.every((c) => /^:?-+:?$/.test(c))) {
+        flush();
+        const align = separators.map((c) => (c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : c.startsWith(":") ? "left" : ""));
+        const tableRow = (cells, tag) => `<tr>${cells.map((cell, j) =>
+          `<${tag}${align[j] ? ` style="text-align:${align[j]}"` : ""}>${cell}</${tag}>`).join("")}</tr>`;
+        out.push(`<table><thead>${tableRow(head, "th")}</thead><tbody>`);
+        i++;
+        while (i + 1 < lines.length && lines[i + 1].includes("|")) out.push(tableRow(inline(lines[++i], true), "td"));
+        out.push("</tbody></table>");
+        continue;
+      }
+    }
+    if ((m = line.match(item))) {
+      flush();
+      const indent = m[1].length, start = m[2] == null ? null : Number(m[2]);
+      const tag = start == null ? "ul" : "ol";
+      out.push(`<${tag}${start != null && start !== 1 ? ` start="${start}"` : ""}>`);
+      for (;;) {
+        out.push("<li>");
+        const leadingFence = /^(?:`{3,}[^`]*|~{3,}.*)$/.test(m[3]);
+        if (!leadingFence) out.push(inline(m[3]));
+        // the item's own lines: the ones indented past its marker, and the blank lines between them
+        const body = leadingFence ? [m[3]] : [], padding = m[0].length - m[3].length;
+        for (let next = i + 1; next < lines.length; next++) {
+          const offset = lines[next].search(/\S/);
+          if (offset < 0) continue;
+          if (offset <= indent) break;
+          while (i + 1 < next) body.push(lines[++i].slice(padding));
+          body.push(lines[++i].slice(Math.min(offset, padding)));
+        }
+        // the last line break of a code block still being written
+        if (body.length && i + 1 < lines.length && !lines[i + 1].trim()) {
+          let end = i + 1;
+          while (end < lines.length && !lines[end].trim()) end++;
+          if (end === lines.length) while (i + 1 < end) body.push(lines[++i].slice(padding));
+        }
+        if (body.length) out.push(nested(body));
+        out.push("</li>");
+        // the list goes on after blank lines too (a loose list): the next item of the same kind and depth
+        let next = i + 1;
+        while (next < lines.length && !lines[next].trim()) next++;
+        m = next < lines.length && lines[next].match(item);
+        if (!m || rule.test(lines[next]) || m[1].length !== indent || (m[2] == null) !== (start == null)) break;
+        i = next;
+      }
+      out.push(`</${tag}>`);
+      continue;
+    }
+    para.push(inline(line));
   }
-  flushPara(); flushList();
+  flush();
   return out.join("");
 }
-function markdown(text) {
-  let html = "", rest = text;
-  for (;;) {
-    const m = rest.match(/(^|\n)```([^\n`]*)\n/);
-    if (!m) { html += blocks(rest); break; }
-    html += blocks(rest.slice(0, m.index));
-    rest = rest.slice(m.index + m[0].length);
-    const end = rest.match(/(^|\n)```[ \t]*(\n|$)/);
-    if (!end) { html += codeBlock(m[2].trim(), rest, false); break; }  // still streaming: no preview of a half-written block
-    html += codeBlock(m[2].trim(), rest.slice(0, end.index), true);
-    rest = rest.slice(end.index + end[0].length);
-  }
-  return html;
-}
+function markdown(text) { return blocks(text.replace(/\r\n?/g, "\n")); }
 
 // ------------------------------------------------------------------ Chat
 // The sampling shown until the user changes it is the model card's thinking set. Untouched, the page sends NO sampling
@@ -2544,7 +2608,7 @@ async function generateReply(opts = {}) {
   if (health.web_search && $("chat-search").value !== "off") body.web_search_options = {};   // the server's search tools
 
   let firstAt = null, thinkStart = null, usage = null, tokens = 0, frame = 0, overflow = false, handoff = false;
-  let unreadable = false, back = false;
+  let unreadable = false, back = false, finish = null;       // finish: the last request's finish_reason
   // the time the server's tools ran (an image made, a search), which tok/s leaves out: the model wrote nothing meanwhile
   let toolMs = 0;
   const toolSince = new Map();
@@ -2562,6 +2626,7 @@ async function generateReply(opts = {}) {
       me.thinking = false;
       me.answerNowSent = false;
       me.reqId = null;
+      finish = null;
       if (shown()) syncAnswerNow();
       if (round === 0 && opts.resume) {
         // the round the closed page was reading: what it had before that round stays, the round is read from its start
@@ -2629,6 +2694,7 @@ async function generateReply(opts = {}) {
             if (me.cutAfterTool && !me.cut && !(m.tools || []).some((t) => t.state === "running")) { me.cut = true; stopReply(me); }
           }
           const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+          if (j.choices && j.choices[0] && j.choices[0].finish_reason) finish = j.choices[0].finish_reason;
           const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
           if (d.reasoning_content) {
             if (!firstAt) firstAt = performance.now();
@@ -2693,6 +2759,11 @@ async function generateReply(opts = {}) {
   const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
   if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
   if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "tool limit reached ({n} rounds, mcp.max_rounds)", {n: m.limit})}`;
+  // an answer the length limit cut, or thinking with no answer after it, looked complete, and the next waiting message was
+  // sent on top of it (upstream f9397ab28)
+  const whole = !m.stopped && !m.error && !handoff && !back;
+  const tooLong = whole && finish === "length", empty = whole && !tooLong && !ran && !(m.text || "").trim();
+  if (tooLong || empty) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tooLong ? tr("chat.lengthLimit", "cut at the length limit") : tr("chat.noAnswer", "no answer was written")}`;
   if (seg && m.used) m.meta = `${m.meta || ""} · ${tr("chat.context", "context {n} of {limit}", {n: fmt(m.used), limit: fmt(seg.limit)})}`;
   replies.delete(home.id);
   if (busy === me) busy = null;
@@ -2734,11 +2805,11 @@ async function generateReply(opts = {}) {
   if (shown()) paintCtxRing();
   if (!shown()) {                                    // its queue goes on when the chat is opened again (showChat)
     const q = queueOf(home.id);
-    if (q.length && (!m.error || m.stopped)) q.go = m.stopped ? "cut" : "done";   // an interjection needs the cut
+    if (q.length && (!m.error || m.stopped) && !tooLong && !empty) q.go = m.stopped ? "cut" : "done";   // an interjection needs the cut
     return;
   }
   scrollDown();
-  settlePending(cut, !m.stopped && !m.error);
+  settlePending(cut, !m.stopped && !m.error && !tooLong && !empty);
 }
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
@@ -2807,6 +2878,22 @@ $("drawer-export").onclick = () => $("export-btn").onclick();
 // pictures and text files: the attach button, dropping them on the chat, or pasting a picture (issue #30)
 const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|mq4|mq5|mqh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
 const MAX_TEXT_FILE = 512 * 1024;
+// a text file's bytes -> {text, encoding: "" for UTF-8}; null: in none of these encodings.  FileReader's readAsText turned a
+// Shift_JIS file into replacement characters without a word (upstream f9397ab28 refuses one; here the Japanese encodings
+// are read).  EUC-JP before Shift_JIS, whose single-byte katakana take most short EUC-JP texts.
+function decodeText(buffer) {
+  const b = new Uint8Array(buffer), names = {"utf-8": "", "euc-jp": "EUC-JP", "shift_jis": "Shift_JIS", "utf-16le": "UTF-16", "utf-16be": "UTF-16"};
+  const order = b[0] === 0xff && b[1] === 0xfe ? ["utf-16le"] : b[0] === 0xfe && b[1] === 0xff ? ["utf-16be"] : ["utf-8", "euc-jp", "shift_jis"];
+  for (const e of order) {
+    try {
+      const text = new TextDecoder(e, {fatal: true}).decode(b);
+      // some decoders pass a Shift_JIS lead byte through EUC-JP as a control character
+      if (!e.startsWith("utf") && /[\u0080-\u009f]/.test(text)) continue;
+      return {text, encoding: names[e]};
+    } catch (err) { /* not this one */ }
+  }
+  return null;
+}
 function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
          TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
@@ -2828,12 +2915,15 @@ function addFiles(files) {
     if (f.size > MAX_TEXT_FILE) { toast("warn", tr("file.big", "File too large"), tr("file.bigText", "{name} is over 512 KB.", {name: f.name})); continue; }
     const r = new FileReader();
     r.onload = () => {
-      const text = String(r.result);
+      const got = decodeText(r.result);
+      if (!got) { toast("warn", tr("file.encoding", "Unknown text encoding"), tr("file.encodingText", "{name} is not UTF-8, UTF-16, Shift_JIS or EUC-JP. Save it as UTF-8 and attach it again.", {name: f.name})); return; }
+      const {text, encoding} = got;
+      if (!text) { toast("warn", tr("file.empty", "Empty file"), tr("file.emptyText", "{name} has no text in it.", {name: f.name})); return; }
       if (text.includes("\u0000")) { toast("warn", tr("file.notText", "Not a text file"), tr("file.binaryText", "{name} looks like a binary file.", {name: f.name})); return; }
-      attachments.push({kind: "file", name: f.name, text});
+      attachments.push({kind: "file", name: f.name, text, ...(encoding ? {encoding} : {})});
       renderAttachments();
     };
-    r.readAsText(f);
+    r.readAsArrayBuffer(f);
   }
 }
 // a file's text in the message, fenced with more backticks than it contains itself
@@ -2856,7 +2946,7 @@ function attachChip(a, kind) {
   const can = a.url || typeof a.text === "string";
   const n = document.createElement(can ? "button" : "span");
   n.className = "chip__name";
-  n.textContent = name;
+  n.textContent = a.encoding ? `${name} · ${a.encoding}` : name;
   if (can) {
     n.type = "button";
     n.setAttribute("aria-label", tr("file.show", "Show {name}", {name}));
