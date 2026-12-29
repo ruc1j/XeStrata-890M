@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // The chat's Markdown (inline and blocks in serve/web/app.js), run in Node with a plain codeBlock.
 //   node serve/test_web_markdown.js      (serve/test_web_markdown.py runs it too and skips when node is missing)
+/* global require, __dirname */   // Node
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

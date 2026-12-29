@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""The chat's Markdown and the encodings of an attached text file (serve/web/app.js), run in Node, and what the page does
-with an answer the length limit cut (serve/test_web_markdown.js)."""
+"""The chat's Markdown and the encodings of an attached text file (serve/web/app.js), run in Node
+(serve/test_web_markdown.js), and what the page does with an answer the length limit cut."""
 from __future__ import annotations
 
 import shutil

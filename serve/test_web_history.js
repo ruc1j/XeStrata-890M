@@ -7,6 +7,7 @@
 // resolves by itself; a database already at version 1 does not run onupgradeneeded; requests answer on a later tick.
 // (The stub and its cases are from PR #1787 by Scotty-Hudson, rebuilt for the split modules.)
 //   node serve/test_web_history.js      (serve/test_web_history.py runs it too and skips when node is missing)
+/* global process */   // Node
 "use strict";
 const assert = require("node:assert/strict");
 const path = require("node:path");

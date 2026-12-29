@@ -46,7 +46,7 @@ int main() {
     CHECK(evicted_delta_ms(r0, r0_same) == 0);
 
     // Repair flow: slot 1 corrupted once and fixed on first recopy; slot 2 stays broken; slot 0 and 3 clean.
-    struct Item { int slot; bool ok; bool fixable; int recopies = 0; };
+    struct Item { int slot = 0; bool ok = false; bool fixable = false; int recopies = 0; };
     std::vector<Item> items = {
         {0, true,  true,  0},
         {1, false, true,  0},
