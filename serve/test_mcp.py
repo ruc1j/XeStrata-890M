@@ -18,6 +18,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
@@ -476,6 +477,30 @@ class ToolLoop(unittest.TestCase):
         self.assertNotIn("<tools>", final_prompt)
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
         self.assertEqual(chunks[-1]["usage"]["prompt_tokens"], len(self.engine.prompts[2]))
+
+    def test_max_rounds_keeps_the_tools_in_qwen4_s_prompt(self):
+        """Upstream 9d176d9d7: Qwen4's tools stand in its first system turn, so the last answer's prompt keeps them (the
+        engine holds that prefix) and the call's token is banned instead."""
+        self.start(call_script("fake__echo", text="first result"),
+                   call_script("fake__echo", text="second result"), "</think>\n\nSummary.")
+        seen, generate = [], self.engine.generate
+
+        def record(ids, max_new, sampling, cancel, embeddings=None):
+            seen.append(sampling or {})
+            return generate(ids, max_new, sampling, cancel, embeddings)
+        with mock.patch.object(self.svc, "_qwen4_template", lambda: True), \
+                mock.patch.object(self.svc, "_tool_call_opener_ids", lambda: [7]), \
+                mock.patch.object(self.engine, "generate", record):
+            code, text = self.post({"strata_mcp": True})
+        self.assertEqual(code, 200, text)
+        self.assertEqual(len(self.engine.prompts), 3)
+        before, last = self.engine.prompt_text(1), self.engine.prompt_text(2)
+        self.assertIn("Tools you may call", last)
+        self.assertIn("No tools are available for this final reply", last)
+        turn = before.rindex("\nassistant\n")
+        self.assertEqual(last[:turn], before[:turn])                 # the conversation so far is the same prefix
+        self.assertEqual(seen[2]["logit_bias"], {7: -100.0})
+        self.assertNotIn("logit_bias", seen[1])
 
     def test_stop_during_a_tool(self):
         """Closing the connection while a slow tool runs stops the tool (notifications/cancelled) and the loop."""

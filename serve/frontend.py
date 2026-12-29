@@ -439,6 +439,12 @@ ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + FILE_PARTS + ("thinking", "tool_use
                                                            "tool_addition")
 
 
+# upstream e7e5c9a9a (#11461): a video left out without a word had the model answer about a clip it never got.  In the
+# newest user message it is a 400; in an older one a note stands in its place, so that the conversation goes on.
+VIDEO_PARTS = ("video_url", "video", "input_video")
+VIDEO_NOTE = "[a video was here; this server does not read video]"
+
+
 def _check_parts(content, path: str, kinds):
     """A request's content parts (on chat) or content blocks (on messages), looked at while the request is converted.
     A part whose type this server does not read (a file, audio, a document, Anthropic's tool_reference,
@@ -467,6 +473,10 @@ def _check_parts(content, path: str, kinds):
             if not isinstance(refusal, str):
                 raise ValueError(f"{path}[{j}].refusal must be a string")
             out[j] = {"type": "text", "text": refusal}
+        elif kind in VIDEO_PARTS and "text" in kinds:
+            if out is content:
+                out = list(content)
+            out[j] = {"type": "text", "text": VIDEO_NOTE}
         elif kind not in kinds:
             LOGGER.debug("%s[%d].type: content part of type %r is not read by this server; left out of the prompt",
                          path, j, kind)
@@ -890,7 +900,9 @@ def _chat_tool(t):
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
-    for i, m in enumerate(_object_list(req.get("messages"), "messages")):
+    given_messages = _object_list(req.get("messages"), "messages")
+    last_user = max((i for i, m in enumerate(given_messages) if m.get("role") == "user"), default=-1)
+    for i, m in enumerate(given_messages):
         role = m.get("role")
         if role == "developer":
             role = "system"
@@ -901,6 +913,9 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             if isinstance(part, dict) and part.get("type") == "input_audio":
                 raise ValueError(f"messages[{i}].content[{j}]: input_audio is not supported: this model does not "
                                  "read audio")
+            if isinstance(part, dict) and part.get("type") in VIDEO_PARTS and i == last_user:
+                raise ValueError(f"messages[{i}].content[{j}]: {part['type']} is not supported: this server does not "
+                                 "read video; send its frames as image_url parts")
             if isinstance(part, dict) and part.get("type") == "file":
                 file_item(part, f"messages[{i}].content[{j}]")   # a file_id or no data is a 400 here
         # an image (or a file) is read in a user, tool or assistant message; the system prompt takes text only, as
@@ -2800,6 +2815,25 @@ def _closing_tag_stub(text: str) -> bool:
     return len(s) >= 2 and any(tag.startswith(s) for tag in (*_CLOSING_HOLD, THINK_END))
 
 
+class _ToolAliases(dict):
+    """Other spellings of the declared tools' names -> the declared name.  Besides the ones listed, `NAME=rest` for a
+    declared NAME (upstream e7e5c9a9a, #11406: Qwen writes a parameter into the tag, `<function=exec_command=cmd>`)."""
+
+    def __init__(self, given: dict, declared):
+        super().__init__(given)
+        self.declared = declared
+
+    def __contains__(self, name) -> bool:
+        return self.get(name) is not None
+
+    def get(self, name, default=None):
+        got = super().get(name)
+        if got is None and isinstance(name, str) and "=" in name and name not in self.declared:
+            head = name.partition("=")[0].strip()
+            got = head if head in self.declared else None
+        return default if got is None else got
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -2869,8 +2903,8 @@ class OutputParser:
                     aliases.setdefault("mcp__" + rest.rsplit("__", 1)[1], set()).add(name)
             elif "__" not in name:
                 aliases.setdefault("mcp__" + name, set()).add(name)
-        self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
-                        if len(names) == 1 and alias not in self.schemas}
+        self.aliases = _ToolAliases({alias: next(iter(names)) for alias, names in aliases.items()
+                                     if len(names) == 1 and alias not in self.schemas}, self.schemas)
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
         self.unread_names: list[str] = []   # the names (first few) of those naming a tool the request did not declare
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as

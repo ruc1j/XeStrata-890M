@@ -4769,8 +4769,15 @@ class Vision:
         return f"{h}:{eff_max}:{eff_min}:{kind}", f"{h}-{eff_max}-{eff_min}-{kind}"
 
     def _splice_hit(self, key: str, stem: str, kind: str) -> bool:
-        if key in self.cache:
-            return True
+        entry = self.cache.get(key)
+        if entry is not None:
+            if entry[0].is_file():
+                return True
+            # upstream 48344a5b4 (#9271): the file is gone (a cleaner of /tmp took it, the folder stayed): restored or
+            # encoded again below, where the entry alone failed every turn of that chat until the restart
+            self.cache.pop(key, None)
+            getattr(self, "_media_handles", {}).pop(key, None)
+            getattr(self, "_path_handles", {}).pop(str(entry[0]), None)
         splice = getattr(self, "splice", None)
         scope = getattr(self, "splice_scopes", {}).get(kind)
         if splice is None or scope is None:
@@ -9974,14 +9981,16 @@ class Service:
                                     one_done = ev.kind == "tool_call"
                                 yield "event", ev
                             parser_done = True
-                            dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
+                            dead = hold.dead() if hold.held and not hold.calls else None
                             if dead is not None:
                                 names = [x for x in markup_names(hold.text) if x not in declared]
                                 kind = "rejected" if names else dead[1]
                                 near = closest_declared(names[0], declared) if names else None
                                 note = tool_retry_note(kind, names[:3], declared, near)
                                 extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
-                                                        + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                                        + "\n<|im_start|>assistant\n"
+                                                        + ("<think></think>" if self._qwen4_template()
+                                                           else "<think>\n\n</think>\n\n")
                                                         + (forced_text or ""), parse_special=True)
                                 if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     dropped = hold.drop()
@@ -10341,17 +10350,38 @@ def _line_start(s: str, i: int) -> bool:
     return not head or head.endswith("\n")
 
 
+def _call_follows(after: str) -> bool | None:
+    """Whether the text after a `<tool_call>` written in the middle of a line goes on as a call does: True (`<function=`
+    or a JSON body), None while it may still (nothing yet, or the first characters of `<function=`), else False: prose
+    that names the tag."""
+    s = after.lstrip()
+    if s.startswith((FUNC_START, "{")):
+        return True
+    return None if FUNC_START.startswith(s) else False
+
+
+def _opens_block(s: str, i: int) -> bool:
+    """Whether the `<tool_call>` at s[i] opens a block: at a line start, or after text on the same line, where Qwen4's
+    template writes its calls (upstream 40caa7f12, #11596) - there outside inline code and only with a call's first
+    characters after it."""
+    if _line_start(s, i):
+        return True
+    after = s[i + len(CALL_START):]
+    return (s[s.rfind("\n", 0, i) + 1:i].count("`") % 2 == 0 and bool(after.strip())
+            and _call_follows(after) is not False)
+
+
 def dead_markup_tail(text: str) -> tuple[int, str] | None:
     """The tool-call markup a reply's text ends in: (where the run of blocks at the end starts, "cut_off" |
-    "unreadable"), or None when the text does not end in one.  A block opens with `<tool_call>` (or a bare `<function=`)
-    at a line start, outside a ``` fence; "cut_off": the last block has no closer (`</tool_call>`, or `</function>` for
-    a bare one), "unreadable": it closed (the parser read it as no call).  Text after a block's closer means the reply
-    went on: None."""
+    "unreadable"), or None when the text does not end in one.  A block opens with `<tool_call>` (_opens_block; or a bare
+    `<function=` at a line start) outside a ``` fence; "cut_off": the last block has no closer (`</tool_call>`, or
+    `</function>` for a bare one), "unreadable": it closed (the parser read it as no call).  Text after a block's closer
+    means the reply went on: None."""
     s = text.rstrip()
     start, reason, end = None, None, len(s)
     while True:
         part = s[:end]
-        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _line_start(part, m.start())),
+        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _opens_block(part, m.start())),
                  default=-1)
         ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())),
                  default=-1)
@@ -10402,8 +10432,9 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
 
 
 class ToolMarkupHold:
-    """(a) The answer's text from a tool-call opener at a line start is held back until the reply goes on past the block
-    (then it is sent as it is) or ends in it (then the server may write the reply's end again, once, in place of it).
+    """(a) The answer's text from a tool-call opener is held back until the reply goes on past the block (then it is
+    sent as it is) or ends in it (then the server may write the reply's end again, once, in place of it).  A
+    `<tool_call>` in the middle of a line is held only while what follows it can be a call (_call_follows).
     Unarmed it holds nothing; it always keeps the text it sent, for strata_unread_tool_markup."""
 
     def __init__(self, armed: bool):
@@ -10412,7 +10443,9 @@ class ToolMarkupHold:
         self.text = ""
         self.closed = False                             # a closer (`</tool_call>` / `</function>`) is in the held text
         self.sent: list[str] = []
-        self.prev = ""                                  # the last characters sent (a line start at the reply's start)
+        self.line_blank = True                          # the current line, as sent: nothing but blanks on it yet ...
+        self.line_ticks = 0                             # ... and its backticks (an odd number: inside inline code)
+        self.inline = False                             # the held text opened in the middle of a line
         self.fences = 0                                 # ``` marks sent so far
         self.calls = False                              # a tool call came out: the reply does not end in dead markup
         self.started: set = set()                       # the ids of calls announced (tool_start) ...
@@ -10421,16 +10454,28 @@ class ToolMarkupHold:
     def _send(self, ev: Event) -> Event:
         if ev.text:
             self.sent.append(ev.text)
-            self.prev = (self.prev + ev.text)[-16:]
+            self.line_blank, self.line_ticks = self._line_after(ev.text)
             self.fences += ev.text.count("```")
         return ev
 
-    def _opener(self, text: str) -> int:
+    def _line_after(self, text: str) -> tuple[bool, int]:
+        """The current line's (blank so far, backticks) once `text` is sent too."""
+        k = text.rfind("\n")
+        line = text[k + 1:]
+        blank, ticks = not line.strip(" \t"), line.count("`")
+        return (blank, ticks) if k >= 0 else (blank and self.line_blank, ticks + self.line_ticks)
+
+    def _opener(self, text: str) -> tuple[int, bool]:
+        """Where a tool-call opener stands in `text` and whether that is in the middle of a line; (-1, False): none."""
         for m in _MARKUP_OPENER.finditer(text):
-            seen = self.prev + text[:m.start()]
-            if _line_start(seen, len(seen)) and (self.fences + text[:m.start()].count("```")) % 2 == 0:
-                return m.start()
-        return -1
+            if (self.fences + text[:m.start()].count("```")) % 2:
+                continue
+            blank, ticks = self._line_after(text[:m.start()])
+            if blank:
+                return m.start(), False
+            if m.group() == CALL_START and ticks % 2 == 0 and _call_follows(text[m.end():]) is not False:
+                return m.start(), True
+        return -1, False
 
     def push(self, evs: list) -> list:
         out = []
@@ -10443,29 +10488,38 @@ class ToolMarkupHold:
                 out.append(ev)
                 continue
             text = ev.text or ""
+            if self.inline and _call_follows((self.text + text)[len(CALL_START):]) is False:
+                out += self.release()                   # `<tool_call>` in a sentence: prose, no call
             if not self.held:
-                p = self._opener(text) if self.armed and text else -1
+                p, inline = self._opener(text) if self.armed and text else (-1, False)
                 if p < 0:
                     out.append(self._send(ev))
                     continue
                 if p:
                     out.append(self._send(Event("content", text[:p])))
                 ev, text = Event("content", text[p:]), text[p:]
+                self.inline = inline
             self.held.append(ev)
             self.text += text
             if not self.closed:                         # (until a closer arrives the block is open: held, no scan)
                 near = self.text[-(len(text) + len(CALL_END)):]
                 self.closed = CALL_END in near or FUNC_END in near
-            if self.closed and text.strip() and dead_markup_tail(self.text) is None:
+            if self.closed and text.strip() and self.dead() is None:
                 out += self.release()                   # text after the block: the reply goes on
         return out
 
+    def dead(self) -> tuple[int, str] | None:
+        """dead_markup_tail of the held text.  A bare `<tool_call>` that ends a line of text is prose, no call."""
+        if self.inline and not self.text[len(CALL_START):].strip():
+            return None
+        return dead_markup_tail(self.text)
+
     def release(self) -> list:
-        evs, self.held, self.text, self.closed = self.held, [], "", False
+        evs, self.held, self.text, self.closed, self.inline = self.held, [], "", False, False
         return [self._send(ev) for ev in evs]
 
     def drop(self) -> str:
-        text, self.held, self.text, self.closed = self.text, [], "", False
+        text, self.held, self.text, self.closed, self.inline = self.text, [], "", False, False
         return text
 
     def reply_text(self) -> str:
@@ -10652,6 +10706,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     round_id = 0
     done: dict = {}
     finalizing = False   # PR #3741 (upstream e0469a585): the round after the limit answers with no tools
+    prompt_tools: list | None = None   # the tools its prompt still shows (Qwen4), which that round cannot call
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
@@ -10822,6 +10877,12 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         messages += [{"role": "tool", "content": r} for r in results]
         if rounds >= max_rounds:
             finalizing = True
+            # upstream 9d176d9d7 (#8649, #9426): Qwen4 writes its tools into the first system turn, so a prompt without
+            # them shares nothing with the conversation the engine holds and is read again whole, only for the last
+            # answer.  The tools stay in this prompt and the opener's token is banned, as for tool_choice "none".
+            if svc._qwen4_template() and svc._tool_call_opener_ids():
+                prompt_tools = tools
+                sampling = {**(sampling or {}), "tool_choice": "none"}
             tools = None
             # a user turn after the results, not a system message: the chat templates take a system message only at
             # the start ("System message must be at the beginning"), as _late_system_to_user turns a client's late one
@@ -10838,7 +10899,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         mcp_req = ({"context_compress": sampling["context_compress"]}
                    if isinstance(sampling, dict) and sampling.get("context_compress") is not None else None)
         try:
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, req=mcp_req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, prompt_tools if finalizing else tools, kw, max_req,
+                                                 req=mcp_req, cancel=cancel)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
             break
