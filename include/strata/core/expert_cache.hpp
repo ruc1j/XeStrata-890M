@@ -260,7 +260,9 @@ public:
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about
     /// bytes produces a plausible token, which is exactly the failure this project has paid for most often.
-    bool verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    /// `scratch`: the caller's buffer for the read (pinned memory makes many of them faster); null: one of its own.
+    bool verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0,
+                     uint8_t* scratch = nullptr);
 
     /// Slots filled so far, for the startup report.
     int64_t fills() const { return fills_.load(std::memory_order_relaxed); }

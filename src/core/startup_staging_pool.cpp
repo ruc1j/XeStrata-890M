@@ -396,9 +396,40 @@ bool fill_slots_pipeline(ExpertCache& cache, const std::vector<PipelineFillItem>
         e = "copy_blob failed";
         return nullptr;
     };
+    // read back on four threads, each into pinned memory of its own: 11 GiB take 3.1 s on the Radeon 890M, and took 3.9 s
+    // on one thread into pageable memory.  A source that copies its blobs out keeps one thread
+    bool any_transient = false;
+    size_t max_nb = 0;
+    for (const PipelineFillItem& it : items) {
+        any_transient = any_transient || src->transient(it.layer, it.expert);
+        max_nb = std::max(max_nb, (size_t) lay.blob_bytes(it.layer, it.expert));
+    }
+    std::vector<char> differs(items.size(), 0);
+    std::atomic<size_t> next{0};
+    const int dev = current_device();   // (per thread)
+    auto check = [&] {
+        const OnDevice on(dev);
+        std::string e;
+        void* pin = nullptr;
+        if (!strata::gpu::alloc_host(&pin, max_nb)) pin = nullptr;
+        for (size_t i = next.fetch_add(1); i < items.size(); i = next.fetch_add(1)) {
+            const PipelineFillItem& it = items[i];
+            const uint8_t* b = blob_of(it, e);
+            differs[i] = b == nullptr || !cache.verify_slot(it.slot, b, e, (int64_t) lay.blob_bytes(it.layer, it.expert),
+                                                            static_cast<uint8_t*>(pin));
+        }
+        if (pin != nullptr) strata::gpu::free(pin);
+    };
+    std::vector<std::thread> pool;
+    for (int t = any_transient ? 1 : 4; t > 1; --t) pool.emplace_back(check);
+    check();
+    for (std::thread& t : pool) t.join();
+    std::vector<PipelineFillItem> bad;
+    for (size_t i = 0; i < items.size(); ++i)
+        if (differs[i]) bad.push_back(items[i]);
     std::string why;   // the last failure's reason
     const hip_preempt::RepairStats st = hip_preempt::verify_and_repair(
-        items.begin(), items.end(),
+        bad.begin(), bad.end(),
         [&](const PipelineFillItem& it, std::string& e) {
             const uint8_t* b = blob_of(it, e);
             const bool ok = b != nullptr && cache.verify_slot(it.slot, b, e, (int64_t) lay.blob_bytes(it.layer, it.expert));
@@ -411,9 +442,9 @@ bool fill_slots_pipeline(ExpertCache& cache, const std::vector<PipelineFillItem>
         });
     std::fprintf(stderr, "xestrata: the driver paused the GPU for %lld ms during the expert cache's fill: %lld slots read back "
                          "in %.1f s, %lld differed, %lld repaired\n",
-                 (long long) hip_preempt::evicted_delta_ms(before, after), (long long) st.checked,
-                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (long long) st.corrupted,
-                 (long long) st.repaired);
+                 (long long) hip_preempt::evicted_delta_ms(before, after), (long long) items.size(),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (long long) bad.size(),
+                 (long long) (bad.size() - (size_t) st.failed));
     if (st.failed == 0) return true;
     err = "fill_slots_pipeline: " + std::to_string(st.failed) + " expert slots still differ after two more copies: " + why;
     return false;

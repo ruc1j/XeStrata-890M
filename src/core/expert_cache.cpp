@@ -1276,7 +1276,8 @@ bool ExpertCache::sync_queued(std::string& err) {
     return true;
 }
 
-bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
+bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes,
+                              uint8_t* scratch) {
     size_t nb = 0;
     if (!slot_copy_size(slot, bytes, nb, err) || host_blob == nullptr) {
         if (host_blob == nullptr) err = "ExpertCache::verify_slot: the host blob is null";
@@ -1290,13 +1291,15 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.
-    std::vector<uint8_t> got((size_t) nb);
-    const bool e = strata::gpu::copy(got.data(), src, (size_t) nb);
+    std::vector<uint8_t> own;
+    if (scratch == nullptr) own.resize((size_t) nb);
+    const uint8_t* const got = scratch != nullptr ? scratch : own.data();
+    const bool e = strata::gpu::copy(scratch != nullptr ? scratch : own.data(), src, (size_t) nb);
     if (!e) {
         err = std::string("ExpertCache::verify_slot: ") + strata::gpu::last_error();
         return false;
     }
-    if (std::memcmp(got.data(), host_blob, (size_t) nb) != 0) {
+    if (std::memcmp(got, host_blob, (size_t) nb) != 0) {
         size_t first = 0;
         while (first < (size_t) nb && got[first] == host_blob[first]) ++first;
         char buf[256];
