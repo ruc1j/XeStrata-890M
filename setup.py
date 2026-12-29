@@ -7116,6 +7116,9 @@ def download_single(url: str, part: Path, total: int, label: str):
     _single_ready(part)
     for attempt in range(30):
         have = part.stat().st_size if part.exists() else 0
+        if total and have > total:                     # longer than the file (upstream 3c4a326dd): another file's or a
+            part.unlink()                              # page's bytes, which stopped every later run at the size check
+            have = 0
         if total and have >= total:                    # stopped after the last byte, before the rename: nothing to
             break                                      # ask for (a range past the end is a 416, retried 30 times)
         try:

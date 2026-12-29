@@ -400,6 +400,14 @@ class Resume(unittest.TestCase):
             self.assertEqual(srv.gets, [(8 * CHUNK, len(DATA) - 1)])        # resumed after piece 7, the gap refetched
             self.assertEqual(files(d), [NAME, NAME + ".done"])
 
+    def test_one_stream_starts_a_part_longer_than_the_file_over(self):
+        with small_pieces(), Server() as srv, tempfile.TemporaryDirectory() as d:
+            (Path(d) / (NAME + ".part")).write_bytes(b"x" * (len(DATA) + 5))
+            with mock.patch.dict(os.environ, {"XESTRATA_DL_CONNECTIONS": "1"}):
+                code, out = run(srv, d)
+            self.assertIsNone(code, out)
+            self.assertEqual((Path(d) / NAME).read_bytes(), DATA)
+
     def test_a_piece_list_of_another_file_starts_over(self):
         with small_pieces(), Server() as srv, tempfile.TemporaryDirectory() as d:
             (Path(d) / (NAME + ".part")).write_bytes(b"x" * (CHUNK * 3))
