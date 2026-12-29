@@ -1627,6 +1627,10 @@ void qsa_select_prefill(const float* pooled, const float* dead, const float* q_i
                         int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
                         float* scores, int32_t* ids, void* stream, const uint16_t* keys_f16) {
     if (nq <= 0) return;
+    // the score rows lie as far apart as the blocks this batch can reach need, not as the whole context's (256 KiB a row
+    // at 262,144 cells, however short the prompt; upstream 513c633fe): `scores` is this function's own scratch
+    static const bool compact = strata::env_auto("SELECT_STRIDE") != 0;
+    if (compact && active_blocks > 0) max_blocks = std::min(max_blocks, (active_blocks + 63) / 64 * 64 + 64);
     static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
     static const bool sample_on = strata::env_auto("TOPK_SAMPLE") != 0;
     static const bool old = strata::env_get("TOPK_OLD") != nullptr;
