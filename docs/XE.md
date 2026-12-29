@@ -10,14 +10,14 @@ This document records how XeStrata's engine runs on Intel GPUs and how that was 
 How to use it is in the [README](../README.md) and the [details](DETAILS.md); how to build it, what setup does and the packages it needs, in [BUILD](BUILD.md).
 The Japanese version ([XE.ja.md](XE.ja.md)) is the original; this is its translation.
 
-XeStrata xe0.2.44-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream
+XeStrata xe0.2.45-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream
 version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.8-1; on an
 upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a
 version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on:
 xe0.1.40.2.1).
 It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries the changes that apply to this
-fork up to upstream Strata 0.2.44 (engine 0.1.96, `464a7bd`)
-(the sections from [Integration through Strata 0.1.96](#integration-through-strata-0196) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
+fork up to upstream Strata 0.2.45 (engine 0.1.97, `233fe3b`)
+(the sections from [Integration through Strata 0.1.97](#integration-through-strata-0197) down to [Integration through Strata 0.1.38](#integration-through-strata-0138)).
 The same SYCL code is compiled with intel/llvm for NVIDIA GPUs as well (the contrib-llvm build, [Build and run](BUILD.md#build-and-run)).
 Upstream's CUDA build is retired and its sources are removed.
 Upstream Strata (`3ce2523`) keeps them, and each Xe source names the CUDA file it ports in a comment.
@@ -404,6 +404,72 @@ Three interleaved rounds (24,576 slots, cooled between runs): the MTP 31.6 / 31.
 The tokens accepted a round are about the MTP's (about 2.5), but the drafter itself takes 7.8 ms a round (mostly the time the 890M's bandwidth needs to read the 5 layers' 0.5 GB of Q4_0 weights), longer than the MTP's about 4 ms, so decode is 6 to 7% slower. Where upstream measured DFlash2 4 to 12% faster than the MTP on AMD HIP, the cards (Strix Halo, the R9700) have 2.5 to 6 times the bandwidth. Issue #23's estimate (2026-10-24: the drafter's weight reads exceed the MTP's 4 ms, +2 to 3% at best) held. The drafter changes only the drafts; the verify decides the answers.
 
 The attention kernel upstream took from Strata-rdna3 (d31256b79) is here as well, opt-in (`STRATA_DF2_ATTN=3`). It stages Q, K and the transposed V as FP16 in local memory and computes S = Q K^T and O += P V on RDNA's matrix instructions (WMMA). Against a float64 reference it differs by 0.2 to 0.4% of the output's RMS (`dflash2_attention_parity`). Three interleaved rounds on the 890M (six chats, greedy, 400 tokens): the drafter went from 7.89 / 7.72 / 7.72 ms to 7.61 / 7.57 / 7.56 ms a round, and decode was 36.23 / 36.96 / 36.92 against 36.75 / 37.01 / 37.01 tok/s. The MTP in the same rounds: 40.81 / 42.27 / 42.02 tok/s. The answers were the MTP's in all three rounds. Most of the drafter's time is reading its weights, so a faster attention does not close the gap to the MTP. The default stays the FP32 kernel.
+
+## Integration through Strata 0.1.97
+
+Upstream's Strata up to 0.2.45 (engine version 0.1.97, 2026-12-29, 233fe3b3d) were read: 391 commits, merges left
+out. 227 of them change only files of models this fork does not carry, the desktop app, Metal or sm_120, and were not
+opened. Another 73 were left out by their subject and the files they change (CUDA alone, or a model not carried). The
+list, change by change, is `.upstream-0197.md` (the repository root, outside git).
+
+Taken into the engine:
+
+- The client's system prompt is reused by new chats (0bcab671d). Qwen4's template writes a system turn of its own (the
+  reasoning effort and the tools) and the client's system prompt as a second one. The checkpoint new chats resume from
+  stood at the end of the first, so every new chat read the client's system prompt again. It now stands at the end of the
+  last leading system turn. A model with one system turn (Qwen3.8-Flash-Next, for example) keeps its place.
+- The rows of QSA's block scores (513c633fe) stood as far apart as the whole context's limit needs. They now stand as far
+  apart as the current length needs, and the same blocks are selected. Prefill of Qwen4 on the 890M, the mean of three
+  rounds, went from 874.9 to 879.6 tok/s at 3,389 tokens and from 864.1 to 865.8 at 14,468, about as much as the runs
+  vary. `XESTRATA_SELECT_STRIDE=0` restores the old form.
+- The experts' load is checked (cf97fd02a, rocm-systems#16406). Upstream reports that on Linux with ROCm, a copy that
+  runs while the driver has the queues stopped can end short without an error. KFD's `evicted_ms` is compared before
+  and after the load; when it grew, every slot is read back and compared with the source file. A slot that differs is
+  copied again, twice at most, and the start fails if it still differs. `XESTRATA_HIP_PREEMPT_VERIFY=0` turns this off;
+  `force` compares at every start.
+
+The second chat with the same system prompt, Qwen4-35B-A3B (abliterated GSQ-RCO IQ3_XXS) on the 890M, up to a reply of
+48 tokens (2026-12-30):
+
+| | xe0.2.44-1 | xe0.2.45-1 |
+| --- | ---: | ---: |
+| With tools, 11,564 tokens | 7.6 s (6,282 reused) | 1.2 s (11,542 reused) |
+| Without tools, 5,292 tokens | 7.4 s (none reused) | 1.3 s (5,273 reused) |
+
+The check found no slot that differed in 6 starts, one of them with the GPU stopped for 62 ms during the load.
+Reading 10,240 slots back takes 3.1 to 3.2 s.
+
+Taken into serve and setup:
+
+- A tool call written right after text, with no line break, is written again once when it cannot be read (40caa7f12,
+  72c380c14). Its XML used to go out as the answer.
+- A call with a parameter in the name, such as `<function=exec_command=cmd>`, is read (e7e5c9a9a).
+- After the web page's limit of tool rounds, Qwen4's conversation is not read again (9d176d9d7). In a conversation of
+  4.2K tokens, the last answer read 72 tokens instead of 3,897.
+- A video in the newest question is an error (e7e5c9a9a); one in an earlier message becomes a note.
+- A picture's embedding file that is gone from /tmp is made again (48344a5b4).
+- A `.part` larger than the file no longer stops setup's download (3c4a326dd).
+
+Taken into the web page (f9397ab28, 8adbe5398):
+
+- Code blocks inside list items keep their line breaks and indentation. Nested lists, `~~~` fences, fences of four or more
+  backticks and numbered lists with blank lines between the items are read too.
+- Opening a chat no longer saves it. With the same chat in two tabs, what one tab wrote could be lost. Sending from a tab
+  that shows an old copy still overwrites the newer one.
+- An answer cut at the length limit, and a reply with no answer, say so, and the next waiting question is not sent.
+- Attached Shift_JIS, EUC-JP and UTF-16 files are read (upstream refuses everything but UTF-8).
+
+Measured and not taken:
+
+- A shorter range for the draft layer (`--mtp-window`): with three questions each at 37K and 60K tokens of context, decode
+  averaged 64.5 tok/s at 32,768, 64.2 at 8,192 and 65.1 at 4,096. The default stays 32,768.
+
+The main ideas left out without a measurement (the list has the reasons):
+
+- Resetting the lookup drafts' acceptance per chat (d12889f91, f9d15a26f), and how sampled replies choose their drafts: the
+  gain cannot be estimated, and the effect on the distribution of the answers would have to be checked.
+- One kernel for the FP16 down rows and the hyper-connection write (366b12b29): the expected gain is under 1% of prefill (an
+  estimate).
 
 ## Integration through Strata 0.1.96
 

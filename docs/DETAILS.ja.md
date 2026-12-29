@@ -250,6 +250,7 @@ Linux で、エンジンの GPU がすべて HIP の backend の統合 GPU の�
 統合 GPU かどうかは、KFD の topology（GPU の node のメモリーが 0）とデバイスの報告で決め、GPU の名前は見ません。
 
 - expert cache を確保したあと（満たす前）と READY の前に、KFD がキューを止めた時間の合計が 2 秒増えなくなるまで待ちます（1 回に最大 10 秒）。`STRATA_NO_KFD_SETTLE=1` で待ちません。
+- expert cache を満たしている間にこの時間が増えたら、満たした枠をすべて読み戻して元のファイルと比べ、違えば書き直します（upstream cf97fd02a）。`XESTRATA_HIP_PREEMPT_VERIFY=0` で切れます。`force` を渡すと、起動のたびに比べます。
 - 読み込みのあと、pack の `dense.bin` と `embd.bin` のファイルのキャッシュを OS に返します。`STRATA_NO_ARENA_CACHE_DROP=1` で返しません。
 - エキスパートの領域に THP（`MADV_HUGEPAGE`）を頼みません。`STRATA_NO_ARENA_THP=0` で頼みます。
 - CPU の分担のバッファーを起動のときに作り、READY の前に、ページ固定していないメモリーとのコピーを行きと帰りで 1 回ずつして、HIP のランタイムの作業領域を先に作ります（`STRATA_KFD_QUIET_LOAD=0` で切れます）。

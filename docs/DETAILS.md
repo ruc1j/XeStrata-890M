@@ -286,6 +286,9 @@ On Linux, when every GPU of the engine is an integrated GPU on the HIP backend, 
 Whether a GPU is integrated is read from the KFD topology (no memory on the GPU's node) and the device's report, never from its name.
 
 - After the expert cache is allocated (before it is filled) and before READY, it waits until the total time the KFD kept the queues stopped has not grown for 2 s (at most 10 s each). `STRATA_NO_KFD_SETTLE=1`: no wait.
+- When that time grew while the expert cache was filled, every filled slot is read back and compared with the source
+  file, and copied again where it differs (upstream cf97fd02a). `XESTRATA_HIP_PREEMPT_VERIFY=0` turns this off;
+  `force` compares at every start.
 - After the load, the file cache of the pack's `dense.bin` and `embd.bin` goes back to the system. `STRATA_NO_ARENA_CACHE_DROP=1` keeps it.
 - It does not ask for THP (`MADV_HUGEPAGE`) on the expert arena. `STRATA_NO_ARENA_THP=0` asks.
 - It makes the CPU share's buffers at the start, and before READY it copies once each way between the device and pageable memory, so that the HIP runtime's staging buffer is made then (`STRATA_KFD_QUIET_LOAD=0` turns this off).

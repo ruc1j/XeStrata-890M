@@ -60,7 +60,7 @@ On AMD GPUs, SYCL code is compiled via intel/llvm (DPC++) targeting HIP and exec
 
 This fork builds strictly in the free-software **free** mode (no oneMKL or CUDA; ROCm is free software) and
 redesigns both compute kernels and memory management for the Radeon 890M. It integrates original XeStrata up to
-`xe0.2.23-3` (2026-12-10), parts of `xe0.2.23-4`, and upstream Strata 0.2.44 (engine 0.1.96) engine, serve, and
+`xe0.2.23-3` (2026-12-10), parts of `xe0.2.23-4`, and upstream Strata 0.2.45 (engine 0.1.97) engine, serve, and
 setup updates ([docs/XE.md](docs/XE.md)), keeping image generation, SVG vectorization, video upscaling,
 translation, LoRA training, and other text models intact.
 
@@ -175,7 +175,7 @@ writes [the settings for the 890M](#the-settings-for-the-890m) automatically.
 
 ### 1. rpm (Fedora 44)
 
-1. Download `xestrata-free-0.2.44-1.fc44.x86_64.rpm` and `SHA256SUMS` from
+1. Download `xestrata-free-0.2.45-1.fc44.x86_64.rpm` and `SHA256SUMS` from
    [Releases](https://github.com/ruc1j/XeStrata-890M/releases/latest) and verify the checksum:
 
    ```bash
@@ -186,7 +186,7 @@ writes [the settings for the 890M](#the-settings-for-the-890m) automatically.
    libraries (HIP, rocBLAS, hipBLASLt) come in as recommended dependencies:
 
    ```bash
-   sudo dnf install ./xestrata-free-0.2.44-1.fc44.x86_64.rpm
+   sudo dnf install ./xestrata-free-0.2.45-1.fc44.x86_64.rpm
    sudo usermod -aG render,video $USER
    ```
 
