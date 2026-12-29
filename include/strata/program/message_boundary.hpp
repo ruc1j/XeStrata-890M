@@ -24,12 +24,35 @@ inline int64_t last_turn_boundary(const std::vector<T>& ids, int64_t resume, int
     return found;
 }
 
+/// "system" in Qwen's vocabularies (Qwen3.8 and Qwen4), beside the default turn token <|im_start|> 248045.
+inline constexpr int64_t kSystemRoleToken = 8678;
+
+/// The end of the prompt's system part, when it holds `minimum` tokens or more, else -1: the first turn boundary, or
+/// with `system_role` the end of the LAST of the system turns the prompt opens with.  Qwen4's template writes a system
+/// turn of its own (the reasoning effort and the tools) and the client's system prompt as a second one; stopping at the
+/// first left the client's out of the checkpoint every new chat resumes from (upstream 0bcab671d, #9729).
 template <typename T>
-inline int64_t root_turn_boundary(const std::vector<T>& ids, int64_t last, int64_t turn, int64_t minimum) {
+inline int64_t root_turn_boundary(const std::vector<T>& ids, int64_t last, int64_t turn, int64_t minimum,
+                                  int64_t system_role = -1) {
     if (turn < 0 || minimum <= 0) return -1;
-    for (int64_t i = 1; i < last; ++i)
-        if (ids[std::size_t(i)] == turn) return i >= minimum ? i : -1;
+    const bool walk = system_role >= 0 && last > 1 && ids[0] == turn && ids[1] == system_role;
+    for (int64_t i = 1; i < last; ++i) {
+        if (ids[std::size_t(i)] != turn) continue;
+        if (walk && i + 1 < last && ids[std::size_t(i + 1)] == system_role) continue;
+        return i >= minimum ? i : -1;
+    }
     return -1;
+}
+
+/// The root of a prompt read on from `read_from`.  One read from token 0 (`from0`) stops at root_turn_boundary.  One
+/// resumed inside its leading system turns (from the protected head at the tools' end) stops there too when a further
+/// system turn follows, or no new chat would ever save the deeper root.
+template <typename T>
+inline int64_t root_checkpoint_at(const std::vector<T>& ids, int64_t last, int64_t turn, int64_t minimum,
+                                  int64_t system_role, int64_t read_from, bool from0) {
+    const int64_t root = root_turn_boundary(ids, last, turn, minimum, system_role);
+    if (from0 || root < 0) return root;
+    return root > read_from && root != root_turn_boundary(ids, last, turn, 1) ? root : -1;
 }
 
 inline int64_t message_checkpoint_boundary(const std::vector<int64_t>& ids, int64_t resume,

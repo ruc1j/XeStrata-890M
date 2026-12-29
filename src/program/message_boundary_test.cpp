@@ -58,5 +58,33 @@ int main() {
         media_end_boundary(k2, two_img, pad) != 50) return 1;
     checks += 5;
 
+    // the system part's end: one system turn, Qwen4's two, and prompts that do not open with a system turn
+    using strata::program::root_checkpoint_at;
+    using strata::program::root_turn_boundary;
+    constexpr int64_t sys = strata::program::kSystemRoleToken, user = 846;
+    std::vector<int64_t> two_sys(12000, 7);
+    two_sys[0] = two_sys[8000] = two_sys[11400] = two_sys[11990] = token;
+    two_sys[1] = two_sys[8001] = sys;
+    two_sys[11401] = user;
+    std::vector<int64_t> one_sys = two_sys;
+    one_sys[8001] = user;
+    std::vector<int64_t> two_user = two_sys;
+    two_user[1] = two_user[8001] = user;
+    if (root_turn_boundary(two_sys, 11990, token, 2048) != 8000 ||
+        root_turn_boundary(two_sys, 11990, token, 2048, sys) != 11400 ||
+        root_turn_boundary(two_sys, 8000, token, 2048, sys) != -1 ||
+        root_turn_boundary(two_sys, 11990, token, 11401, sys) != -1 ||
+        root_turn_boundary(one_sys, 11990, token, 2048, sys) != 8000 ||
+        root_turn_boundary(two_user, 11990, token, 2048, sys) != 8000 ||
+        root_turn_boundary(two_sys, 0, token, 2048, sys) != -1 ||
+        root_turn_boundary(std::vector<int64_t>{}, -1, token, 2048, sys) != -1) return 1;
+    checks += 8;
+    if (root_checkpoint_at(two_sys, 11990, token, 2048, sys, 0, true) != 11400 ||
+        root_checkpoint_at(two_sys, 11990, token, 2048, sys, 8000, false) != 11400 ||
+        root_checkpoint_at(two_sys, 11990, token, 2048, sys, 11400, false) != -1 ||
+        root_checkpoint_at(one_sys, 11990, token, 2048, sys, 0, true) != 8000 ||
+        root_checkpoint_at(one_sys, 11990, token, 2048, sys, 4000, false) != -1) return 1;
+    checks += 5;
+
     std::printf("message_boundary_test OK (%d checks)\n", checks);
 }

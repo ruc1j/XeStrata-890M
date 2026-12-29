@@ -16881,15 +16881,17 @@ int main(int argc, char** argv) {
             // checkpoint is the one it reuses.
             int64_t turn_at = o.prompt_cache > 0
                 ? strata::program::last_turn_boundary(ids, resume, o.turn_token, o.tail_role_token) : -1;
-            // A prompt read from token 0 also stops at its FIRST turn boundary: the end of the system prompt (with
-            // the tools), which every new chat of the same client shares.  That checkpoint becomes the chain's root,
+            // A prompt read from token 0 also stops at the end of its system prompt (with the tools: the first turn
+            // boundary, or the last of Qwen4's two system turns), which every new chat of the same client shares.  That checkpoint becomes the chain's root,
             // which the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.
             // (PR #65, code-martin.)  Only for a system prompt of --prompt-cache-root tokens or more: a small one
             // is cheaper to read again than the extra part costs (~0.3 s).
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
-            const int64_t root_at = o.prompt_cache > 0 && (read_from == 0 || resumed_from0)
-                ? strata::program::root_turn_boundary(ids, last_turn, o.turn_token, o.prompt_cache_root) : -1;
+            const int64_t root_at = o.prompt_cache > 0
+                ? strata::program::root_checkpoint_at(ids, last_turn, o.turn_token, o.prompt_cache_root,
+                                                      strata::program::kSystemRoleToken, read_from,
+                                                      read_from == 0 || resumed_from0) : -1;
             static const bool message_checkpoint = [] {
                 const char* e = strata::env_get("CACHE_MESSAGE_BOUNDARY");
                 return e != nullptr && std::strtol(e, nullptr, 10) != 0;
