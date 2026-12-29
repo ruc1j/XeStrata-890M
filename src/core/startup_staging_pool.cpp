@@ -7,14 +7,18 @@
 #include "strata/core/device.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/hip_preempt_verify.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/runtime.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/pinned_copy.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -128,8 +132,10 @@ void StartupStagingScope::release() {
     pool_.release();
 }
 
-bool fill_slots_pipeline(ExpertCache& cache, const std::vector<PipelineFillItem>& items, ExpertSource* src,
-                         std::string& err, uint64_t* bytes_out) {
+namespace {
+
+bool fill_slots_copies(ExpertCache& cache, const std::vector<PipelineFillItem>& items, ExpertSource* src,
+                       std::string& err, uint64_t* bytes_out) {
     if (items.empty()) return true;
     if (src == nullptr) {
         err = "fill_slots_pipeline: null expert source";
@@ -366,6 +372,51 @@ bool fill_slots_pipeline(ExpertCache& cache, const std::vector<PipelineFillItem>
     if (!cache.sync_queued(err)) return false;
     guard.dma_issued = false;
     return true;
+}
+
+}  // namespace
+
+bool fill_slots_pipeline(ExpertCache& cache, const std::vector<PipelineFillItem>& items, ExpertSource* src,
+                         std::string& err, uint64_t* bytes_out) {
+    const hip_preempt::Mode mode = hip_preempt::configured_mode(hip_backend());
+    const kfd_settle::Reading before = hip_preempt::sample_counter(mode);
+    if (!fill_slots_copies(cache, items, src, err, bytes_out)) return false;
+    if (mode == hip_preempt::Mode::Off || items.empty()) return true;
+    // the kernel adds a pause to the counter as it restores the queues, which may be a moment after the last copy
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const kfd_settle::Reading after = hip_preempt::sample_counter(mode);
+    if (!hip_preempt::should_verify(before, after, mode)) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    std::vector<uint8_t> tmp;
+    auto blob_of = [&](const PipelineFillItem& it, std::string& e) -> const uint8_t* {
+        if (!src->transient(it.layer, it.expert)) return src->blob(it.layer, it.expert);
+        tmp.resize((size_t) lay.blob_bytes(it.layer, it.expert));
+        if (src->copy_blob(it.layer, it.expert, tmp.data())) return tmp.data();
+        e = "copy_blob failed";
+        return nullptr;
+    };
+    std::string why;   // the last failure's reason
+    const hip_preempt::RepairStats st = hip_preempt::verify_and_repair(
+        items.begin(), items.end(),
+        [&](const PipelineFillItem& it, std::string& e) {
+            const uint8_t* b = blob_of(it, e);
+            const bool ok = b != nullptr && cache.verify_slot(it.slot, b, e, (int64_t) lay.blob_bytes(it.layer, it.expert));
+            if (!ok) why = e;
+            return ok;
+        },
+        [&](const PipelineFillItem& it, std::string& e) {
+            const uint8_t* b = blob_of(it, e);
+            return b != nullptr && cache.fill_slot_blocking(it.slot, b, e, (int64_t) lay.blob_bytes(it.layer, it.expert));
+        });
+    std::fprintf(stderr, "xestrata: the driver paused the GPU for %lld ms during the expert cache's fill: %lld slots read back "
+                         "in %.1f s, %lld differed, %lld repaired\n",
+                 (long long) hip_preempt::evicted_delta_ms(before, after), (long long) st.checked,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), (long long) st.corrupted,
+                 (long long) st.repaired);
+    if (st.failed == 0) return true;
+    err = "fill_slots_pipeline: " + std::to_string(st.failed) + " expert slots still differ after two more copies: " + why;
+    return false;
 }
 
 }  // namespace strata::core

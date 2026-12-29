@@ -2255,7 +2255,7 @@ if(STRATA_BUILD_TESTS)
   # an integrated GPU on the HIP backend under Linux (upstream 8f6393a37, f9932c6ae, f73fa7410, 0ee263992, 0a17fb99e, 03e687ace;
   # header-only, no GPU): the wait before READY (a faked clock), the KFD measures' rules and topology reader, the driver's
   # paused-GPU counter and its lines (fake KFD trees)
-  foreach(kfd_test kfd_settle_test kfd_quiet_test gpu_pause_time_test)
+  foreach(kfd_test kfd_settle_test kfd_quiet_test gpu_pause_time_test hip_preempt_verify_test)
     add_executable(${kfd_test} tests/core/${kfd_test}.cpp)
     target_include_directories(${kfd_test} PRIVATE include)
     target_compile_features(${kfd_test} PRIVATE cxx_std_17)
